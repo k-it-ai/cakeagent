@@ -12,7 +12,7 @@ import type { Lane, RateLimitInfo, UsageAlert } from './usage.js';
 import { safeUpdate, savePendingUpdate, takePendingUpdate, writeHealthMarker } from './update.js';
 import { jobTools, jobsAvailable, pendingJob, startJob, watchPendingJob } from './jobs.js';
 import { connectionTools } from './connectors/setup.js';
-import { driveSetupTools } from './connectors/drivesetup.js';
+import { driveReminder, driveSetupTools } from './connectors/drivesetup.js';
 import { backupConfigured, backupDue, backupReport, backupRunning, checkDue, lastBackup, lastCheck, runBackup, runBackupCheck } from './backup.js';
 import { backupTools, cleanupPreRestore, takeRestoreNote } from './restore.js';
 import { initApprovals, resolveApproval, rejectAllApprovals, approvalTools } from './approvals.js';
@@ -1325,6 +1325,8 @@ const heartbeatInterval = setInterval(() => {
     cleanupExpiredMcpInstalls();
     maybeBackup();
     cleanupPreRestore(config.dataDir);
+    const driveNote = driveReminder();
+    if (driveNote) telegram.send(config.telegramChatId, driveNote).catch(() => {});
   } catch (err) {
     log.error({ context: 'heartbeat', err: (err as Error).message }, 'Maintenance failed');
   }

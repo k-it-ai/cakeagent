@@ -76,7 +76,7 @@ You do not need SSH again. Tell the agent what you want and it walks you through
 | Say | What happens |
 |-----|--------------|
 | "Connect my mail" | It fills in the server settings for common providers, asks for the app password with a secure prompt (your message is deleted at once), tests the login and shows you a card to confirm. Calendar works the same way. |
-| "Connect my Google Drive" (or Dropbox, OneDrive, iCloud Drive/Photos, Nextcloud) | It sends you the sign-in link. After you sign in, the browser lands on a page that does not load — copy that address and send it back. iCloud asks for your Apple ID password and a 2FA code instead. |
+| "Connect my Google Drive" (or Dropbox, OneDrive, iCloud Drive/Photos, Nextcloud) | It sends you the sign-in link. After you sign in, the browser lands on a page that does not load — copy that address and send it back. iCloud asks for your regular Apple ID password (app-specific passwords do not work) and the code Apple sends; turn on *Access iCloud Data on the Web* first (iPhone: Settings → Apple Account → iCloud). Apple makes rclone sign in again every 30 days; the agent reminds you a few days before. iCloud Photos is read-only, so receipts and backups need one of the other drives (one drive at a time). |
 | "Turn on the backup" | Needs the drive. You make up a backup password in your password manager and send it once; the first backup starts right away. |
 | "Restore the backup" | Lists the snapshots; you pick one and confirm with a button. |
 | "Set up the browser" / "Turn on the privilege split" | Runs the installer step as root on the server after you tap ✅. |

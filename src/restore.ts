@@ -32,7 +32,7 @@ const KEEP_DATA = new Set([
   'vault.key', 'store.db', 'store.db-wal', 'store.db-shm', '.restore', '.pre-restore',
 ]);
 /** Settings carried over from the running server into the restored database. */
-const KEEP_KV = ['tg_offset', 'config:RCLONE_REMOTE', 'config:BACKUP_REPO'];
+const KEEP_KV = ['tg_offset', 'config:RCLONE_REMOTE', 'config:RCLONE_PROVIDER', 'config:RCLONE_READONLY', 'drive:connected_at', 'drive:reminded_at', 'config:BACKUP_REPO'];
 const KEEP_VAULT = ['secret.restic_password'];
 
 export interface Snapshot { id: string; time: string; host: string; paths: string[] }
@@ -263,6 +263,7 @@ export function backupTools(
         if (state.currentGroupFolder !== 'main') return text('Only available in the main chat.');
         const remoteName = configValue('RCLONE_REMOTE');
         if (!remoteName) return text('Connect a cloud drive first (connect_drive).');
+        if (configValue('RCLONE_READONLY') === '1') return text('The connected drive is iCloud Photos, which is read-only. Backups need a writable drive: connect iCloud Drive, Google Drive, Dropbox, OneDrive or Nextcloud instead (connect_drive; only one drive at a time).');
         if (!(await resticInstalled())) return text('restic is not installed. Offer server_job "cloudtools", then call setup_backup again.');
         const pw = configValue('RESTIC_PASSWORD');
         if (!pw) {

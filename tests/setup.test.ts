@@ -4,12 +4,13 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomBytes } from 'node:crypto';
-import { initDb, closeDb } from '../src/store.js';
+import { initDb, closeDb, setKv } from '../src/store.js';
 import { initVaultWithKey } from '../src/vault.js';
 import { configValue, setConfig, setSecret } from '../src/secrets.js';
 import { parseJobResult, summarizeLog, isJobName } from '../src/jobs.js';
 import { mailPreset, validHost, validCaldavUrl } from '../src/connectors/setup.js';
-import { parseQuestion, canAutoAnswer, callbackQuery, versionAtLeast } from '../src/connectors/drivesetup.js';
+import { parseQuestion, canAutoAnswer, callbackQuery, versionAtLeast, remoteSection, rcloneError, driveReminder } from '../src/connectors/drivesetup.js';
+import { driveConfigured, driveWritable } from '../src/connectors/drive.js';
 
 let tmp: string;
 before(() => { tmp = mkdtempSync(join(tmpdir(), 'cakeagent-setup-')); initDb(tmp); initVaultWithKey(randomBytes(32)); });
@@ -93,4 +94,43 @@ test('drive setup: rclone version check', () => {
   assert.ok(!versionAtLeast('rclone v1.60.1-DEV', [1, 69]));
   assert.ok(versionAtLeast('rclone v2.0.0', [1, 69]));
   assert.ok(!versionAtLeast('garbage', [1, 69]));
+});
+
+test('drive setup: rclone.conf sections refuse line breaks', () => {
+  assert.equal(remoteSection('cloud', [['type', 'webdav'], ['user', 'bob']]), '[cloud]\ntype = webdav\nuser = bob\n');
+  assert.throws(() => remoteSection('cloud', [['user', 'bob\n[evil]']]));
+  assert.throws(() => remoteSection('cloud', [['Bad Key', 'x']]));
+});
+
+test('drive setup: rclone errors without usage text', () => {
+  const stderr = 'Error: unknown flag\nUsage:\n  rclone config\nUse "rclone [command] --help" for more information.\n' +
+    '2026/12/13 19:03:10 NOTICE: Fatal error: authSRPComplete: sign in failed: incorrect username or password\n';
+  assert.equal(rcloneError(stderr), 'Error: unknown flag Fatal error: authSRPComplete: sign in failed: incorrect username or password');
+  assert.equal(rcloneError(''), '');
+});
+
+test('drive: iCloud sign-in reminder from day 27, daytime, once a day', () => {
+  const day = 86400_000;
+  const noon = new Date(2026, 5, 10, 12, 0).getTime();
+  setConfig('RCLONE_REMOTE', 'cloud');
+  setConfig('RCLONE_PROVIDER', 'dropbox');
+  setKv('drive:connected_at', String(noon - 29 * day));
+  assert.equal(driveReminder(noon), null, 'only iCloud expires');
+  setConfig('RCLONE_PROVIDER', 'iclouddrive');
+  setKv('drive:connected_at', String(noon - 20 * day));
+  assert.equal(driveReminder(noon), null, 'not yet');
+  setKv('drive:connected_at', String(noon - 28 * day));
+  assert.equal(driveReminder(new Date(2026, 5, 10, 23, 0).getTime()), null, 'not at night');
+  assert.match(driveReminder(noon) ?? '', /runs out in 2 days/);
+  assert.equal(driveReminder(noon + 3600_000), null, 'once a day');
+  assert.match(driveReminder(noon + 2 * day) ?? '', /has run out/);
+});
+
+test('drive: iCloud Photos is read-only', () => {
+  setConfig('RCLONE_REMOTE', 'cloud');
+  setConfig('RCLONE_READONLY', '1');
+  assert.equal(driveWritable({}), false);
+  assert.equal(driveConfigured({}), true);
+  setConfig('RCLONE_READONLY', '');
+  assert.equal(driveWritable({}), true);
 });

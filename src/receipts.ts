@@ -15,7 +15,7 @@ import { copyFileSync, existsSync, mkdirSync, unlinkSync, writeFileSync } from '
 import { extname, join } from 'node:path';
 import { getDb, getKv, setKv, logAudit, loadSettings } from './store.js';
 import type { RunState } from './types.js';
-import { driveConfigured, driveUpload, safeRemotePath } from './connectors/drive.js';
+import { driveWritable, driveUpload, safeRemotePath } from './connectors/drive.js';
 import { log } from './logger.js';
 import type { ScanOutcome } from './scan.js';
 
@@ -216,7 +216,7 @@ export function fileChecked(dataDir: string, a: FileReceiptInput, allowDuplicate
   // Copy to the cloud drive in the background; a slow upload must not
   // hold up the reply.
   const folder = loadSettings().receiptsDriveFolder;
-  if (folder && driveConfigured()) {
+  if (folder && driveWritable()) {
     const remoteDir = safeRemotePath(`${folder}/${r.date.slice(0, 4)}/${r.date.slice(5, 7)}`);
     if (remoteDir) {
       driveUpload(dataDir, r.filePath, remoteDir).then(() => {

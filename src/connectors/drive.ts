@@ -10,6 +10,11 @@ export function driveConfigured(env = process.env): boolean {
   return !!configValue('RCLONE_REMOTE', env);
 }
 
+/** iCloud Photos is read-only: no receipts, uploads or backups there. */
+export function driveWritable(env = process.env): boolean {
+  return driveConfigured(env) && configValue('RCLONE_READONLY', env) !== '1';
+}
+
 /** Remote-relative path: no traversal, no option injection, no control chars. */
 export function safeRemotePath(p: string): string | null {
   const clean = p.trim().replace(/^\/+/, '');
@@ -47,5 +52,6 @@ export async function driveDownload(dataDir: string, path: string, localDir: str
 }
 
 export async function driveUpload(dataDir: string, localPath: string, remoteDir: string): Promise<void> {
+  if (!driveWritable()) throw new Error('The connected drive is read-only (iCloud Photos).');
   await rclone(dataDir, ['copy', '--', localPath, remote(remoteDir)], 600_000);
 }

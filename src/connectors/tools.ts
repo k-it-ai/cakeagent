@@ -321,6 +321,7 @@ export function connectorTools(ctx: ConnectorContext) {
         { localPath: z.string().min(1).max(500), folder: z.string().max(500).describe('Destination folder in the drive') },
         async (a): Promise<Out> => {
           const deny = mainOnly(); if (deny) return deny;
+          if (!drive.driveWritable()) return text('The connected drive is iCloud Photos, which is read-only.');
           const checked = ctx.isAllowedOutboundFile(a.localPath);
           if (!checked.ok) return text(`Cannot upload: ${checked.reason}`);
           const dest = drive.safeRemotePath(a.folder);

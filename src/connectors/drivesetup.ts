@@ -11,15 +11,16 @@
 import { execFile, spawn } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
 import { request } from 'node:http';
-import { mkdirSync } from 'node:fs';
+import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
 import { tool } from '@anthropic-ai/claude-agent-sdk';
 import type { SdkMcpToolDefinition } from '@anthropic-ai/claude-agent-sdk';
 import * as z from 'zod';
-import { getSecret, setConfig } from '../secrets.js';
+import { configValue, getSecret, setConfig } from '../secrets.js';
 import { vaultDelete } from '../vault.js';
 import { requestApproval } from '../approvals.js';
-import { logAudit } from '../store.js';
+import { getKv, logAudit, setKv } from '../store.js';
 import { validCaldavUrl } from './setup.js';
 import type { RunState } from '../types.js';
 
@@ -73,14 +74,47 @@ function env(dataDir: string): NodeJS.ProcessEnv {
   return { PATH: process.env.PATH, HOME: process.env.HOME, RCLONE_CONFIG: join(dataDir, 'rclone', 'rclone.conf') };
 }
 
+/** The useful part of rclone's stderr: its error lines, without timestamps or usage text. */
+export function rcloneError(stderr: string): string {
+  const lines = stderr.split('\n').map(l => l.replace(/^\d{4}\/\d\d\/\d\d \d\d:\d\d:\d\d /, '').trim()).filter(Boolean);
+  const errs = lines.filter(l => /error|failed/i.test(l) && !/^Use "rclone/.test(l));
+  return [...new Set(errs.map(l => l.replace(/^(NOTICE|ERROR) ?: /, '')))].slice(-2).join(' ').slice(0, 400);
+}
+
 function run(dataDir: string, args: string[], input?: string, timeoutMs = 60_000): Promise<{ stdout: string; stderr: string }> {
   return new Promise((resolve, reject) => {
     const child = execFile('rclone', args, { env: env(dataDir), timeout: timeoutMs, maxBuffer: 2 * 1024 * 1024 }, (err, stdout, stderr) => {
-      if (err && !stdout.includes('{')) reject(new Error((stderr || err.message).replace(/\d{4}\/\d\d\/\d\d \d\d:\d\d:\d\d /g, '').trim().slice(-400)));
+      if (err && !stdout.includes('{')) reject(new Error(rcloneError(stderr) || err.message.slice(-300)));
       else resolve({ stdout, stderr });
     });
     if (input !== undefined) { child.stdin?.end(input); }
   });
+}
+
+/**
+ * A remote section for rclone.conf. The (obscured) password goes into the
+ * owner-only config file directly, never into a command line, where other
+ * processes could read it.
+ */
+export function remoteSection(name: string, fields: Array<[string, string]>): string {
+  for (const [k, v] of fields) {
+    if (!/^[a-z_]{1,40}$/.test(k) || /[\r\n]/.test(v)) throw new Error('Invalid setting');
+  }
+  return `[${name}]\n${fields.map(([k, v]) => `${k} = ${v}`).join('\n')}\n`;
+}
+
+/** Append a section (the remote was deleted before), written atomically, mode 600. */
+function writeRemote(dataDir: string, section: string): void {
+  const file = join(dataDir, 'rclone', 'rclone.conf');
+  let current = '';
+  try { current = readFileSync(file, 'utf-8'); } catch { /* new file */ }
+  const tmp = `${file}.${randomBytes(6).toString('hex')}`;
+  try {
+    writeFileSync(tmp, (current.trimEnd() ? current.trimEnd() + '\n\n' : '') + section, { mode: 0o600, flag: 'wx' });
+    renameSync(tmp, file);
+  } finally {
+    rmSync(tmp, { force: true });
+  }
 }
 
 function loopbackGet(path: string): Promise<{ status: number; location: string | null }> {
@@ -98,6 +132,32 @@ function loopbackGet(path: string): Promise<{ status: number; location: string |
 interface PendingLogin { provider: Provider; child: ChildProcess; state: string; output: Promise<{ stdout: string; stderr: string }>; timer: NodeJS.Timeout }
 let pending: PendingLogin | null = null;
 let lastQuestion: { state: string; name: string } | null = null;
+/** What the current setup is connecting (kept across start → answer/finish). */
+let starting: { provider: Provider; service: 'drive' | 'photos' } | null = null;
+
+const CONNECTED_KEY = 'drive:connected_at';
+const REMINDED_KEY = 'drive:reminded_at';
+/** Apple's trust token for rclone lasts 30 days (rclone.org/iclouddrive). */
+export const ICLOUD_DAYS = 30;
+
+/**
+ * iCloud needs a fresh sign-in every 30 days. From day 27 on, one reminder a
+ * day until the owner reconnects. Returns the text to send, or null.
+ */
+export function driveReminder(now = Date.now()): string | null {
+  if (configValue('RCLONE_PROVIDER') !== 'iclouddrive' || !configValue('RCLONE_REMOTE')) return null;
+  const at = Number(getKv(CONNECTED_KEY) || 0);
+  if (!at) return null;
+  const left = Math.ceil(ICLOUD_DAYS - (now - at) / 86400_000);
+  if (left > 3) return null;
+  const hour = new Date(now).getHours();
+  if (hour < 9 || hour >= 20) return null;
+  if (now - Number(getKv(REMINDED_KEY) || 0) < 23 * 3600_000) return null;
+  setKv(REMINDED_KEY, String(now));
+  return left > 0
+    ? `☁️ iCloud asks me to sign in again every ${ICLOUD_DAYS} days; mine runs out in ${left} day${left === 1 ? '' : 's'}. Say "reconnect iCloud" when you have your iPhone at hand (Apple sends a code).`
+    : '☁️ My iCloud sign-in has run out, so files and backups to iCloud are paused. Say "reconnect iCloud" when you have your iPhone at hand (Apple sends a code).';
+}
 
 function cancelPending(): void {
   if (!pending) return;
@@ -136,7 +196,7 @@ async function settle(dataDir: string, q: RcloneQuestion | null): Promise<Rclone
   return q;
 }
 
-const clean = (s: string) => s.replace(/\d{4}\/\d\d\/\d\d \d\d:\d\d:\d\d /g, '').split('\n').filter(l => /error|failed/i.test(l)).slice(-2).join(' ').slice(0, 300);
+const clean = rcloneError;
 
 async function finishIfDone(dataDir: string, q: RcloneQuestion | null, provider: string, stderr = ''): Promise<string> {
   if (!q) return `rclone did not finish: ${clean(stderr) || 'no answer'}. Start again.`;
@@ -153,10 +213,19 @@ async function finishIfDone(dataDir: string, q: RcloneQuestion | null, provider:
   } catch (err) {
     return `Connected, but listing the drive failed: ${(err as Error).message}`;
   }
+  const readOnly = starting?.provider === 'iclouddrive' && starting.service === 'photos';
   setConfig('RCLONE_REMOTE', REMOTE);
+  setConfig('RCLONE_PROVIDER', starting?.provider ?? provider);
+  setConfig('RCLONE_READONLY', readOnly ? '1' : '');
+  setKv(CONNECTED_KEY, String(Date.now()));
+  setKv(REMINDED_KEY, '');
   for (const n of ['secret.oauth_reply', 'secret.drive_password']) { try { vaultDelete(n); } catch { /* ignore */ } }
-  logAudit('connect_drive', provider);
-  return 'Cloud drive connected and tested. Receipts are copied to it, and backups can use it (offer setup_backup if not set up).';
+  logAudit('connect_drive', starting ? `${starting.provider}${readOnly ? ' (photos)' : ''}` : provider);
+  const icloud = starting?.provider === 'iclouddrive';
+  starting = null;
+  if (readOnly) return 'iCloud Photos connected and tested. It is read-only: I can list and download photos, but receipts and backups need a writable drive (iCloud Drive, Google Drive, …), and only one drive can be connected at a time.';
+  return 'Cloud drive connected and tested. Receipts are copied to it, and backups can use it (offer setup_backup if not set up).' +
+    (icloud ? ` Tell the owner: Apple makes me sign in again every ${ICLOUD_DAYS} days; I will remind them a few days before.` : '');
 }
 
 export function driveSetupTools(state: RunState, dataDir: string): Array<SdkMcpToolDefinition<any>> { // eslint-disable-line @typescript-eslint/no-explicit-any
@@ -166,7 +235,9 @@ export function driveSetupTools(state: RunState, dataDir: string): Array<SdkMcpT
       'connect_drive',
       'Connect the owner\'s cloud drive (one at a time). action "start" with provider: drive (Google), dropbox, onedrive → returns a sign-in link for the owner; ' +
       'after they allow access their browser shows an error page — they copy that page\'s address; collect it with ask_secret name "oauth_reply", then action "finish". ' +
-      'iclouddrive (service "drive" or "photos"; needs apple_id and ask_secret "drive_password"; Apple then sends a code → action "answer"). ' +
+      'iclouddrive (service "drive" or "photos" — Photos is read-only, so no receipts/backups; needs apple_id and ask_secret "drive_password" with the REGULAR Apple ID password, ' +
+      'app-specific passwords do not work; first the owner turns on iPhone Settings → Apple Account → iCloud → "Access iCloud Data on the Web"; ' +
+      'Apple then sends a code (or they reply "sms") → action "answer"; with Advanced Data Protection they may also have to approve on a trusted device; the sign-in lasts 30 days). ' +
       'webdav (url, user, vendor nextcloud/owncloud/other; ask_secret "drive_password"). If rclone is missing or too old, run server_job "cloudtools" first.',
       {
         action: z.enum(['start', 'finish', 'answer', 'cancel']),
@@ -192,6 +263,7 @@ export function driveSetupTools(state: RunState, dataDir: string): Array<SdkMcpT
               if (!v) return text('rclone is not installed: run server_job "cloudtools" first (the owner confirms).');
               if (a.provider === 'iclouddrive' && !versionAtLeast(v, [1, 69])) return text(`iCloud needs rclone 1.69+ (installed: ${v}). Run server_job "cloudtools" first.`);
               await run(dataDir, ['config', 'delete', REMOTE]).catch(() => {});
+              starting = { provider: a.provider, service: a.service ?? 'drive' };
               if ((OAUTH_PROVIDERS as readonly string[]).includes(a.provider)) {
                 const link = await startOauth(dataDir, a.provider);
                 return text(`Send the owner this sign-in link for ${LABEL[a.provider]}:\n${link}\n` +
@@ -199,16 +271,16 @@ export function driveSetupTools(state: RunState, dataDir: string): Array<SdkMcpT
                   'Copy that page\'s address. Then ask_secret name "oauth_reply" (label "the address of that error page") and call action "finish". The link works for 15 minutes.');
               }
               const pass = getSecret('drive_password');
-              if (!pass) return text('First ask_secret name "drive_password" (for iCloud: the Apple ID password; for WebDAV: an app password if the server offers one).');
-              const params: string[] = [];
+              if (!pass) return text('First ask_secret name "drive_password" (for iCloud: the regular Apple ID password — app-specific passwords do not work; for WebDAV: an app password if the server offers one).');
+              const fields: Array<[string, string]> = [['type', a.provider]];
               let where = '';
               if (a.provider === 'iclouddrive') {
                 if (!a.apple_id) return text('Need apple_id.');
-                params.push(`apple_id=${a.apple_id}`, `service=${a.service ?? 'drive'}`);
+                fields.push(['apple_id', a.apple_id], ['service', a.service ?? 'drive']);
                 where = `Apple (${a.apple_id}, iCloud ${a.service === 'photos' ? 'Photos' : 'Drive'})`;
               } else {
                 if (!a.url || !validCaldavUrl(a.url) || !a.user) return text('Need an https url of a public server and user.');
-                params.push(`url=${a.url}`, `vendor=${a.vendor ?? 'other'}`, `user=${a.user}`);
+                fields.push(['url', a.url], ['vendor', a.vendor ?? 'other'], ['user', a.user]);
                 where = new URL(a.url).hostname;
               }
               const ok = await requestApproval({
@@ -218,8 +290,11 @@ export function driveSetupTools(state: RunState, dataDir: string): Array<SdkMcpT
               }, state);
               if (ok !== 'approved') return text('Not approved. Nothing saved.');
               const obscured = (await run(dataDir, ['obscure', '-'], pass)).stdout.trim();
-              const key = a.provider === 'iclouddrive' ? 'password' : 'pass';
-              const r = await run(dataDir, ['config', 'create', REMOTE, a.provider, ...params, `${key}=${obscured}`, '--non-interactive'], undefined, 120_000);
+              fields.push([a.provider === 'iclouddrive' ? 'password' : 'pass', obscured]);
+              writeRemote(dataDir, remoteSection(REMOTE, fields));
+              // Re-saving one plain setting runs the provider's login (iCloud: sign in, then Apple's code).
+              const touch = a.provider === 'iclouddrive' ? `service=${a.service ?? 'drive'}` : `vendor=${a.vendor ?? 'other'}`;
+              const r = await run(dataDir, ['config', 'update', REMOTE, touch, '--non-interactive'], undefined, 120_000);
               return text(await finishIfDone(dataDir, await settle(dataDir, parseQuestion(r.stdout)), a.provider));
             }
             case 'finish': {
