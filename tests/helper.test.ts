@@ -35,6 +35,12 @@ const denied: string[][] = [
   ['systemctl', 'start', 'nginx', 'evil'],
   ['systemctl', 'stop', 'ssh'],
   ['systemctl', 'restart', 'cakeagent'],
+  // jobs: fixed names only, one argument
+  ['run-job', 'uninstall'],
+  ['run-job', 'update', 'extra'],
+  ['run-job', '../../tmp/x'],
+  ['run-job'],
+  ['systemctl', 'start', 'cakeagent-job@update.service'],
   ['systemctl', 'edit', 'nginx'],
   // iptables / firewall-cmd: --modprobe executes a program
   ['iptables', '--modprobe=/tmp/x', '-L'],

@@ -1,0 +1,146 @@
+// Admin jobs that need root and must outlive a restart of the bot: a full
+// update (code + installer + packages), setting up the browser, turning on the
+// privilege split. The bot can only start a job by name; what it does is fixed
+// in the root-owned helper (setup.sh job <name>), run by cakeagent-job@.service.
+// The result lands in /run/cakeagent-jobs/<name>.json; the bot reports it in
+// the chat, also after it was restarted by the job itself.
+
+import { execFile } from 'node:child_process';
+import { existsSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { tool } from '@anthropic-ai/claude-agent-sdk';
+import type { SdkMcpToolDefinition } from '@anthropic-ai/claude-agent-sdk';
+import * as z from 'zod';
+import { getKv, setKv, logAudit } from './store.js';
+import { requestApproval } from './approvals.js';
+import { log } from './logger.js';
+import type { RunState } from './types.js';
+
+export const JOBS = ['update', 'browser', 'privsep'] as const;
+export type JobName = typeof JOBS[number];
+
+export const JOB_UNIT = '/etc/systemd/system/cakeagent-job@.service';
+const HELPER = '/usr/local/lib/cakeagent/setup.sh';
+const JOB_DIR = '/run/cakeagent-jobs';
+const PENDING_KEY = 'job:pending';
+const GIVE_UP_MS = 45 * 60_000;
+
+export interface PendingJob { name: JobName; chatId: string; requestedAt: number }
+export interface JobResult { state: 'running' | 'done'; rc?: number; started?: number; finished?: number }
+
+export function jobsAvailable(): boolean { return existsSync(JOB_UNIT); }
+
+export function isJobName(s: string): s is JobName { return (JOBS as readonly string[]).includes(s); }
+
+/** Parse a job's status file; results older than the request are ignored. */
+export function parseJobResult(raw: string, requestedAt: number): JobResult | null {
+  try {
+    const j = JSON.parse(raw) as JobResult;
+    if (j.state !== 'running' && j.state !== 'done') return null;
+    if (typeof j.started === 'number' && j.started < requestedAt - 5) return null;
+    if (j.state === 'done' && typeof j.started !== 'number' && (j.finished ?? 0) < requestedAt) return null;
+    return j;
+  } catch { return null; }
+}
+
+/** The last useful lines of a job's log, for the chat. */
+export function summarizeLog(log: string, lines = 8): string {
+  return log.split('\n')
+    .map(l => l.replace(/\x1b\[[0-9;]*m/g, '').trimEnd())
+    .filter(l => l.trim() && !/^\s*(npm (warn|notice)|added \d+ packages)/i.test(l))
+    .slice(-lines).join('\n').slice(-1500);
+}
+
+export function startJob(name: JobName, chatId: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    execFile('sudo', ['-n', 'bash', HELPER, 'run-job', name], { timeout: 30_000 }, (err, stdout, stderr) => {
+      if (err) { reject(new Error((stderr || err.message).trim().slice(0, 300))); return; }
+      setKv(PENDING_KEY, JSON.stringify({ name, chatId, requestedAt: Math.floor(Date.now() / 1000) } satisfies PendingJob));
+      resolve(stdout.trim());
+    });
+  });
+}
+
+export function pendingJob(): PendingJob | null {
+  try {
+    const raw = getKv(PENDING_KEY);
+    if (!raw) return null;
+    const p = JSON.parse(raw) as PendingJob;
+    return isJobName(p.name) ? p : null;
+  } catch { return null; }
+}
+
+const DONE_TEXT: Record<JobName, [ok: string, failed: string]> = {
+  update: ['✅ Update finished — I am running the new version.', '❌ The update did not go through; the previous version is running.'],
+  browser: ['✅ The browser is set up. I can now open websites for you.', '❌ Setting up the browser failed.'],
+  privsep: ['✅ Privilege split is on. My shell now runs as a separate, more limited user.', '❌ Turning on the privilege split failed.'],
+};
+
+/**
+ * Watch the pending job and report it once. Called after starting a job and
+ * at startup (the update and privsep jobs restart the bot while they run).
+ */
+export function watchPendingJob(send: (chatId: string, text: string) => Promise<void>, intervalMs = 5000): () => void {
+  let timer: NodeJS.Timeout | null = null;
+  const tick = async () => {
+    const p = pendingJob();
+    if (!p) { stop(); return; }
+    const statusPath = join(JOB_DIR, `${p.name}.json`);
+    const r = existsSync(statusPath) ? parseJobResult(readFileSync(statusPath, 'utf-8'), p.requestedAt) : null;
+    if (r?.state === 'done') {
+      setKv(PENDING_KEY, '');
+      stop();
+      let tail = '';
+      try { tail = summarizeLog(readFileSync(join(JOB_DIR, `${p.name}.log`), 'utf-8')); } catch { /* no log */ }
+      const [ok, failed] = DONE_TEXT[p.name];
+      const text = r.rc === 0 ? `${ok}${tail ? `\n\n${tail}` : ''}` : `${failed}\n\n${tail || '(no log)'}`;
+      await send(p.chatId, text).catch(err => log.warn({ context: 'jobs', err: (err as Error).message }, 'Job report failed'));
+      return;
+    }
+    if (Date.now() / 1000 - p.requestedAt > GIVE_UP_MS / 1000) {
+      setKv(PENDING_KEY, '');
+      stop();
+      await send(p.chatId, `⌛ The ${p.name} job has not reported back. Check on the server: journalctl -u cakeagent-job@${p.name} -n 50`).catch(() => {});
+    }
+  };
+  const stop = () => { if (timer) { clearInterval(timer); timer = null; } };
+  timer = setInterval(() => { tick().catch(() => {}); }, intervalMs);
+  timer.unref();
+  return stop;
+}
+
+// --- Agent tool ----------------------------------------------------------------
+
+const JOB_CARD: Record<JobName, { title: string; detail: string }> = {
+  update: { title: '⬆️ Update CakeAgent', detail: 'Installs the newest release (verified), runs the tests, restarts. Rolls back if anything fails.' },
+  browser: { title: '🌐 Set up the browser', detail: 'Installs Podman and builds the isolated browser container (a few minutes, ~500 MB).' },
+  privsep: { title: '🔒 Turn on the privilege split', detail: 'My shell runs as a second, limited user that cannot read my keys or database. I restart; conversations start fresh, memory is kept.' },
+};
+
+export function jobTools(state: RunState, chatId: string, send: (chatId: string, text: string) => Promise<void>): Array<SdkMcpToolDefinition<any>> { // eslint-disable-line @typescript-eslint/no-explicit-any
+  const text = (t: string) => ({ content: [{ type: 'text' as const, text: t }] });
+  return [
+    tool(
+      'server_job',
+      'Run an admin job on the server that needs root, when the owner asks: "update" (newest release incl. installer), ' +
+      '"browser" (set up the isolated browser), "privsep" (privilege split, more isolation). The owner confirms with a button. ' +
+      'The result is reported in the chat automatically, also after a restart.',
+      { job: z.enum(JOBS) },
+      async (a) => {
+        if (state.currentGroupFolder !== 'main') return text('Only available in the main chat.');
+        if (!jobsAvailable()) return text('This server needs one update over SSH first: sudo bash /opt/cakeagent/setup.sh update');
+        const card = JOB_CARD[a.job];
+        const ok = await requestApproval({ title: card.title, detail: card.detail, reason: 'Runs as root on the server.' }, state);
+        if (ok !== 'approved') return text('Not approved. Nothing started.');
+        try {
+          await startJob(a.job, chatId);
+        } catch (err) {
+          return text(`Could not start it: ${(err as Error).message}`);
+        }
+        logAudit('server_job', a.job);
+        watchPendingJob(send);
+        return text(`Started "${a.job}". It runs on its own; the result will appear in the chat. Tell the owner briefly.`);
+      },
+    ),
+  ];
+}

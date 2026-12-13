@@ -5,6 +5,7 @@ set -euo pipefail
 # Skip for non-interactive modes (update, uninstall, install-config, remove-config, certbot, harden-sshd,
 # systemctl, apt, apt-get, nft, iptables, ip6tables, ufw, firewall-cmd, fail2ban-client, netfilter-persistent)
 if [ "${1:-}" != "update" ] && [ "${1:-}" != "uninstall" ] && [ "${1:-}" != "browser" ] && [ "${1:-}" != "privsep" ] && [ "${1:-}" != "secret" ] && \
+   [ "${1:-}" != "job" ] && [ "${1:-}" != "run-job" ] && \
    [ "${1:-}" != "install-config" ] && [ "${1:-}" != "remove-config" ] && \
    [ "${1:-}" != "certbot" ] && [ "${1:-}" != "harden-sshd" ] && \
    [ "${1:-}" != "systemctl" ] && [ "${1:-}" != "apt" ] && [ "${1:-}" != "apt-get" ] && \
@@ -52,6 +53,7 @@ CAKEAGENT_USERS ALL=(ALL) NOPASSWD: \\
   $BASH_BIN $HELPER remove-config *, \\
   $BASH_BIN $HELPER certbot *, \\
   $BASH_BIN $HELPER harden-sshd, \\
+  $BASH_BIN $HELPER run-job *, \\
   $BASH_BIN $HELPER systemctl *, \\
   $BASH_BIN $HELPER apt *, \\
   $BASH_BIN $HELPER apt-get *, \\
@@ -101,6 +103,40 @@ install_helper() {
   local src="${1:-$INSTALL_DIR/setup.sh}"
   install -d -m 0755 "$HELPER_DIR"
   install -m 0755 -o root -g root "$src" "$HELPER"
+  install_job_unit
+}
+
+# --- Admin jobs the owner starts from the chat -------------------------------
+# /update, "set up the browser" and "turn on the privilege split" need root and
+# must outlive a restart of the bot, so they run as their own systemd unit, not
+# inside the bot's sandbox. The bot may only *start* a job from a fixed list
+# (sudo setup.sh run-job <name>); what a job does is fixed in the root-owned
+# helper, and the agent's own shell cannot start jobs (Bash hook).
+JOBS="update browser privsep"
+JOB_DIR="/run/cakeagent-jobs"
+install_job_unit() {
+  cat > /etc/systemd/system/cakeagent-job@.service <<UNIT
+[Unit]
+Description=CakeAgent admin job (%i)
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=$BASH_BIN $HELPER job %i
+TimeoutStartSec=1800
+UNIT
+  systemctl daemon-reload 2>/dev/null || true
+}
+valid_job() { case " $JOBS " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
+
+# Small tools the bot relies on; installed at setup and refreshed on update.
+ensure_packages() {
+  local missing=()
+  command -v rsvg-convert &>/dev/null || missing+=(librsvg2-bin)
+  command -v pdftotext &>/dev/null || missing+=(poppler-utils)
+  [ ${#missing[@]} -eq 0 ] && return 0
+  DEBIAN_FRONTEND=noninteractive apt-get install -y -q "${missing[@]}" >/dev/null 2>&1 ||
+    echo "   ⚠️  Could not install: ${missing[*]}"
 }
 
 # --- Release mirror ------------------------------------------------------------
@@ -420,6 +456,36 @@ HARDENING
 fi
 
 # --- Browser (human/root only: installs Podman and builds the container) ---
+# sudo setup.sh run-job <name> — called by the bot; starts the job unit.
+if [ "${1:-}" = "run-job" ]; then
+  JOB="${2:-}"
+  if [ $# -ne 2 ] || ! valid_job "$JOB"; then echo "Denied: unknown job" >&2; exit 1; fi
+  # Runs inside the bot's sandbox (read-only /run): only start the unit.
+  if systemctl is-active --quiet "cakeagent-job@$JOB.service"; then echo "already running"; exit 0; fi
+  systemctl start --no-block "cakeagent-job@$JOB.service"
+  echo "started"
+  exit 0
+fi
+
+# setup.sh job <name> — run by cakeagent-job@.service as root.
+if [ "${1:-}" = "job" ]; then
+  JOB="${2:-}"
+  valid_job "$JOB" || { echo "unknown job" >&2; exit 1; }
+  install -d -m 0755 -o root -g root "$JOB_DIR"
+  # Run a private copy: `update` replaces the helper while it runs, and bash
+  # reads scripts as it goes.
+  COPY=$(mktemp /root/.cakeagent-job.XXXXXX)
+  cp "$HELPER" "$COPY"
+  printf '{"job":"%s","state":"running","started":%s}\n' "$JOB" "$(date +%s)" > "$JOB_DIR/$JOB.json"
+  "$BASH_BIN" "$COPY" "$JOB" > "$JOB_DIR/$JOB.log" 2>&1 < /dev/null
+  RC=$?
+  rm -f "$COPY"
+  chmod 0644 "$JOB_DIR/$JOB.log"
+  printf '{"job":"%s","state":"done","rc":%d,"finished":%s}\n' "$JOB" "$RC" "$(date +%s)" > "$JOB_DIR/$JOB.json.tmp"
+  mv "$JOB_DIR/$JOB.json.tmp" "$JOB_DIR/$JOB.json"
+  exit "$RC"
+fi
+
 if [ "${1:-}" = "browser" ]; then
   echo "🍰 Setting up the isolated browser..."
   apt-get install -y -q podman uidmap slirp4netns >/dev/null
@@ -432,7 +498,9 @@ if [ "${1:-}" = "browser" ]; then
   for _ in 1 2 3 4 5; do [ -d "$RUNTIME_DIR" ] && break; sleep 1; done
   sudo -u "$SERVICE_USER" env XDG_RUNTIME_DIR="$RUNTIME_DIR" HOME="$INSTALL_DIR" \
     podman build -t cakeagent-browser -f "$INSTALL_DIR/container/browser.Containerfile" "$INSTALL_DIR/container"
-  echo "✅ Browser ready. Restart the service: sudo systemctl restart $SERVICE_NAME"
+  # The service sandbox only picks up the new runtime dir at start.
+  systemctl restart "$SERVICE_NAME" 2>/dev/null || true
+  echo "✅ Browser ready."
   exit 0
 fi
 
@@ -470,6 +538,16 @@ fi
 if [ "${1:-}" = "privsep" ]; then
   echo "🍰 Enabling the privilege split..."
   command -v setfacl &>/dev/null || apt-get install -y -q acl >/dev/null
+  # Root changes owners/modes inside trees the service user can write. Stop
+  # everything running as that user first, and never follow a symlink: a
+  # planted link (e.g. groups -> /etc/sudoers.d) must not get group write.
+  systemctl stop "$SERVICE_NAME" 2>/dev/null || true
+  pkill -u "$SERVICE_USER" 2>/dev/null || true
+  id "$AGENT_USER" &>/dev/null && { pkill -u "$AGENT_USER" 2>/dev/null || true; }
+  for p in "$INSTALL_DIR" "$INSTALL_DIR/data" "$INSTALL_DIR/groups" "$INSTALL_DIR/data/tmp" \
+           "$INSTALL_DIR/data/downloads" "$INSTALL_DIR/agent-home"; do
+    if [ -L "$p" ]; then echo "   ❌ $p is a symlink — refusing." >&2; systemctl start "$SERVICE_NAME"; exit 1; fi
+  done
   AGENT_HOME="$INSTALL_DIR/agent-home"
   if ! id "$AGENT_USER" &>/dev/null; then
     useradd --system --shell /usr/sbin/nologin --home-dir "$AGENT_HOME" --no-create-home \
@@ -478,11 +556,11 @@ if [ "${1:-}" = "privsep" ]; then
   # Shared trees: setgid + default ACL so both users can read what the other
   # writes, whatever the creating process's umask is.
   share_dir() {
-    install -d -o "$SERVICE_USER" -g "$SERVICE_USER" -m 2770 "$1"
-    chgrp -R "$SERVICE_USER" "$1"
-    chmod -R g+rwX "$1"
-    find "$1" -type d -exec chmod g+s {} +
-    setfacl -R -m "g:$SERVICE_USER:rwX,d:g:$SERVICE_USER:rwX" "$1"
+    [ -d "$1" ] || install -d -o "$SERVICE_USER" -g "$SERVICE_USER" -m 2770 "$1"
+    find "$1" -xdev ! -type l -exec chgrp -h "$SERVICE_USER" {} + -exec chmod g+rwX {} +
+    find "$1" -xdev -type d -exec chmod g+s {} +
+    find "$1" -xdev ! -type l -exec setfacl -m "g:$SERVICE_USER:rwX" {} +
+    find "$1" -xdev -type d -exec setfacl -m "d:g:$SERVICE_USER:rwX" {} +
   }
   share_dir "$AGENT_HOME"; chown "$AGENT_USER" "$AGENT_HOME"
   share_dir "$INSTALL_DIR/groups"
@@ -493,7 +571,7 @@ if [ "${1:-}" = "privsep" ]; then
   chgrp "$SERVICE_USER" "$INSTALL_DIR" "$INSTALL_DIR/data"
   chmod 750 "$INSTALL_DIR"
   chmod 710 "$INSTALL_DIR/data"
-  find "$INSTALL_DIR/data" -mindepth 1 -maxdepth 1 ! -name tmp ! -name downloads -exec chmod -R go-rwx {} +
+  find "$INSTALL_DIR/data" -xdev -mindepth 1 ! -type l ! -path "$INSTALL_DIR/data/tmp*" ! -path "$INSTALL_DIR/data/downloads*" -exec chmod go-rwx {} +
   ENV_FILE="$INSTALL_DIR/.env"
   if grep -q '^CAKEAGENT_AGENT_USER=' "$ENV_FILE"; then
     sed -i "s|^CAKEAGENT_AGENT_USER=.*|CAKEAGENT_AGENT_USER=\"$AGENT_USER\"|" "$ENV_FILE"
@@ -609,6 +687,7 @@ if [ "${1:-}" = "update" ]; then
       exit 1
     fi
     install_helper "$VERIFIED/setup.sh"
+    ensure_packages
     sed -e "s|/opt/cakeagent|${INSTALL_DIR}|g" \
         -e "s|^ExecStart=/usr/bin/node |ExecStart=${NODE_BIN} |" \
         -e "s|User=cakeagent|User=${SERVICE_USER}|g" \
@@ -1055,9 +1134,8 @@ if [ "$NODE_VER" -lt 22 ]; then
   exit 1
 fi
 echo "   ✅ Node.js $(node -v)"
-# rsvg-convert renders the assistant's SVG avatar to PNG.
-command -v rsvg-convert &>/dev/null || sudo apt-get install -y -q librsvg2-bin >/dev/null 2>&1 || echo "   ⚠️  librsvg2-bin not installed (avatar rendering disabled)"
-command -v pdftotext &>/dev/null || sudo apt-get install -y -q poppler-utils >/dev/null 2>&1 || echo "   ⚠️  poppler-utils not installed (PDF invoices are read as images instead)"
+# rsvg-convert renders the avatar; pdftotext reads digital PDF invoices exactly.
+ensure_packages
 
 echo ""
 echo "2️⃣  Creating system user..."

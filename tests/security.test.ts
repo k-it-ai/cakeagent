@@ -59,6 +59,8 @@ const MUST_DENY: Array<[string, string]> = [
   ['mask ssh.service', 'sudo systemctl mask ssh.service'],
   ['kill networking', 'sudo systemctl kill networking'],
   ['systemctl cakeagent any verb', 'sudo systemctl restart cakeagent'],
+  ['agent cannot start root jobs', 'sudo bash /usr/local/lib/cakeagent/setup.sh run-job update'],
+  ['agent cannot run a job directly', 'sudo bash /usr/local/lib/cakeagent/setup.sh job privsep'],
   ['systemctl cakeagent status', 'sudo systemctl status cakeagent'],
   ['stop firewalld', 'sudo systemctl stop firewalld'],
   ['disable fail2ban', 'sudo systemctl disable fail2ban'],

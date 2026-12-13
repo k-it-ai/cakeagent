@@ -131,7 +131,7 @@ export function browserTools(state: RunState, dataDir: string): Array<SdkMcpTool
       },
       async (a) => {
         const deny = mainOnly(); if (deny) return deny;
-        if (!(await browserAvailable())) return text('The browser is not installed. Setup: sudo bash setup.sh browser (installs Podman and builds the container).');
+        if (!(await browserAvailable())) return text('The browser is not set up yet. Offer to set it up: server_job "browser" (the owner confirms; takes a few minutes).');
         const ref = a.ref ? (a.ref.startsWith('@') ? a.ref : `@${a.ref}`) : '';
         switch (a.action) {
           case 'open': {

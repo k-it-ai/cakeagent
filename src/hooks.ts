@@ -311,6 +311,10 @@ const BASH_DENY = [
 
   // System administration — allow service management, protect critical services
   /\bsystemctl\b.*\bcakeagent\b/,
+  // Root jobs (update/browser/privsep) start only via the server_job tool,
+  // which asks the owner first.
+  /\brun-job\b/,
+  /\bsetup\.sh\s+job\b/,
   /\bsystemctl\s+(stop|restart|start|disable|enable|mask|unmask|kill)\s+\S*\b(sshd?|networking)(\.service|\.socket)?\b/,
   /\bsystemctl\b.*\b(stop|disable)\b.*\b(nftables|firewalld|ufw|fail2ban)\b/,
   /\bsystemctl\b.*\bmask\b/,

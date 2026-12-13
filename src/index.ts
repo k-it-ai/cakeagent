@@ -10,6 +10,7 @@ import {
 } from './usage.js';
 import type { Lane, RateLimitInfo, UsageAlert } from './usage.js';
 import { safeUpdate, savePendingUpdate, takePendingUpdate, writeHealthMarker } from './update.js';
+import { jobTools, jobsAvailable, pendingJob, startJob, watchPendingJob } from './jobs.js';
 import { backupConfigured, backupDue, backupReport, backupRunning, lastBackup, runBackup } from './backup.js';
 import { initApprovals, resolveApproval, rejectAllApprovals, approvalTools } from './approvals.js';
 import { browserTools, stopBrowser } from './browser.js';
@@ -748,6 +749,18 @@ async function handleChatCommand(cmd: string, chatId: string): Promise<boolean> 
       return true;
     }
     case 'update': {
+      // Full update as a root job (code, installer, packages, health check,
+      // rollback) where the server has the job unit; else code only.
+      if (jobsAvailable()) {
+        try {
+          const r = await startJob('update', chatId);
+          await telegram.send(chatId, r === 'already running' ? 'An update is already running.' : 'Updating… I will restart and report back here.');
+          watchPendingJob((c, t) => telegram.send(c, t));
+        } catch (err) {
+          await telegram.send(chatId, `Could not start the update: ${(err as Error).message.slice(0, 200)}`);
+        }
+        return true;
+      }
       await telegram.send(chatId, 'Updating...');
       await selfUpdate(chatId);
       return true;
@@ -927,6 +940,7 @@ function featureTools(state: RunState) {
     ...browserTools(state, config.dataDir),
     ...approvalTools(state),
     ...secretTools(state, config.telegramChatId),
+    ...jobTools(state, config.telegramChatId, (chatId, t) => telegram.send(chatId, t)),
     ...personaTools(state, config.dataDir, {
       setName: (name) => telegram.setName(name),
       setPhoto: (png) => telegram.setProfilePhoto(png),
@@ -1455,6 +1469,8 @@ async function main() {
     const pending = takePendingUpdate(config.dataDir);
     if (pending) telegram.send(pending.chatId, `✅ Back up. ${pending.message}`).catch(() => {});
   }, 20_000).unref();
+  // A root job (update, privsep) may have restarted us: report it when done.
+  if (pendingJob()) watchPendingJob((c, t) => telegram.send(c, t));
 
   for await (const update of telegram.poll(abortController.signal)) {
     try {
