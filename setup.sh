@@ -5,14 +5,15 @@ set -euo pipefail
 # Skip for non-interactive modes (update, uninstall, install-config, remove-config, certbot, harden-sshd,
 # systemctl, apt, apt-get, nft, iptables, ip6tables, ufw, firewall-cmd, fail2ban-client, netfilter-persistent)
 if [ "${1:-}" != "update" ] && [ "${1:-}" != "uninstall" ] && [ "${1:-}" != "browser" ] && [ "${1:-}" != "privsep" ] && [ "${1:-}" != "secret" ] && \
-   [ "${1:-}" != "job" ] && [ "${1:-}" != "run-job" ] && \
+   [ "${1:-}" != "job" ] && [ "${1:-}" != "run-job" ] && [ "${1:-}" != "cloudtools" ] && \
    [ "${1:-}" != "install-config" ] && [ "${1:-}" != "remove-config" ] && \
    [ "${1:-}" != "certbot" ] && [ "${1:-}" != "harden-sshd" ] && \
    [ "${1:-}" != "systemctl" ] && [ "${1:-}" != "apt" ] && [ "${1:-}" != "apt-get" ] && \
    [ "${1:-}" != "nft" ] && [ "${1:-}" != "iptables" ] && [ "${1:-}" != "ip6tables" ] && \
    [ "${1:-}" != "ufw" ] && [ "${1:-}" != "firewall-cmd" ] && \
    [ "${1:-}" != "fail2ban-client" ] && [ "${1:-}" != "netfilter-persistent" ] && \
-   [ ! -t 0 ] && [ -e /dev/tty ]; then
+   [ ! -t 0 ] && [ -e /dev/tty ] && (: </dev/tty) 2>/dev/null; then
+  # Only when a terminal can really be opened (not in services or jobs).
   exec </dev/tty
 fi
 
@@ -477,8 +478,10 @@ if [ "${1:-}" = "job" ]; then
   COPY=$(mktemp /root/.cakeagent-job.XXXXXX)
   cp "$HELPER" "$COPY"
   printf '{"job":"%s","state":"running","started":%s}\n' "$JOB" "$(date +%s)" > "$JOB_DIR/$JOB.json"
-  "$BASH_BIN" "$COPY" "$JOB" > "$JOB_DIR/$JOB.log" 2>&1 < /dev/null
-  RC=$?
+  # Not `RC=$?` on its own line: with set -e a failing job would end this
+  # script before the result is written, and the bot would wait in vain.
+  RC=0
+  "$BASH_BIN" "$COPY" "$JOB" > "$JOB_DIR/$JOB.log" 2>&1 < /dev/null || RC=$?
   rm -f "$COPY"
   chmod 0644 "$JOB_DIR/$JOB.log"
   printf '{"job":"%s","state":"done","rc":%d,"finished":%s}\n' "$JOB" "$RC" "$(date +%s)" > "$JOB_DIR/$JOB.json.tmp"
@@ -508,7 +511,9 @@ if [ "${1:-}" = "cloudtools" ]; then
     dpkg -i "$TMPD/$DEB" >/dev/null
     rm -rf "$TMPD"
   fi
-  sudo -u "$SERVICE_USER" mkdir -p "$INSTALL_DIR/data/rclone"
+  # Holds drive tokens: orchestrator only.
+  install -d -m 0700 -o "$SERVICE_USER" -g "$SERVICE_USER" "$INSTALL_DIR/data/rclone"
+  chmod 0700 "$INSTALL_DIR/data/rclone"
   echo "✅ $(rclone version | head -1), $(restic version | cut -d' ' -f1-2)"
   exit 0
 fi
