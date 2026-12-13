@@ -260,7 +260,7 @@ export function secretTools(state: RunState, chatId: string): Array<SdkMcpToolDe
         const blocked = mainOnly(); if (blocked) return blocked;
         const site = siteOf(a.site);
         if (!site) return text('That does not look like a website domain.');
-        if (getLogin(site)) return text(`A login for ${site} already exists (${getLogin(site)!.username}). Use it, or forget_saved "login.${site}" first.`);
+        if (getLogin(site)) return text(`A login for ${site} already exists (${getLogin(site)!.username}). Use it, or forget_secret "login:${site}" first.`);
         createLogin(site, a.username);
         logAudit('login_created', site);
         return text(`Login for ${site} created (user ${a.username}, 20-character password stored encrypted). Fill it with browse fill_secret, secret "login:${site}".`);

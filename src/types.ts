@@ -239,7 +239,6 @@ export const VALID_THINKING_LEVELS = new Set(['off', 'low', 'medium', 'high']);
 export const VALID_TTS_VOICE_RE = /^[a-z]{2,3}-[A-Z]{2,4}-\w+Neural$/;
 export const VALID_STT_MODEL_RE = /^[a-z0-9-]{1,32}$/;
 export const MAX_SKILL_BYTES = 50 * 1024;
-export const MAX_MEMORY_BYTES = 50 * 1024;
 export const MAX_SCHEDULE_INTERVAL_MS = 365 * 24 * 60 * 60_000;
 
 // Runtime validation for settings loaded from disk or changed by the agent.
@@ -345,18 +344,6 @@ export interface RunState {
 
 export function createRunState(): RunState {
   return { pendingMessages: [], pendingFiles: [], pendingSchedules: [], approvalWaitMs: 0 };
-}
-
-// Keep the newest UTF-8 content without splitting a multi-byte character.
-// `String.prototype.slice(-N)` counts UTF-16 code units, so it can retain up
-// to 4N bytes and exceed a byte-oriented limit.
-export function truncateUtf8Tail(text: string, maxBytes: number): string {
-  if (maxBytes <= 0) return '';
-  const buf = Buffer.from(text, 'utf-8');
-  if (buf.length <= maxBytes) return text;
-  let start = buf.length - maxBytes;
-  while (start < buf.length && (buf[start]! & 0xc0) === 0x80) start++;
-  return buf.subarray(start).toString('utf-8');
 }
 
 // === Config ===

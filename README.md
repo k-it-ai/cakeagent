@@ -322,7 +322,7 @@ sudo systemctl status cakeagent             # Service status
 
 ### Updates
 
-`/update` and `setup.sh update` fetch, build and run the test suite before restarting. If the build or tests fail, the previous version is restored. `setup.sh update` also waits for the new version to report healthy and rolls back if it does not within 90 seconds.
+`/update` and `setup.sh update` fetch, build and run the test suite before restarting. If the build or tests fail, the previous version is restored. `setup.sh update` also waits for the new version to report healthy and rolls back if it does not within 90 seconds. `/update` from the chat updates the bot's code only; when a release changes the installer itself (the root helper, service file or system packages), run `setup.sh update` over SSH once — the bot tells you when.
 
 **Signed releases (optional).** Put your SSH public key in a root-owned file and the server installs only release tags you signed:
 

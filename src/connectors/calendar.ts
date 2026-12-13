@@ -112,10 +112,6 @@ export async function listEvents(fromIso: string, toIso: string): Promise<Calend
   return out.sort((a, b) => a.start.localeCompare(b.start));
 }
 
-export async function listCalendars(): Promise<string[]> {
-  return (await (await client()).fetchCalendars()).filter(isEventCalendar).map(calName);
-}
-
 function icsStamp(d: Date): string {
   return d.toISOString().replace(/[-:]/g, '').replace(/\.\d{3}/, '');
 }

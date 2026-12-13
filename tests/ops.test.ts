@@ -151,3 +151,19 @@ test('privsep: sudo drops to the agent user without forwarding HOME or odd names
   assert.deepEqual(args.slice(4), ['--', '/opt/cakeagent/node_modules/x/claude', '--print']);
   assert.equal(sudoArgs('u', { command: 'node', args: [], env: {} })[4 + 1], process.execPath);
 });
+
+test('update: a release that changes the installer says to run setup.sh update once', async () => {
+  const fake = (installerChanged: boolean) => async (cmd: string, args: string[]) => {
+    if (cmd !== 'git') return '';
+    if (args[0] === 'rev-parse' && args[1] === 'HEAD') return 'old';
+    if (args[0] === 'rev-parse' && args[1] === '--abbrev-ref') return 'origin/main';
+    if (args[0] === 'rev-parse') return 'new';
+    if (args[0] === 'diff' && installerChanged) throw new Error('differs');
+    return '';
+  };
+  const changed = await safeUpdate(fake(true), { signersFile: '/nonexistent' });
+  assert.equal(changed.status, 'updated');
+  assert.match(changed.message, /setup\.sh update/);
+  const same = await safeUpdate(fake(false), { signersFile: '/nonexistent' });
+  assert.doesNotMatch(same.message, /setup\.sh/);
+});

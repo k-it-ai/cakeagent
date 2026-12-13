@@ -43,8 +43,6 @@ const pending = new Map<string, Pending>();
 
 export function initApprovals(n: ApprovalNotifier | null): void { notifier = n; }
 
-export function pendingApprovalCount(): number { return pending.size; }
-
 function card(req: ApprovalRequest, label?: string): string {
   const who = label && label !== 'chat' ? ` (${label})` : '';
   const lines = [`🔐 *Approval needed*${who}`, req.title];

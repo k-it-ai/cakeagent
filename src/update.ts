@@ -96,7 +96,11 @@ export async function safeUpdate(run: Run, opts: { signersFile?: string } = {}):
     }
     return { status: 'failed', message: `Update to ${target.label} failed, rolled back. Reason: ${reason}`, before };
   }
-  return { status: 'updated', message: `Updated to ${target.label} (${target.ref.slice(0, 7)}).`, before, after: target.ref };
+  // Files root installs (helper, unit) only change with `setup.sh update`.
+  const installerChanged = await git(['diff', '--quiet', before, target.ref, '--', 'setup.sh', 'cakeagent.service'])
+    .then(() => false, () => true);
+  const note = installerChanged ? ' This release also changes the installer: run `sudo bash /opt/cakeagent/setup.sh update` on the server once to apply it.' : '';
+  return { status: 'updated', message: `Updated to ${target.label} (${target.ref.slice(0, 7)}).${note}`, before, after: target.ref };
 }
 
 // After a restart the new process reports the finished update once it is up.

@@ -384,7 +384,15 @@ export function callSetupTools(state: RunState): Array<SdkMcpToolDefinition<any>
               if (!id) return text('No outbound number yet (status).');
               if (!a.owner_number || validateNumber(a.owner_number)) return text('Need the owner\'s own number in international format (+49…).');
               const s = loadSettings();
-              const call = await vapi('/call', { method: 'POST', body: JSON.stringify(testCallBody(id, a.owner_number.replace(/[\s().-]/g, ''), s.assistantName, s.language)) });
+              const to = a.owner_number.replace(/[\s().-]/g, '');
+              // Every outgoing call costs money, so even the test needs a tap.
+              const decision = await requestApproval({
+                title: `📞 Test call to ${to}`,
+                detail: 'A 60-second call that only says the setup works.',
+                reason: 'Proves that outgoing calls work.',
+              }, state);
+              if (decision !== 'approved') return text('Test call not placed: not approved.');
+              const call = await vapi('/call', { method: 'POST', body: JSON.stringify(testCallBody(id, to, s.assistantName, s.language)) });
               logAudit('calls_test', String(call?.id ?? ''));
               return text('Test call started — the owner\'s phone should ring in a few seconds.');
             }

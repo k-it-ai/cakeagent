@@ -43,10 +43,6 @@ export function detectProvider(env: NodeJS.ProcessEnv = process.env): Provider {
   return 'subscription';
 }
 
-export function providerLabel(p: Provider): string {
-  return p === 'subscription' ? 'Claude subscription' : p === 'api' ? 'Anthropic API key' : 'OpenRouter';
-}
-
 /** Model id in the form the active backend expects. */
 export function providerModelId(model: string, provider: Provider): string {
   if (provider !== 'openrouter') {

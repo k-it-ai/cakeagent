@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import type { IncomingMessage, RegisteredGroup, ScheduledTask, CakeSettings } from './types.js';
 import {
   CakeSettingsSchema, DEFAULT_SETTINGS, normalizeSettings, redactSecrets,
-  MAX_SKILL_BYTES, MAX_MEMORY_BYTES,
+  MAX_SKILL_BYTES,
 } from './types.js';
 import { isPathInside, canonicalPath } from './security.js';
 import { log } from './logger.js';
@@ -665,7 +665,6 @@ export function hasRecentAuditEvent(event: string, sinceMs: number): boolean {
 
 // --- Cleanup ---
 
-export const MAX_MEMORY_SIZE = MAX_MEMORY_BYTES;
 
 export function closeDb(): void {
   db?.close();

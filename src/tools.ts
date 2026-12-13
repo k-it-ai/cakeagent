@@ -1,7 +1,7 @@
 import { createSdkMcpServer, tool } from '@anthropic-ai/claude-agent-sdk';
 import type { SdkMcpToolDefinition } from '@anthropic-ai/claude-agent-sdk';
 import * as z from 'zod';
-import { readFileSync, writeFileSync, existsSync, mkdirSync, unlinkSync, renameSync, statSync, lstatSync, chmodSync, openSync, fstatSync, closeSync, constants } from 'node:fs';
+import { readFileSync, existsSync, mkdirSync, unlinkSync, statSync, lstatSync, chmodSync } from 'node:fs';
 import { lookup } from 'node:dns/promises';
 import { randomBytes } from 'node:crypto';
 import { join, resolve } from 'node:path';
@@ -287,27 +287,6 @@ export function htmlToText(html: string): string {
   }
   // Collapse whitespace
   return text.replace(/\s+/g, ' ').trim();
-}
-
-function memoryWriteError(memPath: string): string | null {
-  try {
-    if (lstatSync(memPath).isSymbolicLink()) return 'memory.md is a symlink; refusing to follow it';
-  } catch { /* missing is fine */ }
-  return null;
-}
-
-function readFileNoFollow(filePath: string): string | null {
-  let fd: number | null = null;
-  try {
-    fd = openSync(filePath, constants.O_RDONLY | constants.O_NOFOLLOW);
-    if (!fstatSync(fd).isFile()) throw new Error('not a regular file');
-    return readFileSync(fd, 'utf-8');
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return null;
-    throw err;
-  } finally {
-    if (fd !== null) closeSync(fd);
-  }
 }
 
 function mcpConfigIsSymlink(): boolean {
