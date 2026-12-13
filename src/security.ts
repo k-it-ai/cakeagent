@@ -102,3 +102,13 @@ export function canonicalPath(filePath: string): string {
     }
   }
 }
+
+// Wrap outside content (mail, web pages, call transcripts, registry data) so
+// the model sees where it starts and ends. Markers inside the body are
+// defused first: otherwise a page could write "[/UNTRUSTED]" and continue
+// with text that looks like it came from us.
+export function untrustedBlock(label: string, body: string): string {
+  const safeLabel = label.replace(/[[\]\r\n]/g, ' ').slice(0, 80);
+  const defused = body.replace(/\[(\s*\/?\s*)UNTRUSTED/gi, '[$1untrusted-quote');
+  return `[UNTRUSTED ${safeLabel}]\n${defused}\n[/UNTRUSTED]`;
+}

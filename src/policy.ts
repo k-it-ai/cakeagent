@@ -15,7 +15,10 @@ import { normalizeCommand } from './hooks.js';
 import type { ApprovalRequest } from './approvals.js';
 import type { RunState } from './types.js';
 
-const READ_ONLY_VERB = /^(get|list|search|read|find|fetch|query|describe|show|lookup|check|count|view|download|export)(_|-|[A-Z]|$)/i;
+// Case-sensitive on purpose: with /i, [A-Z] would also match lowercase and
+// "getaway_send" would pass as a read. The first letter is lowercased before
+// the test, so "GetIssue" still counts.
+const READ_ONLY_VERB = /^(get|list|search|read|find|fetch|query|describe|show|lookup|check|count|view|download|export)(_|-|[A-Z]|$)/;
 
 /** Tools whose results are untrusted outside content. */
 export function taintSource(toolName: string): string | null {
@@ -59,7 +62,7 @@ export function bashApproval(command: string, state: RunState): ApprovalRequest 
 export function mcpApproval(toolName: string, input: unknown): ApprovalRequest | null {
   if (!isExternalMcpTool(toolName)) return null;
   const [, server = '', tool = ''] = toolName.split('__');
-  if (READ_ONLY_VERB.test(tool)) return null;
+  if (READ_ONLY_VERB.test(tool.charAt(0).toLowerCase() + tool.slice(1))) return null;
   let detail = '';
   try { detail = JSON.stringify(input, null, 1).slice(0, 1500); } catch { /* unprintable */ }
   return {
