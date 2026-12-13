@@ -5,6 +5,7 @@ import { isSafeOutboundUrl, canonicalPath, isPathInside } from './security.js';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { requestApproval, DEFAULT_APPROVAL_TIMEOUT_MS } from './approvals.js';
 import { bashApproval, mcpApproval, taintSource } from './policy.js';
+import { neverAllow, ruleFor, setRule } from './rules.js';
 import { homedir } from 'node:os';
 import { join, resolve, isAbsolute } from 'node:path';
 
@@ -563,9 +564,24 @@ export function createHooks(state: RunState, groupsDir = './groups', dataDir = D
         timeout: APPROVAL_HOOK_TIMEOUT_S,
         hooks: [async (input: HookInput) => {
           const toolName = 'tool_name' in input ? String(input.tool_name) : '';
-          const ask = mcpApproval(toolName, 'tool_input' in input ? input.tool_input : undefined);
+          // The owner's rules (rules.ts): block wins, then ask, then allow.
+          const [, server = '', tname = ''] = toolName.split('__');
+          const rule = ruleFor(server, tname);
+          if (rule === 'block') {
+            logAudit('rule_blocked', toolName);
+            return deny('The owner blocked this tool. Do not retry it or work around it; tell them if it matters.');
+          }
+          if (rule === 'allow') {
+            logAudit('rule_allowed', toolName);
+            return allow();
+          }
+          const ask = mcpApproval(toolName, 'tool_input' in input ? input.tool_input : undefined, rule === 'ask');
           if (!ask) return {};
-          const decision = await requestApproval(ask, state);
+          const target = `${server}:${tname}`;
+          const decision = await requestApproval(ask, state, DEFAULT_APPROVAL_TIMEOUT_MS, {
+            always: neverAllow(tname) ? undefined : () => { setRule(target, 'allow'); },
+            never: () => { setRule(target, 'block'); },
+          });
           if (decision !== 'approved') {
             return deny(decision === 'timeout'
               ? 'The owner did not answer the approval request in time.'

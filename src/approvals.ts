@@ -34,6 +34,14 @@ interface Pending {
   messageId: number;
   title: string;
   timer: NodeJS.Timeout;
+  rule?: RuleButtons;
+}
+
+/** Extra buttons that also save a rule (see rules.ts): ♾ Always / 🚫 Never. */
+export interface RuleButtons {
+  /** Shown only when this call may be allowed for good. */
+  always?: () => void;
+  never: () => void;
 }
 
 export const DEFAULT_APPROVAL_TIMEOUT_MS = 10 * 60_000;
@@ -55,6 +63,7 @@ export async function requestApproval(
   req: ApprovalRequest,
   state?: RunState,
   timeoutMs = DEFAULT_APPROVAL_TIMEOUT_MS,
+  rule?: RuleButtons,
 ): Promise<Decision> {
   if (!notifier) {
     logAudit('approval_unavailable', req.title.slice(0, 200));
@@ -65,10 +74,17 @@ export async function requestApproval(
   const started = Date.now();
   let messageId: number;
   try {
-    messageId = await notifier.send(card(req, state?.label), [[
+    const rows = [[
       { text: '✅ Approve', data: `ap:${id}:y` },
       { text: '❌ Reject', data: `ap:${id}:n` },
-    ]]);
+    ]];
+    if (rule) {
+      rows.push([
+        ...(rule.always ? [{ text: '♾ Always', data: `ap:${id}:a` }] : []),
+        { text: '🚫 Never', data: `ap:${id}:b` },
+      ]);
+    }
+    messageId = await notifier.send(card(req, state?.label), rows);
   } catch (err) {
     log.error({ context: 'approvals', err: (err as Error).message }, 'Could not send approval card');
     return 'rejected';
@@ -76,19 +92,25 @@ export async function requestApproval(
 
   const decision = await new Promise<Decision>(resolve => {
     const timer = setTimeout(() => settle(id, 'timeout'), timeoutMs);
-    pending.set(id, { resolve, messageId, title: req.title, timer });
+    pending.set(id, { resolve, messageId, title: req.title, timer, rule });
   });
   if (state) state.approvalWaitMs += Date.now() - started;
   logAudit(`approval_${decision}`, `${id} ${req.title.slice(0, 200)}`);
   return decision;
 }
 
-function settle(id: string, decision: Decision): boolean {
+function settle(id: string, decision: Decision, saved?: 'always' | 'never'): boolean {
   const p = pending.get(id);
   if (!p) return false;
   pending.delete(id);
   clearTimeout(p.timer);
-  const mark = decision === 'approved' ? '✅ Approved' : decision === 'rejected' ? '❌ Rejected' : '⌛ Expired';
+  let mark = decision === 'approved' ? '✅ Approved' : decision === 'rejected' ? '❌ Rejected' : '⌛ Expired';
+  try {
+    if (saved === 'always' && p.rule?.always) { p.rule.always(); mark = '♾ Approved, from now on without asking'; }
+    if (saved === 'never' && p.rule) { p.rule.never(); mark = '🚫 Rejected, from now on blocked'; }
+  } catch (err) {
+    log.error({ context: 'approvals', err: (err as Error).message }, 'Could not save the rule');
+  }
   notifier?.edit(p.messageId, `${mark}: ${p.title}`).catch(() => {});
   p.resolve(decision);
   return true;
@@ -96,9 +118,12 @@ function settle(id: string, decision: Decision): boolean {
 
 /** Handle a button press. Returns false when the request is no longer open. */
 export function resolveApproval(data: string): boolean {
-  const m = /^ap:([0-9a-f]{12}):([yn])$/.exec(data);
+  const m = /^ap:([0-9a-f]{12}):([ynab])$/.exec(data);
   if (!m) return false;
-  return settle(m[1]!, m[2] === 'y' ? 'approved' : 'rejected');
+  const k = m[2];
+  // "Always" only where the card offered it; anything else counts as Approve.
+  if (k === 'a' && !pending.get(m[1]!)?.rule?.always) return settle(m[1]!, 'approved');
+  return settle(m[1]!, k === 'y' || k === 'a' ? 'approved' : 'rejected', k === 'a' ? 'always' : k === 'b' ? 'never' : undefined);
 }
 
 /** /stop and shutdown: reject everything that is still waiting. */

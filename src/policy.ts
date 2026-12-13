@@ -59,15 +59,16 @@ export function bashApproval(command: string, state: RunState): ApprovalRequest 
   return null;
 }
 
-export function mcpApproval(toolName: string, input: unknown): ApprovalRequest | null {
+/** `force`: the owner set "ask" for this tool, so reads ask too. */
+export function mcpApproval(toolName: string, input: unknown, force = false): ApprovalRequest | null {
   if (!isExternalMcpTool(toolName)) return null;
   const [, server = '', tool = ''] = toolName.split('__');
-  if (READ_ONLY_VERB.test(tool.charAt(0).toLowerCase() + tool.slice(1))) return null;
+  if (!force && READ_ONLY_VERB.test(tool.charAt(0).toLowerCase() + tool.slice(1))) return null;
   let detail = '';
   try { detail = JSON.stringify(input, null, 1).slice(0, 1500); } catch { /* unprintable */ }
   return {
     title: `Use ${server}: ${tool.replace(/_/g, ' ')}`,
     detail,
-    reason: 'Integrations need your OK before they change anything.',
+    reason: force ? 'You asked to approve this every time.' : 'Integrations need your OK before they change anything.',
   };
 }

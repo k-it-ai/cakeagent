@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import * as store from './store.js';
 import { createTools, isAllowedOutboundFile, cleanupExpiredMcpInstalls } from './tools.js';
 import { createHooks } from './hooks.js';
@@ -18,6 +19,7 @@ import { backupTools, cleanupPreRestore, takeRestoreNote } from './restore.js';
 import { initApprovals, resolveApproval, rejectAllApprovals, approvalTools } from './approvals.js';
 import { browserTools, maybeRefreshBrowser, stopBrowser } from './browser.js';
 import { closeRelays } from './mcpproxy.js';
+import { loadRules, removeRule, ruleTools, rulesText } from './rules.js';
 import { personaTools } from './persona.js';
 import { secretTools, initSecretCapture, interceptSecret, cancelAllCaptures } from './secrets.js';
 import { initVoice, transcribeAudio, synthesizeSpeech, checkVoiceDeps, edgeTtsPath } from './voice.js';
@@ -265,6 +267,7 @@ function refreshBotCommands(force = false) {
     { command: 'pause', description: 'Pause background tasks' },
     { command: 'resume', description: 'Resume background tasks' },
     { command: 'backup', description: 'Backup status (or /backup now)' },
+    { command: 'rules', description: 'Your approval rules' },
     { command: 'settings', description: 'Open settings menu' },
     { command: 'skills', description: 'Installed skills' },
     { command: 'reset', description: 'Reset conversation session' },
@@ -472,7 +475,7 @@ const startTime = Date.now();
 log.info({ context: "startup", model: settings.model, mainChat: config.telegramChatId }, "CakeAgent started");
 
 const COMMANDS_HELP =
-  '/status — Bot status\n/usage — Usage and limits\n' +
+  '/status — Bot status\n/usage — Usage and limits\n/rules — Your approval rules\n' +
   '/stop — Stop what I am doing right now\n/pause — Pause background tasks · /resume — Resume them\n' +
   '/backup — Backup status · /backup now — Run one now · /backup check — Test-read it\n' +
   '/settings — Settings menu\n/skills — Installed skills\n' +
@@ -662,6 +665,26 @@ async function installVoiceDeps(chatId: string, toggleKey: 'voiceReceive' | 'voi
   }
 }
 
+// /rules: the owner's approval rules, one 🗑 button each. The button names
+// the rule by position and a short hash, so a changed list cannot remove the
+// wrong one.
+const ruleId = (target: string) => createHash('sha256').update(target).digest('hex').slice(0, 10);
+
+async function sendRules(chatId: string): Promise<void> {
+  const rules = loadRules();
+  const buttons = rules.map((r, i) => [{ text: `🗑 ${r.action} ${r.target}`.slice(0, 60), data: `rl:${i}:${ruleId(r.target)}` }]);
+  if (buttons.length) await telegram.sendButtons(chatId, rulesText(rules), buttons);
+  else await telegram.send(chatId, rulesText(rules));
+}
+
+function handleRuleButton(data: string): string {
+  const m = /^rl:(\d{1,2}):([0-9a-f]{10})$/.exec(data);
+  const rule = m ? loadRules()[Number(m[1])] : undefined;
+  if (!rule || ruleId(rule.target) !== m![2]) return 'This list is out of date — send /rules again.';
+  removeRule(rule.target);
+  return `Removed: ${rule.action} ${rule.target}`;
+}
+
 async function handleChatCommand(cmd: string, chatId: string): Promise<boolean> {
   const command = cmd.replace(/^\//, '').split(/\s|@/)[0].toLowerCase();
   const groupFolder = resolveGroup(chatId);
@@ -669,7 +692,7 @@ async function handleChatCommand(cmd: string, chatId: string): Promise<boolean> 
   // Global/privileged controls are restricted to the owner's main chat. Group
   // members must not be able to change the model, restart/update the service,
   // or manage global integrations through a group conversation.
-  if (['settings', 'update', 'restart', 'usage', 'stop', 'pause', 'resume', 'backup'].includes(command) && groupFolder !== 'main') {
+  if (['settings', 'update', 'restart', 'usage', 'stop', 'pause', 'resume', 'backup', 'rules'].includes(command) && groupFolder !== 'main') {
     await telegram.send(chatId, `/${command} is only available in the main chat.`);
     return true;
   }
@@ -711,6 +734,10 @@ async function handleChatCommand(cmd: string, chatId: string): Promise<boolean> 
     }
     case 'usage': {
       await telegram.send(chatId, usageReport(detectProvider(), store.loadSettings()));
+      return true;
+    }
+    case 'rules': {
+      await sendRules(chatId);
       return true;
     }
     case 'stop': {
@@ -950,6 +977,7 @@ function featureTools(state: RunState) {
     ...callSetupTools(state),
     ...browserTools(state, config.dataDir),
     ...approvalTools(state),
+    ...ruleTools(state),
     ...secretTools(state, config.telegramChatId),
     ...jobTools(state, config.telegramChatId, (chatId, t) => telegram.send(chatId, t)),
     ...connectionTools(state, () => restartWatchers()),
@@ -1549,6 +1577,13 @@ async function handleUpdate(update: TelegramUpdate, lastProcessed: Map<string, n
     if (cq.data.startsWith('fb:')) {
       const answer = await handleFeedback(cq.data);
       await telegram.answerCallback(cq.id, answer.slice(0, 190));
+      return;
+    }
+    if (cq.data.startsWith('rl:')) {
+      const answer = handleRuleButton(cq.data);
+      await telegram.answerCallback(cq.id, answer.slice(0, 190));
+      const rules = loadRules();
+      await telegram.editMessage(cq.chatId, cq.messageId, `${answer}\n\n${rulesText(rules)}`);
       return;
     }
     if (cq.data.startsWith('ap:')) {

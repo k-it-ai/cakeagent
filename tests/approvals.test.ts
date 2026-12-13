@@ -100,3 +100,50 @@ test('hooks: sudo waits for the owner and is denied on reject', async () => {
   const out = await pending as { hookSpecificOutput?: { permissionDecision?: string } };
   assert.equal(out.hookSpecificOutput?.permissionDecision, 'deny');
 });
+
+test('hooks: owner rules on integrations — block, ask, allow, Always button', async () => {
+  const { setRule, removeRule, ruleFor } = await import('../src/rules.js');
+  const state = createRunState();
+  state.currentGroupFolder = 'main';
+  const hooks = createHooks(state, join(tmp, 'groups'), join(tmp, 'data'));
+  const hook = hooks.PreToolUse.find(h => h.matcher === '^mcp__')!.hooks[0]!;
+  const call = (tool_name: string) => hook({
+    hook_event_name: 'PreToolUse', session_id: 's', transcript_path: '', cwd: tmp,
+    tool_name, tool_input: {}, tool_use_id: 't',
+  } as unknown as HookInput, 't', { signal: new AbortController().signal }) as Promise<{ hookSpecificOutput?: { permissionDecision?: string } }>;
+  const before = cards.length;
+
+  setRule('notion', 'block');
+  assert.equal((await call('mcp__notion__search')).hookSpecificOutput?.permissionDecision, 'deny');
+  setRule('cakeagent:place_call', 'block');
+  assert.equal((await call('mcp__cakeagent__place_call')).hookSpecificOutput?.permissionDecision, 'deny');
+  removeRule('notion'); removeRule('cakeagent:place_call');
+
+  // "ask" makes even a read wait for a card.
+  setRule('notion', 'ask');
+  const asked = call('mcp__notion__search');
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(cards.length, before + 1);
+  resolveApproval(cards.at(-1)!.data[0]!);
+  assert.equal((await asked).hookSpecificOutput?.permissionDecision, 'allow');
+  removeRule('notion');
+
+  // ♾ Always on a create call saves an allow rule; the next call needs no card.
+  const first = call('mcp__notion__create_page');
+  await new Promise(r => setTimeout(r, 10));
+  const always = cards.at(-1)!.data.find(d => d.endsWith(':a'))!;
+  resolveApproval(always);
+  assert.equal((await first).hookSpecificOutput?.permissionDecision, 'allow');
+  assert.equal(ruleFor('notion', 'create_page'), 'allow');
+  const n = cards.length;
+  assert.equal((await call('mcp__notion__create_page')).hookSpecificOutput?.permissionDecision, 'allow');
+  assert.equal(cards.length, n, 'no card for an allowed tool');
+  removeRule('notion:create_page');
+
+  // A never-list tool gets no Always button.
+  const del = call('mcp__notion__delete_page');
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(cards.at(-1)!.data.some(d => d.endsWith(':a')), false);
+  resolveApproval(cards.at(-1)!.data[1]!);
+  assert.equal((await del).hookSpecificOutput?.permissionDecision, 'deny');
+});
