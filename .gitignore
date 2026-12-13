@@ -9,3 +9,4 @@ whisper.cpp/
 groups/*/conversations/
 .DS_Store
 coverage/
+agent-home/

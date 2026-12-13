@@ -7,11 +7,11 @@
 [![Build](https://github.com/k-it-ai/cakeagent/actions/workflows/build.yml/badge.svg)](https://github.com/k-it-ai/cakeagent/actions/workflows/build.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-A personal AI agent you can actually read — around 5,300 lines of TypeScript across 12 source files and 3 runtime dependencies.
+A personal AI agent you can actually read — around 9,000 lines of TypeScript and 7 runtime dependencies.
 
-CakeAgent connects Claude to Telegram and gives it tools, voice, scheduling, file access, web fetch, and code execution. New capabilities come from two ecosystems: **MCP** (runtime tool servers) and **skills.sh** (knowledge-driven CLI integrations). Ask "add Google Calendar" in chat and it installs itself.
+CakeAgent connects Claude to Telegram and gives it tools, voice, scheduling, file access, web fetch, and code execution. It can also read and send your mail, keep your calendar, file receipts, make phone calls and browse the web — each one asks you before it acts for you. New capabilities come from two ecosystems: **MCP** (runtime tool servers) and **skills.sh** (knowledge-driven CLI integrations). Ask "add Google Calendar" in chat and it installs itself.
 
-Runs as a single Node.js 22+ process under a dedicated system user. No containers, no web UI, no open ports.
+Runs as a single Node.js 22+ process under a dedicated system user. No web UI, no open ports. (The optional browser runs in a rootless Podman container.)
 
 ---
 
@@ -19,12 +19,12 @@ Runs as a single Node.js 22+ process under a dedicated system user. No container
 
 Open-source AI assistants have a bloat problem. The popular ones ship 400K+ lines of code, 50+ dependencies, WebSocket control planes, and custom plugin marketplaces — then get hit with critical RCE vulnerabilities and tens of thousands of exposed instances. Their plugin ecosystems? Some have been found to leak credentials.
 
-CakeAgent does almost nothing itself and lets the ecosystem do the rest. The entire codebase is ~5,300 lines across 12 files. Integrations come from two open ecosystems — MCP (thousands of tool servers) and skills.sh (CLI knowledge packs). No custom plugin format, no marketplace.
+CakeAgent does little itself and lets the ecosystem do the rest. The entire codebase is ~9,000 lines. Integrations come from two open ecosystems — MCP (thousands of tool servers) and skills.sh (CLI knowledge packs). No custom plugin format, no marketplace.
 
 | | CakeAgent | Popular alternatives |
 |---|---|---|
-| **Source code** | ~5,300 LOC, ~12 files | 400K+ LOC, 50+ modules |
-| **Dependencies** | 3 | 47+ direct |
+| **Source code** | ~9,000 LOC | 400K+ LOC, 50+ modules |
+| **Dependencies** | 7 | 47+ direct |
 | **Open ports** | 0 | WebSocket, HTTP API |
 | **Telegram** | ~400 LOC raw `fetch()` | Framework + adapter |
 | **Integrations** | MCP + skills.sh | Custom plugin marketplace |
@@ -51,7 +51,7 @@ cd cakeagent
 sudo bash setup.sh
 ```
 
-The setup script creates a `cakeagent` system user, installs everything to `/opt/cakeagent`, asks for your Telegram bot token and Claude credentials, and starts the service. Once running, send your bot a message — it walks you through the rest (name, personality, voice, integrations).
+The setup script creates a `cakeagent` system user, installs everything to `/opt/cakeagent`, asks for your Telegram bot token and Claude credentials, offers the optional features, and starts the service. The agent then says hello first: it picks a name, draws its own avatar, and asks a few questions about you.
 
 The setup script:
 
@@ -62,7 +62,13 @@ The setup script:
 5. Asks for your **Telegram bot token** — [get one from @BotFather](https://t.me/BotFather)
 6. Asks for your **Telegram user ID** — [get it from @userinfobot](https://t.me/userinfobot)
 7. Asks for **Claude authentication** (see below)
-8. Installs and starts the systemd service
+8. Offers the optional features — each is a yes/no question you can skip:
+   - **Mail and calendar** — IMAP/SMTP and CalDAV with an app password (Gmail, iCloud, Fastmail, any provider)
+   - **Cloud files** — rclone (Google Drive, iCloud Drive, Dropbox, OneDrive, WebDAV, S3 …)
+   - **Encrypted backup** — restic to your cloud files, nightly
+   - **Phone calls** — Vapi
+   - **Browser** — isolated Chromium in Podman
+9. Installs and starts the systemd service
 
 ### Claude authentication
 
@@ -70,6 +76,9 @@ The setup script:
 |--------|-----------------|----------|
 | **Subscription token** (recommended) | Install [Claude Code CLI](https://www.npmjs.com/package/@anthropic-ai/claude-code), run `claude setup-token`, copy the `sk-ant-oat...` token (valid 1 year) | `CLAUDE_CODE_OAUTH_TOKEN` in `.env` |
 | **API key** | [console.anthropic.com/settings/keys](https://console.anthropic.com/settings/keys), copy the `sk-ant-api...` key | `ANTHROPIC_API_KEY` in `.env` |
+| **OpenRouter** | [openrouter.ai/keys](https://openrouter.ai/keys), copy the `sk-or-...` key | `ANTHROPIC_AUTH_TOKEN` + `ANTHROPIC_BASE_URL` in `.env` |
+
+`/usage` shows what you have used. With a subscription it shows the limit windows Claude reports; with a key, spend per day. At 80% you get a warning, at 90% background tasks pause (chat keeps working). Both thresholds and an optional daily budget are in `settings.json`.
 
 ### Uninstall
 
@@ -93,7 +102,7 @@ Removes the systemd service, the `cakeagent` user, the sudoers entry, and `/opt/
        │                     │                    │
 ┌──────┴──────┐       ┌──────┴──────┐      ┌──────┴──────────┐
 │   SQLite    │       │    Voice    │      │ Security Hooks  │
-│ (store.ts)  │       │  STT / TTS  │      │  (5 PreToolUse  │
+│ (store.ts)  │       │  STT / TTS  │      │  (9 PreToolUse  │
 └─────────────┘       └─────────────┘      │  + SubagentStart│
                                            │   + PreCompact) │
                                            └──────┬──────────┘
@@ -101,7 +110,7 @@ Removes the systemd service, the `cakeagent` user, the sudoers entry, and `/opt/
        │              Tool Layer                   │
        │                                           │
        │  ┌─────────────┐ ┌───────────┐ ┌───────┐  │
-       │  │  23 Built-in│ │ External  │ │Skills │  │
+       │  │ ~50 Built-in│ │ External  │ │Skills │  │
        │  │  MCP Tools  │ │ MCP (.mcp)│ │(.sh)  │  │
        │  └─────────────┘ └───────────┘ └───────┘  │
        └───────────────────────────────────────────┘
@@ -113,13 +122,15 @@ Messages go through three layers. Most never reach the Claude API:
 2. **Commands** (`/status`, `/settings`, `/update`, etc.) — handled in the orchestrator
 3. **Everything else** — sent to Claude as a prompt with conversation context and persistent memory
 
+Two lanes run side by side: **chat** (your messages) and **background** (scheduled tasks, mail triage, memory upkeep). A long background job never blocks a reply. `/stop` ends whatever is running now; `/pause` holds all background work until `/resume`.
+
 ---
 
 ## Features
 
 ### First run
 
-On your first message, CakeAgent detects empty memory and starts an onboarding conversation — asks your name, language, personality, and suggests integrations. Everything is saved to `settings.json` and `memory.md`.
+After install the agent writes first. It picks a name, draws an SVG avatar (rendered locally with `rsvg-convert` and set as the bot's profile photo), then asks your name, language and city. You can rename or redraw it any time ("call yourself Juno", "make your avatar blue").
 
 ### Streaming
 
@@ -127,17 +138,48 @@ Responses are streamed as the agent works. Intermediate text (thinking, progress
 
 ### Memory and autonomous behavior
 
-The agent has persistent memory in `data/memory.md`, injected into every prompt automatically. When you say "remember that..." or "from now on...", the agent writes to memory. Memory survives restarts and `/reset`.
+Memory is a small index plus topic files (`data/memory/<topic>.md`, e.g. `profile`, `work`, `health`). Every prompt gets the index — one summary line per topic — and the agent reads a topic in full only when it needs it. This keeps prompts short as memory grows. When you say "remember that..." it writes to the right topic. Memory survives restarts and `/reset`; an old `memory.md` is moved into `general.md` on first start.
 
-Two system tasks run automatically (configurable via settings, disable by setting cron to empty string):
+Three system tasks run automatically (configurable via settings, disable by setting cron to empty string):
 
 | Task | Default schedule | What it does |
 |------|-----------------|-------------|
 | **Morning check-in** | 8:57am daily | Reviews memory and scheduled tasks, sends a brief daily summary |
-| **Dream** | 3:23am daily | Consolidates memory — removes outdated entries, merges duplicates, fixes contradictions |
+| **Evening note** | 8:47pm daily | A short, humble wrap-up: what happened, what is coming tomorrow. Skipped on quiet days |
+| **Dream** | 3:23am daily | Tidies memory topics — removes outdated entries, merges duplicates, fixes contradictions |
 
 
 Scheduling uses standard 5-field cron expressions (`minute hour day month weekday`). Missed tasks are recovered on restart — one-shot tasks fire, recurring tasks silently advance.
+
+### Mail, calendar and files
+
+With mail set up, the agent watches your inbox (IMAP IDLE — push, not polling) and decides what deserves a ping:
+
+1. **Your rules** — "always tell me about mail from my landlord", "never about LinkedIn"
+2. **Cheap signals** — newsletters and bulk senders are dropped without asking a model
+3. **A fast model** sorts the rest into urgent / important / normal / low. It has no tools, so a hostile email can at most change a label
+
+Urgent mail arrives right away, important mail as a silent message, the rest goes into the morning digest. Quiet hours (default 22–7) hold everything but urgent mail. Each alert has 👍 / 👎 / "always" buttons; the agent learns from them.
+
+It can search and read mail, save attachments, draft replies and send from your own address — **sending always shows you the full mail first and waits for your OK.** Calendar (CalDAV) gives it your events and lets it add new ones. Cloud files go through rclone; uploads ask first.
+
+### Receipts and documents
+
+Send a photo or PDF of a receipt, invoice or letter. The agent reads it, files it as `data/receipts/2026/03/2026-03-14_ikea_89.90EUR.pdf`, catches duplicates, and copies it to your cloud folder (`Receipts/` by default). "What did I spend on food in March?" and "export last quarter as CSV" work out of the box.
+
+### Phone calls
+
+With [Vapi](https://vapi.ai) set up, the agent can call a business for you — book an appointment, ask opening hours, reschedule. You approve each call (number, goal, and what it may share). The voice agent says up front that it is an AI assistant calling on your behalf, never pays or agrees to contracts, and hangs up after the time limit (10 min by default). When the call ends you get the summary and transcript.
+
+Pipeline: Deepgram Nova-3 (speech-to-text, many languages) → Claude Haiku (conversation) → Vapi voice. Vapi's free numbers are US-only and **cannot call out**; import a Twilio, Telnyx or Vonage number in Vapi → Phone Numbers.
+
+### Browser
+
+For sites without an API, the agent drives a real Chromium ([agent-browser](https://github.com/vercel-labs/agent-browser)) inside a rootless Podman container: read-only root, no capabilities, memory and process limits, no access to the host's loopback, destroyed after 10 idle minutes. Page text is marked as untrusted. It refuses to type card numbers. Set up with `sudo bash /opt/cakeagent/setup.sh browser`.
+
+### Saved details
+
+Addresses and similar details you want reused ("my home address", "the office") are stored encrypted (AES-256-GCM) with a key that systemd hands to the service at start (`systemd-creds`, tied to the machine when a TPM or host key is available). Postal codes are checked per country.
 
 ### Voice
 
@@ -178,7 +220,17 @@ CakeAgent:  Installed. Available now.
 | `install_skill` / `remove_skill` / `list_skills` / `read_skill` | Manage skills.sh integrations |
 | `get_settings` / `update_settings` | Read or change settings (main only) |
 | `register_group` / `list_groups` | Manage Telegram group chats (main only) |
-| `update_memory` / `rewrite_memory` | Persistent memory across sessions |
+| `update_memory` / `read_memory` / `rewrite_memory` | Topic memory |
+| `ask_owner` | Ask you a yes/no question with buttons and wait for the answer |
+| `set_persona` | Change the agent's name or avatar |
+| `file_receipt` / `list_receipts` / `export_receipts` / `delete_receipt` | Receipt archive |
+| `list_mail` / `search_mail` / `read_mail` / `save_mail_attachment` / `draft_mail` / `send_mail` / `move_mail` | Mail (when set up) |
+| `calendar_list` / `calendar_add` | Calendar (when set up) |
+| `drive_list` / `drive_download` / `drive_upload` | Cloud files via rclone (when set up) |
+| `save_address` / `get_address` / `list_saved` / `forget_saved` | Encrypted saved details |
+| `watch_digest` / `watch_rule` | Mail alerts and rules |
+| `place_call` / `list_calls` | Phone calls (when set up) |
+| `browse` | Isolated browser (when set up) |
 | `search_messages` / `list_audit_events` | Full-text message search (FTS5) and security audit review |
 
 ---
@@ -196,7 +248,17 @@ CakeAgent gives Claude real system access — it installs packages, manages serv
 | **Runtime checks** | Prompt injection detection, memory/skill content sanitization, startup permission auto-fix (`.env`, `data/`, `.mcp.json`, `credentials/`) |
 | **Structured logging** | JSON lines to stdout/stderr (`log.info/warn/error({fields}, message)`); `LOG_LEVEL` env var; secrets auto-redacted |
 
+| **Approvals** | Sending mail, placing calls, uploading files, any `sudo` command, and write actions of external MCP tools show you a card with ✅ / ❌ and wait (10 min, then no). |
+| **Taint rule** | Once a task has read outside content (web, mail, calendar, browser, external tools), every shell command beyond simple reads needs your OK. A web page cannot quietly make the agent run `curl … | sh`. |
+| **Untrusted fences** | Outside content reaches the model wrapped in `[UNTRUSTED …]` markers; markers inside the content are defused so it cannot close its own fence. |
+| **Secrets** | Mail/backup/Vapi credentials stay in the orchestrator; the agent sees paths and tools, never passwords. Saved details are encrypted at rest. |
+| **Privilege split (opt-in)** | `sudo bash setup.sh privsep` runs Claude Code and its shell as a second user, `cakeagent-agent`. It cannot read the orchestrator's environment or `data/`, only `data/tmp` and `data/downloads`. |
+
 Additional hooks: **SubagentStart** logs all subagent launches to audit. **PreCompact** archives conversations on context compaction.
+
+Prompt-injection behaviour has its own regression tests (`tests/injection.test.ts`).
+
+**Known limits.** The browser container can reach your local network (only the host's loopback is blocked) — add a firewall rule if that matters to you. The agent's main-chat shell is powerful by design; approvals and the taint rule reduce, not remove, the risk of a hostile page talking it into something.
 
 Every tool call is logged to the SQLite `audit_log` table. Injection attempts are logged with sender and content.
 
@@ -209,16 +271,53 @@ Every tool call is logged to the SQLite `audit_log` table. Injection attempts ar
 | `/status` | Model, uptime, skills, active tasks, voice status |
 | `/settings` | Inline keyboard — model (Haiku/Sonnet/Opus), thinking level, voice in/out, morning brief |
 | `/skills` | List installed skills with source and install date |
+| `/usage` | Usage, limits and spend |
+| `/stop` | Stop whatever is running right now |
+| `/pause` / `/resume` | Hold or release background tasks |
+| `/backup` | Backup status; `/backup now` runs one |
 | `/reset` | Clear conversation session (keeps memory and settings) |
-| `/update` | Pull latest code, rebuild, restart |
+| `/update` | Update, run the tests, restart; rolls back on failure |
 | `/restart` | Restart without updating |
 | `/help` | List commands |
 
 ```bash
-sudo bash /opt/cakeagent/setup.sh update    # Same as /update
+sudo bash /opt/cakeagent/setup.sh update    # Same as /update, plus a health check after restart
+sudo bash /opt/cakeagent/setup.sh browser   # Install Podman and build the browser container
+sudo bash /opt/cakeagent/setup.sh privsep   # Run the agent as a second, weaker user
 sudo journalctl -u cakeagent -f             # Live logs
 sudo systemctl status cakeagent             # Service status
 ```
+
+### Updates
+
+`/update` and `setup.sh update` fetch, build and run the test suite before restarting. If the build or tests fail, the previous version is restored. `setup.sh update` also waits for the new version to report healthy and rolls back if it does not within 90 seconds.
+
+**Signed releases (optional).** Put your SSH public key in a root-owned file and the server installs only release tags you signed:
+
+```bash
+# On the server, once:
+echo "you@example.com ssh-ed25519 AAAA…" | sudo tee /etc/cakeagent/allowed_signers
+# When releasing, on your machine:
+git config gpg.format ssh && git config user.signingkey ~/.ssh/id_ed25519.pub
+git tag -s v1.4.0 -m "v1.4.0" && git push origin v1.4.0
+```
+
+Without that file the server follows the `main` branch.
+
+### Backup and restore
+
+Backups are encrypted with restic (the repository password is required; there is no unencrypted mode). Every night after 03:00 the agent snapshots the database, memory, receipts, settings, group folders and the key for saved details to `cakeagent-backup` on your cloud remote. It keeps 7 daily, 4 weekly and 6 monthly snapshots.
+
+**Store the backup password somewhere safe outside the server** (a password manager). Without it the backup cannot be read — by anyone, including you.
+
+Restore on a new server:
+
+1. Install CakeAgent with `setup.sh` and set up the same cloud remote. Then stop the service: `sudo systemctl stop cakeagent`
+2. `cd /opt/cakeagent && sudo -u cakeagent RESTIC_PASSWORD='…' RCLONE_CONFIG=data/rclone/rclone.conf restic -r rclone:cloud:cakeagent-backup restore latest --target /tmp/restore`
+3. Copy the data back: `sudo cp -a /tmp/restore/data/. data/ && sudo cp -a /tmp/restore/groups/. groups/`
+4. Put the database in place: `sudo rm -f data/store.db-wal data/store.db-shm && sudo cp data/backup/store.db data/store.db`
+5. Restore the key for saved details: `sudo cp data/backup/vault.key /etc/credstore/cakeagent-vault && sudo chmod 600 /etc/credstore/cakeagent-vault && sudo rm -f /etc/credstore.encrypted/cakeagent-vault`, then `sudo bash setup.sh update` to rewrite the service drop-in
+6. `sudo chown -R cakeagent:cakeagent data groups && sudo systemctl start cakeagent && sudo rm -rf /tmp/restore`
 
 ---
 
