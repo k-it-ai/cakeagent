@@ -142,6 +142,20 @@ export interface CakeSettings {
   usageWarnPercent: number;
   usagePausePercent: number;
   dailyBudgetUsd: number;
+  // Language the assistant speaks on calls and in proactive messages (BCP 47,
+  // e.g. "en", "de", "de-AT").
+  language: string;
+  // Receipts: drive folder for filed originals ("" = keep them local only).
+  receiptsDriveFolder: string;
+  // Evening note (cron, "" = off).
+  eveningNoteCron: string;
+  // Watchers: push new important mail. Quiet hours ("22-7") deliver only
+  // urgent items; everything else waits for the morning.
+  watchMail: boolean;
+  quietHours: string;
+  // Phone calls (Vapi): voice id and hard duration cap.
+  callVoice: string;
+  callMaxMinutes: number;
 }
 
 export const DEFAULT_SETTINGS: CakeSettings = {
@@ -164,6 +178,13 @@ export const DEFAULT_SETTINGS: CakeSettings = {
   usageWarnPercent: 80,
   usagePausePercent: 90,
   dailyBudgetUsd: 0,
+  language: 'en',
+  receiptsDriveFolder: 'Receipts',
+  eveningNoteCron: '47 20 * * *',
+  watchMail: true,
+  quietHours: '22-7',
+  callVoice: 'Elliot',
+  callMaxMinutes: 10,
 };
 
 export const INJECTION_PATTERNS = [
@@ -240,6 +261,13 @@ export const CakeSettingsSchema = z.object({
   usageWarnPercent: z.number().int().min(10).max(100),
   usagePausePercent: z.number().int().min(10).max(100),
   dailyBudgetUsd: z.number().min(0).max(10_000),
+  language: z.string().regex(/^[a-z]{2,3}(-[A-Z]{2})?$/, 'use a language code like "en" or "de-AT"'),
+  receiptsDriveFolder: z.string().max(200).regex(/^(?!-)(?!.*\.\.)[^\x00-\x1f]*$/, 'invalid folder'),
+  eveningNoteCron: z.string().max(100),
+  watchMail: z.boolean(),
+  quietHours: z.string().regex(/^(|\d{1,2}-\d{1,2})$/, 'use "22-7" or "" for none'),
+  callVoice: z.string().regex(/^[A-Za-z0-9_-]{1,40}$/, 'invalid voice id'),
+  callMaxMinutes: z.number().int().min(1).max(30),
 });
 
 export function normalizeSettings(raw: unknown): { settings: CakeSettings; issues: string[] } {

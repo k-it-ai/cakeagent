@@ -26,6 +26,7 @@ import { advanceScheduledTask } from './scheduler.js';
 import { buildIndex, migrateLegacyMemory } from './memory.js';
 import { initVault } from './vault.js';
 import { connectorTools } from './connectors/tools.js';
+import { receiptTools } from './receipts.js';
 
 // Match the systemd unit's UMask even when running under `npm run dev`.
 // Temporary audio, generated files, and SQLite sidecars stay private.
@@ -864,11 +865,10 @@ function scheduleNextPendingChat(): boolean {
 
 function featureTools(state: RunState) {
   const base = join(groupsDir, state.currentGroupFolder ?? 'main');
+  const outbound = (p: string) => isAllowedOutboundFile(p, config.dataDir, groupsDir, base, state.currentGroupFolder ?? 'main');
   return [
-    ...connectorTools({
-      state, dataDir: config.dataDir, groupsDir,
-      isAllowedOutboundFile: (p) => isAllowedOutboundFile(p, config.dataDir, groupsDir, base, state.currentGroupFolder ?? 'main'),
-    }),
+    ...connectorTools({ state, dataDir: config.dataDir, groupsDir, isAllowedOutboundFile: outbound }),
+    ...receiptTools({ state, dataDir: config.dataDir, isAllowedOutboundFile: outbound }),
   ];
 }
 

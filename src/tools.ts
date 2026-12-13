@@ -129,7 +129,9 @@ export function isAllowedOutboundFile(
       : join(canonicalData, 'downloads', '__never__');
   const allowed = isPathInside(canonicalBase, absolute) ||
     isPathInside(downloads, absolute) ||
-    isPathInside(join(canonicalData, 'tmp'), absolute);
+    isPathInside(join(canonicalData, 'tmp'), absolute) ||
+    // Filed receipts/documents belong to the owner: main chat may send them back.
+    (groupFolder === 'main' && isPathInside(join(canonicalData, 'receipts'), absolute));
   if (!allowed) return { ok: false, reason: 'file must be inside the group folder, data/downloads, or data/tmp' };
   return { ok: true, path: absolute };
 }
