@@ -38,3 +38,32 @@ test('calls: outcome is handed to the agent as untrusted content', () => {
   assert.match(t, /\$0\.42/);
   assert.match(t, /1\.6 min/);
 });
+
+test('calls setup: Vapi request bodies for Twilio and SIP imports', async () => {
+  const { twilioImportBody, sipCredentialBody, sipNumberBody, testCallBody, canCallOut, SIP_PRESETS } = await import('../src/calls.js');
+  const { initDb, closeDb } = await import('../src/store.js');
+  const { mkdtempSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const tmp = mkdtempSync(join(tmpdir(), 'cakeagent-calls-'));
+  initDb(tmp);
+  try {
+  const t = twilioImportBody('+4930123456', 'AC1', 'tok');
+  assert.equal(t.provider, 'twilio');
+  assert.equal(t.twilioAccountSid, 'AC1');
+  const c = sipCredentialBody(SIP_PRESETS.zadarma, 'user1', 'pw');
+  assert.equal(c.provider, 'byo-sip-trunk');
+  assert.deepEqual(c.gateways, [{ ip: 'sip.zadarma.com', inboundEnabled: false }]);
+  assert.deepEqual(c.outboundAuthenticationPlan, { authUsername: 'user1', authPassword: 'pw' });
+  const n = sipNumberBody('+4930123456', 'cred_1');
+  assert.equal(n.number, '4930123456');
+  assert.equal(n.provider, 'byo-phone-number');
+  assert.equal(n.credentialId, 'cred_1');
+  assert.equal(canCallOut({ id: '1', provider: 'vapi', number: null, name: null }), false);
+  assert.equal(canCallOut({ id: '2', provider: 'byo-phone-number', number: '49', name: null }), true);
+  const tc = testCallBody('pn', '+4917000000', 'Cake', 'de');
+  assert.equal(tc.assistant.firstMessageMode, 'assistant-speaks-first');
+  assert.equal(tc.assistant.maxDurationSeconds, 60);
+  assert.match(tc.assistant.firstMessage, /Testanruf/);
+  } finally { closeDb(); rmSync(tmp, { recursive: true, force: true }); }
+});

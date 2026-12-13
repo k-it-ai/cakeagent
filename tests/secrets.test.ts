@@ -1,0 +1,107 @@
+import { test, before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { randomBytes } from 'node:crypto';
+import { initDb, closeDb } from '../src/store.js';
+import { initVaultWithKey, vaultList } from '../src/vault.js';
+import {
+  siteOf, urlMatchesSite, generatePassword, createLogin, getLogin, listLogins, scrubSecrets, allSecretValues,
+  resolveSecretRef, getSecret, setSecret, configValue, plausibleSecret,
+  initSecretCapture, requestSecret, interceptSecret, captureActive, cancelAllCaptures,
+} from '../src/secrets.js';
+
+let tmp: string;
+before(() => { tmp = mkdtempSync(join(tmpdir(), 'cakeagent-sec-')); initDb(tmp); initVaultWithKey(randomBytes(32)); });
+after(() => { initSecretCapture(null); closeDb(); rmSync(tmp, { recursive: true, force: true }); });
+
+test('secrets: sites and URLs', () => {
+  assert.equal(siteOf('https://www.Dashboard.vapi.ai/signup?x=1'), 'dashboard.vapi.ai');
+  assert.equal(siteOf('vapi.ai'), 'vapi.ai');
+  assert.equal(siteOf('not a site'), null);
+  assert.equal(urlMatchesSite('https://dashboard.vapi.ai/login', 'vapi.ai'), true);
+  assert.equal(urlMatchesSite('https://vapi.ai/', 'vapi.ai'), true);
+  assert.equal(urlMatchesSite('http://vapi.ai/', 'vapi.ai'), false, 'https only');
+  assert.equal(urlMatchesSite('https://vapi.ai.evil.com/', 'vapi.ai'), false);
+  assert.equal(urlMatchesSite('https://evilvapi.ai/', 'vapi.ai'), false);
+});
+
+test('secrets: generated passwords are long and mixed', () => {
+  const seen = new Set<string>();
+  for (let i = 0; i < 50; i++) {
+    const p = generatePassword();
+    assert.equal(p.length, 20);
+    assert.match(p, /[a-z]/); assert.match(p, /[A-Z]/); assert.match(p, /[0-9]/); assert.match(p, /[-_.!#%+]/);
+    seen.add(p);
+  }
+  assert.equal(seen.size, 50);
+});
+
+test('secrets: logins round-trip through the vault and are scrubbed from output', () => {
+  const l = createLogin('vapi.ai', 'owner@example.org');
+  assert.deepEqual(getLogin('vapi.ai'), l);
+  assert.deepEqual(listLogins().map(x => x.site), ['vapi.ai']);
+  assert.ok(!JSON.stringify(listLogins()).includes(l.password), 'list never shows passwords');
+  assert.equal(resolveSecretRef('login:vapi.ai')!.value, l.password);
+  assert.equal(resolveSecretRef('login-user:vapi.ai')!.value, 'owner@example.org');
+  assert.equal(resolveSecretRef('login:other.com'), null);
+  assert.equal(resolveSecretRef('vapi_api_key'), null);
+  assert.equal(scrubSecrets(`page says ${l.password}!`), 'page says [secret]!');
+});
+
+test('secrets: keys — vault fallback behind env, plausibility', () => {
+  assert.ok(plausibleSecret('abc'));
+  assert.ok(plausibleSecret('line one\nline two'));
+  assert.equal(plausibleSecret('pass phrase with spaces'), null, 'passwords may contain spaces');
+  assert.equal(plausibleSecret('sk_live_0123456789abcdef'), null);
+  setSecret('vapi_api_key', 'vk-0123456789abcdef');
+  assert.equal(getSecret('vapi_api_key'), 'vk-0123456789abcdef');
+  assert.equal(configValue('VAPI_API_KEY', {}), 'vk-0123456789abcdef');
+  assert.equal(configValue('VAPI_API_KEY', { VAPI_API_KEY: 'from-env' }), 'from-env');
+  assert.ok(allSecretValues().includes('vk-0123456789abcdef'));
+  assert.ok(vaultList().every(e => !JSON.stringify(e).includes('vk-0123456789abcdef')));
+});
+
+function fakeChat() {
+  const sent: string[] = []; const deleted: number[] = [];
+  initSecretCapture({ send: async (_c, t) => { sent.push(t); }, deleteMessage: async (_c, id) => { deleted.push(id); return true; } });
+  return { sent, deleted };
+}
+
+test('secrets: capture stores the next message, deletes it, never passes it on', async () => {
+  const chat = fakeChat();
+  const p = requestSecret('42', 'twilio_auth_token', 'Twilio auth token', '');
+  await new Promise(r => setImmediate(r));
+  assert.equal(captureActive('42'), true);
+  assert.match(chat.sent[0], /setup\.sh secret twilio_auth_token/);
+  assert.equal(await interceptSecret('7', 'other chat', 1), false, 'other chats untouched');
+  assert.equal(await interceptSecret('42', 'abc', 10), true, 'implausible value is swallowed, not processed');
+  assert.deepEqual(chat.deleted, [10]);
+  assert.equal(captureActive('42'), true, 'still waiting after a bad value');
+  assert.equal(await interceptSecret('42', 'tok_0123456789abcdef', 11), true);
+  assert.equal(await p, 'saved');
+  assert.deepEqual(chat.deleted, [10, 11]);
+  assert.equal(getSecret('twilio_auth_token'), 'tok_0123456789abcdef');
+  assert.ok(!chat.sent.some(t => t.includes('tok_0123456789abcdef')));
+  assert.equal(await interceptSecret('42', 'normal message', 12), false, 'capture is over');
+});
+
+test('secrets: /cancel is swallowed; other commands end capture and still run', async () => {
+  fakeChat();
+  let p = requestSecret('42', 'sip_password', 'SIP password', '');
+  await new Promise(r => setImmediate(r));
+  assert.equal(await interceptSecret('42', '/cancel', 1), true);
+  assert.equal(await p, 'cancelled');
+  p = requestSecret('42', 'sip_password', 'SIP password', '');
+  await new Promise(r => setImmediate(r));
+  assert.equal(await interceptSecret('42', '/stop', 2), false);
+  assert.equal(await p, 'cancelled');
+  p = requestSecret('42', 'sip_password', 'SIP password', '', undefined, 20);
+  assert.equal(await p, 'timeout');
+  p = requestSecret('42', 'sip_password', 'SIP password', '');
+  await new Promise(r => setImmediate(r));
+  cancelAllCaptures();
+  assert.equal(await p, 'cancelled');
+  assert.equal(getSecret('sip_password'), null);
+});

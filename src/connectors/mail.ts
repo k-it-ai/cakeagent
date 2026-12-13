@@ -121,6 +121,20 @@ function findPart(node: MessageStructureObject | undefined, type: string): strin
   return null;
 }
 
+export interface DocPart { part: string; name: string; type: string }
+
+/** PDF and image attachments: candidates for the receipt archive. */
+export function documentParts(node: MessageStructureObject | undefined, out: DocPart[] = []): DocPart[] {
+  if (!node) return out;
+  const name = node.dispositionParameters?.filename ?? node.parameters?.name;
+  const type = (node.type ?? '').toLowerCase();
+  if (node.part && /^(application\/pdf|image\/(jpeg|png|heic|webp))$/.test(type) && (node.disposition === 'attachment' || name)) {
+    out.push({ part: node.part, name: (name ?? 'document').slice(0, 120), type });
+  }
+  for (const c of node.childNodes ?? []) documentParts(c, out);
+  return out.slice(0, 5);
+}
+
 function attachmentNames(node: MessageStructureObject | undefined, out: string[] = []): string[] {
   if (!node) return out;
   const name = node.dispositionParameters?.filename ?? node.parameters?.name;

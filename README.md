@@ -165,17 +165,46 @@ It can search and read mail, save attachments, draft replies and send from your 
 
 ### Receipts and documents
 
-Send a photo or PDF of a receipt, invoice or letter. The agent reads it, files it as `data/receipts/2026/03/2026-03-14_ikea_89.90EUR.pdf`, catches duplicates, and copies it to your cloud folder (`Receipts/` by default). "What did I spend on food in March?" and "export last quarter as CSV" work out of the box.
+Send a photo or PDF of a receipt, invoice or letter. It is filed as `data/receipts/2026/03/2026-03-14_ikea_89.90EUR.pdf`, checked for duplicates, copied to your cloud folder (`Receipts/` by default), and you get one line back: `🧾 IKEA — 89.90 EUR · shopping · 14 Mar 2026`. "What did I spend on food in March?" and "export last quarter as CSV" work out of the box.
+
+How it reads them, cheapest first:
+1. **Digital PDFs** (most mailed invoices): the exact text layer is pulled out with `pdftotext` — no OCR, no guessing digits.
+2. **Photos and scans**: Claude reads the image directly. A separate OCR step would not help — the model already reads text in images, and OCR tends to lose the layout that tells a total from a subtotal.
+3. A fast model extracts the fields. If a field is missing or it is unsure, the strong model gets one more try. Only what is still unreadable is asked of you — nothing is guessed.
+
+Invoices arriving **by mail** with a PDF or image attached are spotted and filed the same way. The first time, you choose *Always / Just this one / No*; change it later in `/settings` (`autoFileInvoices`).
+
+Tip: Telegram compresses photos. For small print, send the picture as a *file* (📎 → File).
 
 ### Phone calls
 
 With [Vapi](https://vapi.ai) set up, the agent can call a business for you — book an appointment, ask opening hours, reschedule. You approve each call (number, goal, and what it may share). The voice agent says up front that it is an AI assistant calling on your behalf, never pays or agrees to contracts, and hangs up after the time limit (10 min by default). When the call ends you get the summary and transcript.
 
-Pipeline: Deepgram Nova-3 (speech-to-text, many languages) → Claude Haiku (conversation) → Vapi voice. Vapi's free numbers are US-only and **cannot call out**; import a Twilio, Telnyx or Vonage number in Vapi → Phone Numbers.
+Pipeline: Deepgram Nova-3 (speech-to-text, many languages) → Claude Haiku (conversation) → Vapi voice.
+
+**Setup happens in the chat.** Answer "yes" to phone calls in the installer and the agent walks you through it:
+1. A Vapi account — free to start, no card needed. The agent can sign you up with the browser (it creates a strong password and keeps it in the vault), or you do it yourself.
+2. The Vapi API key — the agent copies it from the dashboard (you approve), or you send it once (see *Keys and passwords*).
+3. A number that can call out. Vapi's free numbers are US-only and **cannot call out**, so you bring one:
+   - a **SIP provider** such as Zadarma (cheap per-minute, German numbers available; providers usually ask for ID/address for a local number), or
+   - **Twilio** — works too, but is not required.
+4. A 60-second test call to your own phone.
+
+There is no free option for outgoing calls: every provider that connects to the phone network charges per minute. App-only services such as sipgate *satellite* don't hand out SIP credentials, so they cannot be connected.
 
 ### Browser
 
 For sites without an API, the agent drives a real Chromium ([agent-browser](https://github.com/vercel-labs/agent-browser)) inside a rootless Podman container: read-only root, no capabilities, memory and process limits, no access to the host's loopback, destroyed after 10 idle minutes. Page text is marked as untrusted. It refuses to type card numbers. Set up with `sudo bash /opt/cakeagent/setup.sh browser`.
+
+### Keys and passwords
+
+Never paste a key into a normal chat message — Telegram bot chats are encrypted between your phone and Telegram's servers, but not end to end, so Telegram can read them and they stay in your history. When the agent needs a key it asks for it explicitly; your **next message** is then caught before anything else sees it: it is stored encrypted, **deleted from the chat right away**, and never reaches the AI model or the message log. `/cancel` stops. If you prefer not to send it through Telegram at all:
+
+```bash
+sudo bash /opt/cakeagent/setup.sh secret vapi_api_key
+```
+
+Website accounts the agent creates for you (only when you ask) get a random 20-character password kept in the same vault. The agent types it into the page by reference (`login:<site>`) and only on that site over HTTPS; passwords are scrubbed from anything the browser returns. It hands captchas and phone/ID checks back to you.
 
 ### Saved details
 
@@ -223,13 +252,16 @@ CakeAgent:  Installed. Available now.
 | `update_memory` / `read_memory` / `rewrite_memory` | Topic memory |
 | `ask_owner` | Ask you a yes/no question with buttons and wait for the answer |
 | `set_persona` | Change the agent's name or avatar |
-| `file_receipt` / `list_receipts` / `export_receipts` / `delete_receipt` | Receipt archive |
+| `scan_document` / `file_receipt` / `list_receipts` / `export_receipts` / `delete_receipt` | Receipt archive |
 | `list_mail` / `search_mail` / `read_mail` / `save_mail_attachment` / `draft_mail` / `send_mail` / `move_mail` | Mail (when set up) |
 | `calendar_list` / `calendar_add` | Calendar (when set up) |
 | `drive_list` / `drive_download` / `drive_upload` | Cloud files via rclone (when set up) |
 | `save_address` / `get_address` / `list_saved` / `forget_saved` | Encrypted saved details |
 | `watch_digest` / `watch_rule` | Mail alerts and rules |
 | `place_call` / `list_calls` | Phone calls (when set up) |
+| `calls_setup` | Guided phone setup: status, connect a SIP or Twilio number, test call |
+| `ask_secret` / `forget_secret` | Collect a key from you without it entering the chat history |
+| `create_login` / `list_logins` | Website accounts with generated passwords (vault) |
 | `browse` | Isolated browser (when set up) |
 | `search_messages` / `list_audit_events` | Full-text message search (FTS5) and security audit review |
 
@@ -251,7 +283,7 @@ CakeAgent gives Claude real system access — it installs packages, manages serv
 | **Approvals** | Sending mail, placing calls, uploading files, any `sudo` command, and write actions of external MCP tools show you a card with ✅ / ❌ and wait (10 min, then no). |
 | **Taint rule** | Once a task has read outside content (web, mail, calendar, browser, external tools), every shell command beyond simple reads needs your OK. A web page cannot quietly make the agent run `curl … | sh`. |
 | **Untrusted fences** | Outside content reaches the model wrapped in `[UNTRUSTED …]` markers; markers inside the content are defused so it cannot close its own fence. |
-| **Secrets** | Mail/backup/Vapi credentials stay in the orchestrator; the agent sees paths and tools, never passwords. Saved details are encrypted at rest. |
+| **Secrets** | Mail/backup/Vapi credentials stay in the orchestrator; the agent sees names and tools, never values. Keys sent in Telegram are deleted at once and never logged; browser output is scrubbed of stored passwords; a site password is only typed on its own site. Everything is encrypted at rest. |
 | **Privilege split (opt-in)** | `sudo bash setup.sh privsep` runs Claude Code and its shell as a second user, `cakeagent-agent`. It cannot read the orchestrator's environment or `data/`, only `data/tmp` and `data/downloads`. |
 
 Additional hooks: **SubagentStart** logs all subagent launches to audit. **PreCompact** archives conversations on context compaction.

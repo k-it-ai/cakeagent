@@ -38,6 +38,7 @@ export interface Channel {
   editMessage(chatId: string, messageId: number, text: string, buttons?: Button[][]): Promise<void>;
   setProfilePhoto(pngPath: string): Promise<void>;
   setName(name: string): Promise<void>;
+  deleteMessage(chatId: string, messageId: number): Promise<boolean>;
   sendFile(chatId: string, filePath: string, caption?: string): Promise<void>;
   sendVoice(chatId: string, audio: Buffer): Promise<void>;
   startTyping(chatId: string): void;
@@ -153,6 +154,7 @@ export interface CakeSettings {
   // Watchers: push new important mail. Quiet hours ("22-7") deliver only
   // urgent items; everything else waits for the morning.
   watchMail: boolean;
+  autoFileInvoices: 'ask' | 'on' | 'off';
   quietHours: string;
   // Phone calls (Vapi): voice id and hard duration cap.
   callVoice: string;
@@ -183,6 +185,7 @@ export const DEFAULT_SETTINGS: CakeSettings = {
   receiptsDriveFolder: 'Receipts',
   eveningNoteCron: '47 20 * * *',
   watchMail: true,
+  autoFileInvoices: 'ask',
   quietHours: '22-7',
   callVoice: 'Elliot',
   callMaxMinutes: 10,
@@ -266,6 +269,7 @@ export const CakeSettingsSchema = z.object({
   receiptsDriveFolder: z.string().max(200).regex(/^(?!-)(?!.*\.\.)[^\x00-\x1f]*$/, 'invalid folder'),
   eveningNoteCron: z.string().max(100),
   watchMail: z.boolean(),
+  autoFileInvoices: z.enum(['ask', 'on', 'off']),
   quietHours: z.string().regex(/^(|\d{1,2}-\d{1,2})$/, 'use "22-7" or "" for none'),
   callVoice: z.string().regex(/^[A-Za-z0-9_-]{1,40}$/, 'invalid voice id'),
   callMaxMinutes: z.number().int().min(1).max(30),

@@ -1,0 +1,316 @@
+// Secrets and logins the agent can use without ever seeing them.
+//
+// Capture: the agent calls ask_secret("vapi_api_key", …). The orchestrator
+// then takes the owner's next message in the main chat out of the normal
+// flow: it is never saved to the message log, never sent to the model, and
+// deleted from the Telegram chat right away. The value goes straight into
+// the encrypted vault; the agent only learns that it is there.
+//
+// Telegram bot chats are encrypted between your phone and Telegram, not end
+// to end, so Telegram's servers see the message briefly. For the cautious,
+// `sudo bash setup.sh secret <name>` stores the same thing from a terminal.
+//
+// Logins: create_login generates a strong password for one website. The
+// browser can type it (fill_secret) only into a page on that website's
+// domain; the password itself never appears in the conversation.
+
+import { randomInt } from 'node:crypto';
+import { tool } from '@anthropic-ai/claude-agent-sdk';
+import type { SdkMcpToolDefinition } from '@anthropic-ai/claude-agent-sdk';
+import * as z from 'zod';
+import { vaultDelete, vaultGet, vaultList, vaultSet } from './vault.js';
+import { logAudit } from './store.js';
+import type { RunState } from './types.js';
+
+export const SECRET_NAME_RE = /^[a-z][a-z0-9_]{1,40}$/;
+const SECRET_PREFIX = 'secret.';
+const LOGIN_PREFIX = 'login.';
+export const CAPTURE_TIMEOUT_MS = 10 * 60_000;
+
+// --- Secrets -----------------------------------------------------------------
+
+export function getSecret(name: string): string | null {
+  if (!SECRET_NAME_RE.test(name)) return null;
+  try { return vaultGet(SECRET_PREFIX + name)?.value ?? null; } catch { return null; }
+}
+
+export function setSecret(name: string, value: string): void {
+  if (!SECRET_NAME_RE.test(name)) throw new Error('Invalid secret name');
+  vaultSet(SECRET_PREFIX + name, 'secret', value);
+}
+
+/** A setting that may come from .env (setup.sh) or from the vault (chat). */
+export function configValue(envName: string, env = process.env): string | null {
+  const fromEnv = env[envName]?.trim();
+  if (fromEnv) return fromEnv;
+  return getSecret(envName.toLowerCase());
+}
+
+export function listSecretNames(): string[] {
+  try {
+    return vaultList().filter(e => e.name.startsWith(SECRET_PREFIX)).map(e => e.name.slice(SECRET_PREFIX.length));
+  } catch { return []; }
+}
+
+/** Basic shape check so an obvious mistake (a sentence, a URL) is caught at once. */
+export function plausibleSecret(value: string): string | null {
+  const v = value.trim();
+  if (v.length < 6) return 'That is too short for a key or password.';
+  if (v.length > 4000) return 'That is too long.';
+  if (/[\r\n]/.test(v)) return 'Send only the key, on one line.';
+  return null;
+}
+
+interface PendingCapture {
+  name: string;
+  label: string;
+  resolve: (saved: boolean) => void;
+  timer: NodeJS.Timeout;
+}
+
+const captures = new Map<string, PendingCapture>(); // chatId → pending
+
+export interface CaptureNotifier {
+  send(chatId: string, text: string): Promise<void>;
+  deleteMessage(chatId: string, messageId: number): Promise<boolean>;
+}
+let notifier: CaptureNotifier | null = null;
+export function initSecretCapture(n: CaptureNotifier | null): void { notifier = n; }
+
+export function captureActive(chatId: string): boolean { return captures.has(chatId); }
+
+/** Wait for the owner's next message in chatId and store it as a secret. */
+export async function requestSecret(chatId: string, name: string, label: string, hint: string, state?: RunState,
+  timeoutMs = CAPTURE_TIMEOUT_MS): Promise<'saved' | 'cancelled' | 'timeout'> {
+  if (!notifier) return 'cancelled';
+  captures.get(chatId)?.resolve(false);
+  const started = Date.now();
+  await notifier.send(chatId,
+    `🔑 *Send me your ${label}* as the next message.\n${hint ? hint + '\n' : ''}` +
+    `I store it encrypted and delete your message right away. It never goes into the chat history or to the AI model.\n` +
+    `/cancel to stop. Prefer a terminal? Run \`sudo bash /opt/cakeagent/setup.sh secret ${name}\` instead.`);
+  let timedOut = false;
+  const saved = await new Promise<boolean>(resolve => {
+    const timer = setTimeout(() => { timedOut = true; captures.delete(chatId); resolve(false); }, timeoutMs);
+    captures.set(chatId, { name, label, resolve, timer });
+  });
+  if (state) state.approvalWaitMs += Date.now() - started;
+  logAudit('secret_capture', `${name}: ${saved ? 'saved' : timedOut ? 'timeout' : 'cancelled'}`);
+  return saved ? 'saved' : timedOut ? 'timeout' : 'cancelled';
+}
+
+/**
+ * Called by the orchestrator for every incoming main-chat message before it
+ * is stored. Returns true when the message was a captured secret (or /cancel)
+ * and must not be processed further.
+ */
+export async function interceptSecret(chatId: string, text: string | undefined, telegramMessageId: number | null): Promise<boolean> {
+  const p = captures.get(chatId);
+  if (!p) return false;
+  const value = (text ?? '').trim();
+  // A command ends the capture; /stop, /help etc. still run normally.
+  if (/^\/[a-z]+(@\w+)?(\s|$)/i.test(value)) {
+    finish(chatId, p, false);
+    await notifier?.send(chatId, 'Cancelled. Nothing was stored.');
+    return /^\/cancel(@\w+)?$/i.test(value);
+  }
+  if (telegramMessageId !== null) await notifier?.deleteMessage(chatId, telegramMessageId).catch(() => false);
+  const problem = value ? plausibleSecret(value) : 'Please send it as a text message.';
+  if (problem) {
+    await notifier?.send(chatId, `${problem} Try again, or /cancel.`);
+    return true;
+  }
+  try {
+    setSecret(p.name, value);
+  } catch (err) {
+    finish(chatId, p, false);
+    await notifier?.send(chatId, `Could not store it: ${(err as Error).message}`);
+    return true;
+  }
+  finish(chatId, p, true);
+  await notifier?.send(chatId, `✅ ${p.label} stored encrypted. I deleted your message.`);
+  return true;
+}
+
+function finish(chatId: string, p: PendingCapture, saved: boolean): void {
+  clearTimeout(p.timer);
+  captures.delete(chatId);
+  p.resolve(saved);
+}
+
+export function cancelAllCaptures(): void {
+  for (const [chatId, p] of captures) finish(chatId, p, false);
+}
+
+// --- Logins ------------------------------------------------------------------
+
+export interface Login { site: string; username: string; password: string; createdAt: string }
+
+/** Registrable host of a URL or bare domain, lowercased; null if unusable. */
+export function siteOf(input: string): string | null {
+  let host = input.trim().toLowerCase();
+  try { if (/^[a-z]+:\/\//.test(host)) host = new URL(host).hostname; } catch { return null; }
+  host = host.replace(/^www\./, '').replace(/\.$/, '');
+  if (!/^[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(host)) return null;
+  return host;
+}
+
+/** True when pageUrl is on site or one of its subdomains, over https. */
+export function urlMatchesSite(pageUrl: string, site: string): boolean {
+  let u: URL;
+  try { u = new URL(pageUrl); } catch { return false; }
+  if (u.protocol !== 'https:') return false;
+  const host = u.hostname.toLowerCase().replace(/\.$/, '');
+  return host === site || host.endsWith('.' + site);
+}
+
+export function loginName(site: string): string {
+  return LOGIN_PREFIX + site.replace(/[^a-z0-9.-]/g, '-').slice(0, 58);
+}
+
+/** 20 characters from a set every site accepts, with each class present. */
+export function generatePassword(length = 20): string {
+  const sets = ['abcdefghijkmnopqrstuvwxyz', 'ABCDEFGHJKLMNPQRSTUVWXYZ', '23456789', '-_.!#%+'];
+  const all = sets.join('');
+  const chars = sets.map(s => s[randomInt(s.length)]);
+  while (chars.length < length) chars.push(all[randomInt(all.length)]);
+  for (let i = chars.length - 1; i > 0; i--) {
+    const j = randomInt(i + 1);
+    [chars[i], chars[j]] = [chars[j], chars[i]];
+  }
+  return chars.join('');
+}
+
+export function createLogin(site: string, username: string): Login {
+  const login: Login = { site, username, password: generatePassword(), createdAt: new Date().toISOString() };
+  vaultSet(loginName(site), 'secret', JSON.stringify(login));
+  return login;
+}
+
+export function getLogin(site: string): Login | null {
+  try {
+    const raw = vaultGet(loginName(site))?.value;
+    return raw ? JSON.parse(raw) as Login : null;
+  } catch { return null; }
+}
+
+export function listLogins(): Array<{ site: string; username: string; createdAt: string }> {
+  try {
+    return vaultList().filter(e => e.name.startsWith(LOGIN_PREFIX))
+      .map(e => getLogin(e.name.slice(LOGIN_PREFIX.length)))
+      .filter((l): l is Login => !!l)
+      .map(l => ({ site: l.site, username: l.username, createdAt: l.createdAt }));
+  } catch { return []; }
+}
+
+/** Every stored secret value, for scrubbing tool output. */
+export function allSecretValues(): string[] {
+  const out: string[] = [];
+  try {
+    for (const e of vaultList()) {
+      if (e.name.startsWith(SECRET_PREFIX)) {
+        const v = vaultGet(e.name)?.value;
+        if (v && v.length >= 6) out.push(v);
+      } else if (e.name.startsWith(LOGIN_PREFIX)) {
+        const l = getLogin(e.name.slice(LOGIN_PREFIX.length));
+        if (l) out.push(l.password);
+      }
+    }
+  } catch { /* vault unavailable */ }
+  return out;
+}
+
+export function scrubSecrets(text: string, values = allSecretValues()): string {
+  let out = text;
+  for (const v of values) if (v) out = out.split(v).join('[secret]');
+  return out;
+}
+
+// --- Agent tools -------------------------------------------------------------
+
+export function secretTools(state: RunState, chatId: string): Array<SdkMcpToolDefinition<any>> { // eslint-disable-line @typescript-eslint/no-explicit-any
+  const text = (t: string) => ({ content: [{ type: 'text' as const, text: t }] });
+  const mainOnly = () => state.currentGroupFolder === 'main' ? null : text('Keys and logins are only available in the main chat.');
+  return [
+    tool(
+      'ask_secret',
+      'Ask the owner for an API key, token or password. Their next message is captured, stored encrypted and deleted from the chat; you never see it. ' +
+      'Never ask the owner to type a secret in normal chat. Use the names other tools expect (e.g. vapi_api_key, twilio_auth_token, sip_password).',
+      {
+        name: z.string().regex(SECRET_NAME_RE).describe('lowercase name, e.g. vapi_api_key'),
+        label: z.string().min(2).max(60).describe('What to call it in the message, e.g. "Vapi private API key"'),
+        hint: z.string().max(300).optional().describe('Where to find it, e.g. "Vapi dashboard → API Keys → Private"'),
+      },
+      async (a) => {
+        const blocked = mainOnly(); if (blocked) return blocked;
+        const r = await requestSecret(chatId, a.name, a.label, a.hint ?? '', state);
+        if (r === 'saved') return text(`Stored as "${a.name}". You can use it by name; you will never see the value.`);
+        return text(r === 'timeout' ? 'The owner did not send it within 10 minutes.' : 'The owner cancelled.');
+      },
+    ),
+    tool(
+      'create_login',
+      'Create a new login for a website the owner asked you to sign up for: generates a strong password and stores it encrypted with the username. ' +
+      'Returns nothing secret. Then use browse with action "fill_secret" on the password field; it only works on that website. Ask the owner (ask_owner) before signing up.',
+      {
+        site: z.string().max(200).describe('Website domain or URL, e.g. vapi.ai'),
+        username: z.string().min(1).max(200).describe('Usually the owner\'s email address'),
+      },
+      async (a) => {
+        const blocked = mainOnly(); if (blocked) return blocked;
+        const site = siteOf(a.site);
+        if (!site) return text('That does not look like a website domain.');
+        if (getLogin(site)) return text(`A login for ${site} already exists (${getLogin(site)!.username}). Use it, or forget_saved "login.${site}" first.`);
+        createLogin(site, a.username);
+        logAudit('login_created', site);
+        return text(`Login for ${site} created (user ${a.username}, 20-character password stored encrypted). Fill it with browse fill_secret, secret "login:${site}".`);
+      },
+    ),
+    tool(
+      'list_logins',
+      'List the logins and secrets stored for the owner (names and usernames only, never values).',
+      {},
+      async () => {
+        const blocked = mainOnly(); if (blocked) return blocked;
+        const logins = listLogins();
+        const secrets = listSecretNames();
+        return text([
+          logins.length ? 'Logins:\n' + logins.map(l => `- ${l.site} (${l.username}, created ${l.createdAt.slice(0, 10)})`).join('\n') : 'No logins.',
+          secrets.length ? 'Keys: ' + secrets.join(', ') : 'No keys.',
+        ].join('\n'));
+      },
+    ),
+    tool(
+      'forget_secret',
+      'Delete a stored key (by name) or a login (site).',
+      { name: z.string().max(200).describe('Key name, or "login:<site>"') },
+      async (a) => {
+        const blocked = mainOnly(); if (blocked) return blocked;
+        let ok = false;
+        if (a.name.startsWith('login:')) {
+          const site = siteOf(a.name.slice(6));
+          ok = !!site && vaultDelete(loginName(site));
+        } else if (SECRET_NAME_RE.test(a.name)) {
+          ok = vaultDelete(SECRET_PREFIX + a.name);
+        }
+        if (ok) logAudit('secret_deleted', a.name);
+        return text(ok ? 'Deleted.' : 'Nothing stored under that name.');
+      },
+    ),
+  ];
+}
+
+/** Resolve a secret reference for the browser: "login:<site>" → its password, bound to the site. */
+export function resolveSecretRef(ref: string): { value: string; site: string | null } | null {
+  if (ref.startsWith('login:')) {
+    const site = siteOf(ref.slice(6));
+    const l = site ? getLogin(site) : null;
+    return l ? { value: l.password, site: l.site } : null;
+  }
+  if (ref.startsWith('login-user:')) {
+    const site = siteOf(ref.slice(11));
+    const l = site ? getLogin(site) : null;
+    return l ? { value: l.username, site: l.site } : null;
+  }
+  return null;
+}

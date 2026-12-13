@@ -14,7 +14,8 @@ import { tool } from '@anthropic-ai/claude-agent-sdk';
 import { untrustedBlock } from './security.js';
 import type { SdkMcpToolDefinition } from '@anthropic-ai/claude-agent-sdk';
 import * as z from 'zod';
-import { getDb, logAudit, loadSettings, checkRateLimit } from './store.js';
+import { getDb, getKv, setKv, logAudit, loadSettings, checkRateLimit } from './store.js';
+import { configValue, getSecret } from './secrets.js';
 import { requestApproval } from './approvals.js';
 import { log } from './logger.js';
 import type { RunState } from './types.js';
@@ -27,7 +28,12 @@ const BLOCKED_PREFIX = /^\+(1900|1976|49900|49137|4419|44871|44872|44873|44909|3
 // Deepgram nova-3 monolingual codes; anything else uses its multilingual mode.
 const NOVA3_LANGS = new Set(['en', 'de', 'es', 'fr', 'it', 'nl', 'pt', 'ja', 'ru', 'hi', 'sv', 'da', 'no', 'pl', 'tr', 'uk', 'ko']);
 
-export function callsConfigured(env = process.env): boolean { return !!env.VAPI_API_KEY; }
+/** The Vapi key comes from .env (setup.sh) or the vault (ask_secret in chat). */
+export function vapiKey(): string | null { return configValue('VAPI_API_KEY'); }
+export function callsConfigured(): boolean { return !!vapiKey(); }
+export function outboundNumberId(): string | null {
+  return process.env.VAPI_PHONE_NUMBER_ID?.trim() || getKv('calls:phone_number_id');
+}
 
 export interface CallRequest {
   phoneNumber: string;
@@ -97,7 +103,7 @@ export function buildCallBody(r: CallRequest, phoneNumberId: string) {
 async function vapi(path: string, init?: RequestInit): Promise<any> { // eslint-disable-line @typescript-eslint/no-explicit-any
   const res = await fetch(`${API}${path}`, {
     ...init,
-    headers: { Authorization: `Bearer ${process.env.VAPI_API_KEY}`, 'Content-Type': 'application/json' },
+    headers: { Authorization: `Bearer ${vapiKey() ?? ''}`, 'Content-Type': 'application/json' },
     signal: AbortSignal.timeout(30_000),
   });
   const body = await res.text();
@@ -199,8 +205,8 @@ export function callTools(state: RunState): Array<SdkMcpToolDefinition<any>> { /
       },
       async (a) => {
         const deny = mainOnly(); if (deny) return deny;
-        const phoneNumberId = process.env.VAPI_PHONE_NUMBER_ID;
-        if (!phoneNumberId) return text('No outbound number configured. The owner needs to import a Twilio/Telnyx/Vonage number in Vapi and set VAPI_PHONE_NUMBER_ID (free Vapi numbers cannot call out).');
+        const phoneNumberId = outboundNumberId();
+        if (!phoneNumberId) return text('No outbound number yet. Run calls_setup (action "status") and guide the owner through connecting a number.');
         const bad = validateNumber(a.phoneNumber);
         if (bad) return text(bad);
         if (!checkRateLimit('tool:place_call', 10, 24 * 60 * 60_000)) return text('Limit: 10 calls per day.');
@@ -242,6 +248,150 @@ export function callTools(state: RunState): Array<SdkMcpToolDefinition<any>> { /
           Array<{ id: string; callee: string; goal: string; status: string; ended_reason: string | null; summary: string | null; cost: number | null; created_at: number }>;
         if (!rows.length) return text('No calls yet.');
         return text(rows.map(r => `${new Date(r.created_at).toISOString().slice(0, 16)} ${r.callee} — ${r.status}${r.ended_reason ? ` (${r.ended_reason})` : ''}${r.cost !== null ? ` $${r.cost.toFixed(2)}` : ''}\n  ${r.summary ?? r.goal}`).join('\n'));
+      },
+    ),
+  ];
+}
+
+// --- Guided setup ---------------------------------------------------------------
+//
+// The owner only creates accounts (with the agent's help in the browser if
+// they like) and hands over keys through ask_secret. Everything else —
+// checking the key, importing the number, picking it for outbound calls, a
+// test call — happens here, over Vapi's API.
+
+export const SIP_PRESETS: Record<string, string> = {
+  zadarma: 'sip.zadarma.com',
+};
+
+export interface VapiNumber { id: string; provider: string; number: string | null; name: string | null }
+
+/** Free Vapi numbers are inbound-only (US); every imported number can call out. */
+export function canCallOut(n: VapiNumber): boolean { return n.provider !== 'vapi'; }
+
+export function twilioImportBody(number: string, accountSid: string, authToken: string) {
+  return { provider: 'twilio', number, twilioAccountSid: accountSid, twilioAuthToken: authToken, name: 'CakeAgent (Twilio)' };
+}
+
+export function sipCredentialBody(server: string, username: string, password: string) {
+  return {
+    provider: 'byo-sip-trunk',
+    name: `CakeAgent SIP (${server})`,
+    gateways: [{ ip: server, inboundEnabled: false }],
+    outboundLeadingPlusEnabled: true,
+    outboundAuthenticationPlan: { authUsername: username, authPassword: password },
+  };
+}
+
+export function sipNumberBody(number: string, credentialId: string) {
+  return { provider: 'byo-phone-number', name: 'CakeAgent (SIP)', number: number.replace(/^\+/, ''), numberE164CheckEnabled: false, credentialId };
+}
+
+export function testCallBody(phoneNumberId: string, ownerNumber: string, assistantName: string, language: string) {
+  const de = language.startsWith('de');
+  return {
+    phoneNumberId,
+    customer: { number: ownerNumber },
+    assistant: {
+      name: assistantName.slice(0, 40),
+      firstMessage: de
+        ? `Hallo, hier ist ${assistantName}, dein Assistent. Das ist der Testanruf: Anrufe funktionieren. Bis bald!`
+        : `Hi, this is ${assistantName}, your assistant. This is the test call: phone calls work. Talk soon!`,
+      firstMessageMode: 'assistant-speaks-first',
+      transcriber: { provider: 'deepgram', model: 'nova-3', language: de ? 'de' : 'en' },
+      model: { provider: 'anthropic', model: VAPI_MODEL, messages: [{ role: 'system', content: 'Say goodbye briefly and end the call.' }], tools: [{ type: 'endCall' }] },
+      voice: { provider: 'vapi', voiceId: loadSettings().callVoice },
+      maxDurationSeconds: 60,
+    },
+  };
+}
+
+async function listNumbers(): Promise<VapiNumber[]> {
+  const rows = await vapi('/phone-number') as Array<Record<string, unknown>>;
+  return (Array.isArray(rows) ? rows : []).map(r => ({
+    id: String(r.id), provider: String(r.provider ?? ''), number: (r.number as string) ?? null, name: (r.name as string) ?? null,
+  }));
+}
+
+export function callSetupTools(state: RunState): Array<SdkMcpToolDefinition<any>> { // eslint-disable-line @typescript-eslint/no-explicit-any
+  const text = (t: string) => ({ content: [{ type: 'text' as const, text: t }] });
+  return [
+    tool(
+      'calls_setup',
+      'Set up phone calls step by step. "status" says what is missing. Keys are collected with ask_secret first ' +
+      '(vapi_api_key; twilio_auth_token or sip_password) — never ask for them in chat. ' +
+      '"import_twilio" (number, account_sid) or "connect_sip" (number, username, preset zadarma or server) connects a number that can call out; ' +
+      '"use_number" (number_id) picks one; "test_call" (owner_number) rings the owner to prove it works.',
+      {
+        action: z.enum(['status', 'import_twilio', 'connect_sip', 'use_number', 'test_call']),
+        number: z.string().max(20).optional().describe('The phone number to import, E.164 (+49…)'),
+        account_sid: z.string().regex(/^AC[0-9a-f]{32}$/).optional().describe('Twilio Account SID (not secret)'),
+        username: z.string().max(100).optional().describe('SIP username (not secret)'),
+        preset: z.enum(['zadarma']).optional(),
+        server: z.string().regex(/^[a-z0-9.-]+\.[a-z]{2,}$/i).optional().describe('SIP server, if no preset'),
+        number_id: z.string().max(80).optional(),
+        owner_number: z.string().max(20).optional().describe('The owner\'s own phone, E.164, for the test call'),
+      },
+      async (a) => {
+        if (state.currentGroupFolder !== 'main') return text('Call setup is only available in the main chat.');
+        if (!vapiKey()) {
+          return text('Step 1: the owner needs a Vapi account (vapi.ai, free to start, no card needed for sign-up). ' +
+            'Offer to sign them up with the browser (create_login, then their mail for the confirmation link), or let them do it. ' +
+            'Then get the private API key: capture_secret from dashboard → API Keys, or ask_secret name "vapi_api_key".');
+        }
+        try {
+          switch (a.action) {
+            case 'status': {
+              const nums = await listNumbers();
+              const out = nums.filter(canCallOut);
+              const chosen = outboundNumberId();
+              const lines = [`Vapi key: ok. Numbers: ${nums.length ? nums.map(n => `${n.number ?? n.name ?? '?'} [${n.provider}${canCallOut(n) ? ', can call out' : ', inbound only'}] id=${n.id}`).join('; ') : 'none'}.`];
+              if (chosen) lines.push(`Outbound number in use: ${chosen}. Ready — offer a test_call.`);
+              else if (out.length === 1) { setKv('calls:phone_number_id', out[0].id); lines.push(`Picked ${out[0].number} for outbound calls. Offer a test_call.`); }
+              else if (out.length > 1) lines.push('Several numbers can call out: ask which one, then use_number.');
+              else lines.push('No number can call out yet (free Vapi numbers are US inbound-only). Next: connect a number — Twilio (import_twilio) or a SIP provider such as Zadarma (connect_sip). Explain costs and that German numbers usually need ID/address verification at the provider.');
+              return text(lines.join('\n'));
+            }
+            case 'use_number': {
+              const n = (await listNumbers()).find(x => x.id === a.number_id);
+              if (!n) return text('No number with that id.');
+              if (!canCallOut(n)) return text('That number is inbound-only.');
+              setKv('calls:phone_number_id', n.id);
+              return text(`Using ${n.number} for outbound calls.`);
+            }
+            case 'import_twilio': {
+              if (!a.number || !E164.test(a.number) || !a.account_sid) return text('Need number (+49…) and account_sid (AC…).');
+              const token = getSecret('twilio_auth_token');
+              if (!token) return text('First ask_secret name "twilio_auth_token" (Twilio Console → Account Info → Auth Token).');
+              const n = await vapi('/phone-number', { method: 'POST', body: JSON.stringify(twilioImportBody(a.number, a.account_sid, token)) });
+              setKv('calls:phone_number_id', String(n.id));
+              logAudit('calls_setup', `twilio ${a.number}`);
+              return text(`Imported ${a.number} from Twilio and picked it for outbound calls. Offer a test_call.`);
+            }
+            case 'connect_sip': {
+              const server = a.preset ? SIP_PRESETS[a.preset] : a.server;
+              if (!a.number || !E164.test(a.number) || !a.username || !server) return text('Need number (+49…), username, and preset or server.');
+              const password = getSecret('sip_password');
+              if (!password) return text('First ask_secret name "sip_password" (the SIP password from the provider\'s settings).');
+              const cred = await vapi('/credential', { method: 'POST', body: JSON.stringify(sipCredentialBody(server, a.username, password)) });
+              const n = await vapi('/phone-number', { method: 'POST', body: JSON.stringify(sipNumberBody(a.number, String(cred.id))) });
+              setKv('calls:phone_number_id', String(n.id));
+              logAudit('calls_setup', `sip ${server} ${a.number}`);
+              return text(`Connected ${a.number} through ${server} and picked it for outbound calls. Offer a test_call.`);
+            }
+            case 'test_call': {
+              const id = outboundNumberId();
+              if (!id) return text('No outbound number yet (status).');
+              if (!a.owner_number || validateNumber(a.owner_number)) return text('Need the owner\'s own number in international format (+49…).');
+              const s = loadSettings();
+              const call = await vapi('/call', { method: 'POST', body: JSON.stringify(testCallBody(id, a.owner_number.replace(/[\s().-]/g, ''), s.assistantName, s.language)) });
+              logAudit('calls_test', String(call?.id ?? ''));
+              return text('Test call started — the owner\'s phone should ring in a few seconds.');
+            }
+          }
+        } catch (err) {
+          return text(`Vapi said: ${(err as Error).message.slice(0, 300)}`);
+        }
       },
     ),
   ];

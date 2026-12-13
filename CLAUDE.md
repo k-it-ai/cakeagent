@@ -33,9 +33,11 @@ src/policy.ts       — Taint sources, Bash/MCP approval rules
 src/memory.ts       — Memory v2: index + topic files in data/memory/
 src/vault.ts        — AES-256-GCM vault (key via systemd credential), address validation
 src/connectors/     — mail.ts (IMAP/SMTP), calendar.ts (CalDAV), drive.ts (rclone), tools.ts (agent tools)
-src/receipts.ts     — Receipt archive, duplicate check, CSV export
+src/receipts.ts     — Receipt archive, duplicate check, CSV export, fileChecked
+src/scan.ts         — Document scan: pdftotext text layer, fast→strong model escalation, field sanitising
+src/secrets.ts      — Keys + website logins in the vault; Telegram capture mode (message deleted, never stored); scrubSecrets
 src/watchers.ts     — Mail IDLE watcher, importance (rules → signals → tool-less triage), feedback, calendar reminders
-src/calls.ts        — Vapi outbound calls: validation, assistant config, polling, place_call/list_calls
+src/calls.ts        — Vapi outbound calls: validation, assistant config, polling, place_call/list_calls, calls_setup (SIP/Twilio import, test call)
 src/browser.ts      — agent-browser in rootless Podman; container/browser.Containerfile
 src/persona.ts      — SVG avatar check + render, set_persona
 src/backup.ts       — Nightly restic backup, /backup
@@ -119,7 +121,10 @@ npm test             # Run test suite (tsx)
 - **Taint rule**: after a run reads outside content (web, mail, calendar, browser, external MCP), Bash beyond simple reads needs approval (`src/policy.ts`)
 - **Untrusted fences**: all outside content goes through `untrustedBlock()` (security.ts), which defuses `[/UNTRUSTED` markers inside the body
 - **Mail triage** is a tool-less run on the fast model; output clamped to known uids/labels
-- **Vault**: AES-256-GCM, key from `$CREDENTIALS_DIRECTORY/cakeagent-vault` (systemd-creds encrypted when available); addresses only, no logins
+- **Document scan**: constrained run, `Read` only (or no tools for PDF text), fast model then strong; output parsed and sanitised field by field (`parseExtraction`); document text fenced as data
+- **Vault**: AES-256-GCM, key from `$CREDENTIALS_DIRECTORY/cakeagent-vault` (systemd-creds encrypted when available); addresses, API keys (`secret.<name>`) and website logins (`login.<site>`)
+- **Secret capture**: `ask_secret` arms a per-chat capture; the next main-chat message is intercepted in `handleUpdate` before storage/agent, deleted from Telegram, validated, stored in the vault. Any `/command` ends capture (`/cancel` swallowed, others still run). `setup.sh secret <name>` is the SSH alternative (.env, root 600)
+- **Logins**: `fill_secret` only types `login:<site>` when the page URL is https on that site; `capture_secret` needs an approval card; all browser output is scrubbed of stored secret values
 - **Browser**: rootless Podman, read-only, `--cap-drop=ALL`, no-new-privileges, host loopback blocked (LAN still reachable), Luhn card refusal
 - **Privilege split (opt-in)**: `setup.sh privsep` + `CAKEAGENT_AGENT_USER` → Claude Code spawned via `sudo -u cakeagent-agent` (env names only in argv); data/ closed to it except tmp/downloads
 - **Signed updates (optional)**: `/etc/cakeagent/allowed_signers` → only SSH-signed `v*` tags are installed

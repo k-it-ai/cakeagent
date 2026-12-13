@@ -13,10 +13,11 @@ import type { SdkMcpToolDefinition } from '@anthropic-ai/claude-agent-sdk';
 import * as z from 'zod';
 import { copyFileSync, existsSync, mkdirSync, unlinkSync, writeFileSync } from 'node:fs';
 import { extname, join } from 'node:path';
-import { getDb, logAudit, loadSettings } from './store.js';
+import { getDb, getKv, setKv, logAudit, loadSettings } from './store.js';
 import type { RunState } from './types.js';
 import { driveConfigured, driveUpload, safeRemotePath } from './connectors/drive.js';
 import { log } from './logger.js';
+import type { ScanOutcome } from './scan.js';
 
 export const CATEGORIES = [
   'groceries', 'dining', 'transport', 'travel', 'housing', 'utilities', 'health', 'shopping',
@@ -180,10 +181,59 @@ function validDate(d: string): boolean {
   return !Number.isNaN(t.getTime()) && t.toISOString().slice(0, 10) === d;
 }
 
+/** One line for the owner: "🧾 REWE · 23.45 EUR · groceries · 12 Dec 2026". */
+export function confirmationLine(r: Receipt): string {
+  const d = new Date(`${r.date}T12:00:00Z`).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC' });
+  const amount = r.total !== null ? ` · ${r.total.toFixed(2)} ${r.currency ?? ''}` : '';
+  const what = r.title ? ` — ${r.title}` : '';
+  const due = r.dueDate ? ` · due ${r.dueDate}` : '';
+  return `🧾 ${r.vendor}${what}${amount} · ${r.category} · ${d}${due}`;
+}
+
+export type FileResult = { ok: true; receipt: Receipt; message: string } | { ok: false; duplicate?: boolean; message: string };
+
+/** Validate, check for duplicates, archive, and copy to the cloud folder. */
+export function fileChecked(dataDir: string, a: FileReceiptInput, allowDuplicate: boolean): FileResult {
+  if (!validDate(a.date)) return { ok: false, message: 'date must be a real date as YYYY-MM-DD. If it is unreadable, ask the owner.' };
+  if (a.dueDate && !validDate(a.dueDate)) return { ok: false, message: 'dueDate must be YYYY-MM-DD.' };
+  if (a.kind !== 'document' && (a.total === undefined || !a.currency)) {
+    return { ok: false, message: 'Receipts and invoices need total and currency. If they are unreadable, ask the owner.' };
+  }
+  if (a.kind === 'document' && !a.title) return { ok: false, message: 'Documents need a short title.' };
+  if (!(CATEGORIES as readonly string[]).includes(a.category)) a = { ...a, category: 'other' };
+  if (!allowDuplicate) {
+    const dup = findDuplicate(a.vendor, a.date, a.total ?? null);
+    if (dup) return { ok: false, duplicate: true, message: `Looks like a duplicate of #${dup.id} (${dup.vendor}, ${dup.date}, ${dup.total} ${dup.currency}). Ask the owner; if it is a separate purchase, file again with allowDuplicate: true.` };
+  }
+  let r: Receipt;
+  try {
+    r = fileReceipt(dataDir, a);
+  } catch (err) {
+    return { ok: false, message: `Filing failed: ${(err as Error).message.slice(0, 200)}` };
+  }
+  logAudit('receipt_filed', `#${r.id} ${r.kind} ${r.vendor} ${r.total ?? ''} ${r.currency ?? ''}`);
+
+  // Copy to the cloud drive in the background; a slow upload must not
+  // hold up the reply.
+  const folder = loadSettings().receiptsDriveFolder;
+  if (folder && driveConfigured()) {
+    const remoteDir = safeRemotePath(`${folder}/${r.date.slice(0, 4)}/${r.date.slice(5, 7)}`);
+    if (remoteDir) {
+      driveUpload(dataDir, r.filePath, remoteDir).then(() => {
+        const remotePath = `${remoteDir}/${r.filePath.split('/').pop()}`;
+        getDb().prepare('UPDATE receipts SET remote_path = ? WHERE id = ?').run(remotePath, r.id);
+      }).catch(err => log.warn({ context: 'receipts', err: (err as Error).message }, 'Drive upload failed'));
+    }
+  }
+  const due = r.dueDate ? ` Due ${r.dueDate} — offer a reminder.` : '';
+  return { ok: true, receipt: r, message: `Filed #${r.id}: ${r.filePath.split('/').pop()}.${due}` };
+}
+
 export function receiptTools(ctx: {
   state: RunState;
   dataDir: string;
   isAllowedOutboundFile: (p: string) => { ok: true; path: string } | { ok: false; reason: string };
+  scan?: (path: string, opts: { allowDuplicate?: boolean }) => Promise<ScanOutcome>;
 }): Array<SdkMcpToolDefinition<any>> { // eslint-disable-line @typescript-eslint/no-explicit-any
   const { state, dataDir } = ctx;
   const text = (t: string) => ({ content: [{ type: 'text' as const, text: t }] });
@@ -215,40 +265,38 @@ export function receiptTools(ctx: {
         const deny = mainOnly(); if (deny) return deny;
         const checked = ctx.isAllowedOutboundFile(a.sourcePath);
         if (!checked.ok) return text(`Cannot file: ${checked.reason}`);
-        if (!validDate(a.date)) return text('date must be a real date as YYYY-MM-DD. If it is unreadable, ask the owner.');
-        if (a.dueDate && !validDate(a.dueDate)) return text('dueDate must be YYYY-MM-DD.');
-        if (a.kind !== 'document' && (a.total === undefined || !a.currency)) {
-          return text('Receipts and invoices need total and currency. If they are unreadable, ask the owner.');
-        }
-        if (a.kind === 'document' && !a.title) return text('Documents need a short title.');
-        if (!a.allowDuplicate) {
-          const dup = findDuplicate(a.vendor, a.date, a.total ?? null);
-          if (dup) return text(`Looks like a duplicate of #${dup.id} (${dup.vendor}, ${dup.date}, ${dup.total} ${dup.currency}). Ask the owner; if it is a separate purchase, call again with allowDuplicate: true.`);
-        }
-        let r: Receipt;
-        try {
-          r = fileReceipt(dataDir, { ...a, sourcePath: checked.path });
-        } catch (err) {
-          return text(`Filing failed: ${(err as Error).message.slice(0, 200)}`);
-        }
-        logAudit('receipt_filed', `#${r.id} ${r.kind} ${r.vendor} ${r.total ?? ''} ${r.currency ?? ''}`);
-
-        // Copy to the cloud drive in the background; a slow upload must not
-        // hold up the reply.
-        const folder = loadSettings().receiptsDriveFolder;
-        if (folder && driveConfigured()) {
-          const remoteDir = safeRemotePath(`${folder}/${r.date.slice(0, 4)}/${r.date.slice(5, 7)}`);
-          if (remoteDir) {
-            driveUpload(dataDir, r.filePath, remoteDir).then(() => {
-              const remotePath = `${remoteDir}/${r.filePath.split('/').pop()}`;
-              getDb().prepare('UPDATE receipts SET remote_path = ? WHERE id = ?').run(remotePath, r.id);
-            }).catch(err => log.warn({ context: 'receipts', err: (err as Error).message }, 'Drive upload failed'));
-          }
-        }
-        const due = r.dueDate ? ` Due ${r.dueDate} — offer a reminder.` : '';
-        return text(`Filed #${r.id}: ${r.filePath.split('/').pop()}.${due}`);
+        const { allowDuplicate, ...input } = a;
+        return text(fileChecked(dataDir, { ...input, sourcePath: checked.path }, allowDuplicate ?? false).message);
       },
     ),
+    ...(ctx.scan ? [tool(
+      'scan_document',
+      'First step for any photo or PDF that may be a receipt, invoice or official document: reads it on a cheap model (the strong one only if needed), checks the fields and files it. ' +
+      'Do not Read the image yourself first. Relay the result line to the owner. If it says "not a document", handle the file normally; if fields are missing, ask the owner for just those and use file_receipt.',
+      {
+        path: z.string().min(1).max(500).describe('Path of the photo/PDF as given in the message'),
+        sentAsPhoto: z.boolean().optional().describe('true if the owner sent it as a Telegram photo (compressed), not as a file'),
+        allowDuplicate: z.boolean().optional().describe('Set true only after the owner confirmed a suspected duplicate'),
+      },
+      async (a) => {
+        const deny = mainOnly(); if (deny) return deny;
+        const checked = ctx.isAllowedOutboundFile(a.path);
+        if (!checked.ok) return text(`Cannot read: ${checked.reason}`);
+        const r = await ctx.scan!(checked.path, { allowDuplicate: a.allowDuplicate });
+        let tip = '';
+        if (a.sentAsPhoto && (r.status === 'incomplete' || r.status === 'error') && !getKv('receipts:photo_tip')) {
+          setKv('receipts:photo_tip', '1');
+          tip = '\nTell the owner once: Telegram shrinks photos; sending the receipt "as a file" (📎 → File) keeps small print readable.';
+        }
+        switch (r.status) {
+          case 'filed': return text(`${confirmationLine(r.receipt!)}\n${r.message}${tip}`);
+          case 'duplicate': return text(r.message);
+          case 'not_document': return text('Not a receipt or document — handle the file normally (you may Read it).');
+          case 'incomplete': return text(`${r.message} Found so far: ${JSON.stringify(r.extraction)}. Ask the owner for the missing fields, then file_receipt.${tip}`);
+          default: return text(`${r.message}${tip}`);
+        }
+      },
+    )] : []),
     tool(
       'list_receipts',
       'List filed receipts/invoices/documents with totals per currency and category. Use for "what did I spend on X", "show my invoices from March", tax prep.',

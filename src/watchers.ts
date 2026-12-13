@@ -17,7 +17,8 @@ import type { ImapFlow } from 'imapflow';
 import { untrustedBlock } from './security.js';
 import { getDb, getKv, setKv, logAudit } from './store.js';
 import { log } from './logger.js';
-import { mailConfigured, newImapClient, readMail, moveMail } from './connectors/mail.js';
+import { mailConfigured, newImapClient, readMail, moveMail, documentParts } from './connectors/mail.js';
+import type { DocPart } from './connectors/mail.js';
 import { calendarConfigured, listEvents } from './connectors/calendar.js';
 import type { Button, CakeSettings, RunState } from './types.js';
 import { tool } from '@anthropic-ai/claude-agent-sdk';
@@ -33,9 +34,10 @@ export interface MailCandidate {
   subject: string;
   snippet: string;
   headers: Record<string, string>;
+  docParts?: DocPart[];
 }
 
-export interface TriageResult { uid: number; importance: Importance; summary: string }
+export interface TriageResult { uid: number; importance: Importance; summary: string; invoice?: boolean }
 
 export interface WatcherDeps {
   send(text: string, opts?: { silent?: boolean }): Promise<void>;
@@ -44,6 +46,8 @@ export interface WatcherDeps {
   triage(items: MailCandidate[], settings: CakeSettings): Promise<TriageResult[]>;
   isPaused(): boolean;
   settings(): CakeSettings;
+  /** A mail with a PDF/image that looks like an invoice or receipt. */
+  onInvoice?(m: MailCandidate, itemId: number): void;
 }
 
 // --- Storage ------------------------------------------------------------------
@@ -107,6 +111,13 @@ export function digestSince(sinceMs: number): string {
 const URGENT_WORDS = /\b(urgent|asap|immediately|today|dringend|sofort|heute|security alert|sign-?in attempt|password reset|verification code|fraud|declined|overdue|final notice|letzte mahnung)\b/i;
 const IMPORTANT_WORDS = /\b(invoice|rechnung|receipt|quittung|payment|zahlung|due|fällig|deadline|frist|contract|vertrag|appointment|termin|booking|buchung|confirm|bestätig|tax|steuer|offer|angebot|interview)\b/i;
 const BULK_SENDER = /(^|[._-])(no-?reply|do-?not-?reply|newsletter|news|marketing|mailer|notifications?|updates?|info|hello|team)@/i;
+
+const INVOICE_WORDS = /\b(invoice|rechnung|receipt|quittung|beleg|bill|order confirmation|bestellbestätigung|zahlungsbestätigung|payment confirmation|kaufbeleg)\b/i;
+
+/** Subject says invoice/receipt and there is a PDF or image to file. */
+export function looksLikeInvoice(m: Pick<MailCandidate, 'subject' | 'docParts'>): boolean {
+  return !!m.docParts?.length && INVOICE_WORDS.test(m.subject);
+}
 
 /** Code signals: 'low' (skip AI), 'candidate' (ask AI), or a definite level. */
 export function scoreSignals(m: Pick<MailCandidate, 'sender' | 'subject' | 'headers'>): Importance | 'candidate' {
@@ -195,7 +206,7 @@ export class MailWatcher {
       const last = Number(getKv('watch:mail:lastUid') ?? '0');
       let max = last;
       for await (const m of this.client.fetch(`${last + 1}:*`, {
-        uid: true, envelope: true,
+        uid: true, envelope: true, bodyStructure: true,
         headers: ['list-unsubscribe', 'precedence', 'auto-submitted', 'x-priority', 'importance'],
       }, { uid: true })) {
         if (m.uid <= last) continue;
@@ -208,6 +219,7 @@ export class MailWatcher {
           subject: m.envelope?.subject ?? '(no subject)',
           snippet: '',
           headers: parseHeaders(m.headers),
+          docParts: documentParts(m.bodyStructure),
         });
       }
       if (max > last) setKv('watch:mail:lastUid', String(max));
@@ -253,6 +265,7 @@ export class MailWatcher {
     const push = r.importance === 'urgent' || (r.importance === 'important' && !quiet);
     const status = push ? 'pushed' : r.importance === 'important' ? 'held' : 'digest';
     const id = addItem({ source: 'mail', ref: String(m.uid), sender: m.from, title: m.subject, summary: r.summary, importance: r.importance, status });
+    if (m.docParts?.length && (r.invoice || looksLikeInvoice(m)) && ruleFor(m.sender) !== 'ignore') this.deps.onInvoice?.(m, id);
     if (!push) return;
     const icon = r.importance === 'urgent' ? '❗' : '📬';
     const text = `${icon} *${m.from.replace(/\s*<.*>$/, '')}*: ${m.subject}${r.summary ? `\n${r.summary}` : ''}`;
@@ -371,16 +384,18 @@ Label each email:
 
 ${items.map(m => `<email uid="${m.uid}">\nFrom: ${esc(m.from)}\nSubject: ${esc(m.subject)}\n${esc(m.snippet)}\n</email>`).join('\n')}
 
-Reply with only a JSON array: [{"uid": 123, "importance": "important", "summary": "one short sentence on what they need to know or do"}]`;
+Set "invoice": true when the email is an invoice, bill, receipt or order/payment confirmation for the owner.
+
+Reply with only a JSON array: [{"uid": 123, "importance": "important", "summary": "one short sentence on what they need to know or do", "invoice": false}]`;
 }
 
 export function parseTriage(text: string, uids: number[]): TriageResult[] {
   const m = TRIAGE_SCHEMA.exec(text);
   if (!m) return [];
   try {
-    const arr = JSON.parse(m[0]) as Array<{ uid?: unknown; importance?: unknown; summary?: unknown }>;
+    const arr = JSON.parse(m[0]) as Array<{ uid?: unknown; importance?: unknown; summary?: unknown; invoice?: unknown }>;
     const levels = new Set(['urgent', 'important', 'normal', 'low']);
     return arr.filter(x => typeof x.uid === 'number' && uids.includes(x.uid) && levels.has(String(x.importance)))
-      .map(x => ({ uid: x.uid as number, importance: x.importance as Importance, summary: String(x.summary ?? '').replace(/[\r\n]+/g, ' ').slice(0, 200) }));
+      .map(x => ({ uid: x.uid as number, importance: x.importance as Importance, summary: String(x.summary ?? '').replace(/[\r\n]+/g, ' ').slice(0, 200), invoice: x.invoice === true }));
   } catch { return []; }
 }

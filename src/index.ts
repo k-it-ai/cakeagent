@@ -14,6 +14,7 @@ import { backupConfigured, backupDue, backupReport, backupRunning, lastBackup, r
 import { initApprovals, resolveApproval, rejectAllApprovals, approvalTools } from './approvals.js';
 import { browserTools, stopBrowser } from './browser.js';
 import { personaTools } from './persona.js';
+import { secretTools, initSecretCapture, interceptSecret, cancelAllCaptures } from './secrets.js';
 import { initVoice, transcribeAudio, synthesizeSpeech, checkVoiceDeps, edgeTtsPath } from './voice.js';
 import { createTelegramChannel, acquireTelegramLock } from '../channels/telegram.js';
 import { log, redactForLog } from './logger.js';
@@ -33,8 +34,12 @@ import { connectorTools } from './connectors/tools.js';
 import { receiptTools } from './receipts.js';
 import { startWatchers, watchTools, handleFeedback, triagePrompt, parseTriage } from './watchers.js';
 import type { MailCandidate } from './watchers.js';
-import { FAST_MODEL } from './provider.js';
-import { callTools, callsConfigured, initCalls, formatOutcome } from './calls.js';
+import { FAST_MODEL, DEFAULT_MODEL } from './provider.js';
+import { scanDocument, pdfTextLayer } from './scan.js';
+import { confirmationLine } from './receipts.js';
+import type { ModelTier } from './scan.js';
+import { downloadAttachment } from './connectors/mail.js';
+import { callTools, callSetupTools, callsConfigured, initCalls, formatOutcome } from './calls.js';
 
 // Match the systemd unit's UMask even when running under `npm run dev`.
 // Temporary audio, generated files, and SQLite sidecars stay private.
@@ -287,6 +292,11 @@ initApprovals({
   edit: (messageId, text) => telegram.editMessage(config.telegramChatId, messageId, text),
 });
 
+initSecretCapture({
+  send: (chatId, text) => telegram.send(chatId, text),
+  deleteMessage: (chatId, messageId) => telegram.deleteMessage(chatId, messageId),
+});
+
 // --- System tasks + missed task recovery ---
 
 const SYSTEM_TASKS: Array<{
@@ -486,7 +496,8 @@ if (isFreshInstall && !store.getKv('intro_done')) {
   setTimeout(() => {
     store.saveMessage({
       id: `intro_${Date.now()}`, chatId: config.telegramChatId, senderId: 'system', senderName: 'System',
-      text: '[First start] Introduce yourself warmly and briefly (follow "First Run" in your instructions).',
+      text: '[First start] Introduce yourself warmly and briefly (follow "First Run" in your instructions).' +
+        (process.env.WANT_CALLS === '1' ? ' The owner chose phone calls during setup: after the intro, offer to set them up now ("Phone call setup" in your instructions).' : ''),
       timestamp: Date.now(), isGroup: false,
     });
     scheduleAgentRun(config.telegramChatId, 'main', lastProcessed);
@@ -816,6 +827,7 @@ function beginRun(lane: Lane, label: string): AbortController {
 function stopAllRuns(): number {
   const n = activeRuns.size;
   rejectAllApprovals();
+  cancelAllCaptures();
   for (const c of activeRuns.keys()) c.abort();
   return n;
 }
@@ -908,11 +920,13 @@ function featureTools(state: RunState) {
   const outbound = (p: string) => isAllowedOutboundFile(p, config.dataDir, groupsDir, base, state.currentGroupFolder ?? 'main');
   return [
     ...connectorTools({ state, dataDir: config.dataDir, groupsDir, isAllowedOutboundFile: outbound }),
-    ...receiptTools({ state, dataDir: config.dataDir, isAllowedOutboundFile: outbound }),
+    ...receiptTools({ state, dataDir: config.dataDir, isAllowedOutboundFile: outbound, scan: (p, o) => scanDocument(scanDeps, p, o) }),
     ...watchTools(state),
     ...(callsConfigured() ? callTools(state) : []),
+    ...callSetupTools(state),
     ...browserTools(state, config.dataDir),
     ...approvalTools(state),
+    ...secretTools(state, config.telegramChatId),
     ...personaTools(state, config.dataDir, {
       setName: (name) => telegram.setName(name),
       setPhoto: (png) => telegram.setProfilePhoto(png),
@@ -1330,12 +1344,90 @@ async function triageMail(items: MailCandidate[], s: CakeSettings) {
   }
 }
 
+// --- Document scanning (receipts, invoices, letters) ---
+// A constrained run: fast model first, strong model only when fields are
+// missing. Read is the only tool, and only for the one file.
+async function extractDocument(tier: ModelTier, prompt: string, readPath: string | null): Promise<string> {
+  const run = makeRunContext('main', config.telegramChatId);
+  const tools = readPath ? ['Read'] : [];
+  run.state.allowedTools = tools;
+  run.state.label = 'document scan';
+  const ctrl = beginRun('background', 'document scan');
+  try {
+    const s = store.loadSettings();
+    const { result } = await runAgent(
+      { prompt, groupFolder: 'main', chatId: config.telegramChatId },
+      {
+        picoServer: run.picoServer, hooks: run.hooks, groupsDir, allowedTools: tools,
+        settings: { ...s, model: tier === 'fast' ? FAST_MODEL : DEFAULT_MODEL, thinkingLevel: 'off', agentTimeoutMs: 180_000 },
+        signal: ctrl.signal, ...usageDeps('background', 'document scan'),
+      },
+    );
+    return result;
+  } finally {
+    activeRuns.delete(ctrl);
+  }
+}
+
+const scanDeps = { extract: extractDocument, pdfText: pdfTextLayer, dataDir: config.dataDir };
+
+// Invoices that arrive by mail: asked once ("always / just this one / no"),
+// then filed silently in the background.
+async function fileInvoiceFromMail(m: MailCandidate): Promise<void> {
+  const dir = join(config.dataDir, 'downloads', 'main');
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  for (const part of m.docParts ?? []) {
+    const att = await downloadAttachment(m.uid, part.part);
+    if (!att) continue;
+    const ext = part.type === 'application/pdf' ? '.pdf' : part.type === 'image/png' ? '.png' : '.jpg';
+    const path = join(dir, `mail-${m.uid}-${part.part.replace(/[^0-9.]/g, '')}${ext}`);
+    writeFileSync(path, att.data, { mode: 0o600 });
+    const r = await scanDocument(scanDeps, path);
+    const from = m.from.replace(/\s*<.*>$/, '');
+    if (r.status === 'filed') await telegram.send(config.telegramChatId, `${confirmationLine(r.receipt!)}\n_Filed from mail (${from})._`, { silent: true });
+    else if (r.status === 'incomplete') await telegram.send(config.telegramChatId, `🧾 Invoice from ${from}: ${r.message} It is saved at ${path} — tell me the missing details and I'll file it.`, { silent: true });
+    else if (r.status === 'duplicate') log.info({ context: 'receipts', uid: m.uid }, 'Mail invoice already filed');
+  }
+}
+
+function onInvoiceMail(m: MailCandidate, itemId: number): void {
+  const mode = store.loadSettings().autoFileInvoices;
+  if (mode === 'off' || getPause()) return;
+  if (mode === 'on') {
+    fileInvoiceFromMail(m).catch(err => log.warn({ context: 'receipts', err: (err as Error).message }, 'Filing mail invoice failed'));
+    return;
+  }
+  store.setKv(`inv:${itemId}`, JSON.stringify({ uid: m.uid, from: m.from, subject: m.subject, docParts: m.docParts }));
+  telegram.sendButtons(config.telegramChatId,
+    `🧾 *${m.from.replace(/\s*<.*>$/, '')}* sent what looks like an invoice: ${m.subject}\nShall I file invoices from mail automatically (archive + cloud folder)?`,
+    [[{ text: '✅ Always', data: `inv:${itemId}:a` }, { text: 'Just this one', data: `inv:${itemId}:o` }, { text: '❌ No', data: `inv:${itemId}:n` }]],
+    { silent: true }).catch(() => {});
+}
+
+async function handleInvoiceChoice(data: string): Promise<string> {
+  const m = /^inv:(\d+):([aon])$/.exec(data);
+  if (!m) return 'Unknown action';
+  const raw = store.getKv(`inv:${m[1]}`);
+  if (m[2] === 'n') {
+    store.saveSettings({ ...store.loadSettings(), autoFileInvoices: 'off' });
+    return 'OK — I will not file mail invoices. You can change this in settings.';
+  }
+  if (m[2] === 'a') store.saveSettings({ ...store.loadSettings(), autoFileInvoices: 'on' });
+  if (raw) {
+    store.setKv(`inv:${m[1]}`, '');
+    fileInvoiceFromMail(JSON.parse(raw) as MailCandidate)
+      .catch(err => log.warn({ context: 'receipts', err: (err as Error).message }, 'Filing mail invoice failed'));
+  }
+  return m[2] === 'a' ? 'Filing this one, and future invoices automatically.' : 'Filing this one.';
+}
+
 const watchers = startWatchers({
   send: (text, opts) => telegram.send(config.telegramChatId, text, opts),
   sendButtons: (text, buttons, opts) => telegram.sendButtons(config.telegramChatId, text, buttons, opts),
   triage: triageMail,
   isPaused: () => !!getPause(),
   settings: () => store.loadSettings(),
+  onInvoice: onInvoiceMail,
 });
 
 const abortController = new AbortController();
@@ -1390,6 +1482,12 @@ async function handleUpdate(update: TelegramUpdate, lastProcessed: Map<string, n
       await telegram.answerCallback(cq.id, 'Settings are only available in the main chat');
       return;
     }
+    if (cq.data.startsWith('inv:')) {
+      const answer = await handleInvoiceChoice(cq.data);
+      await telegram.answerCallback(cq.id, answer.slice(0, 190));
+      await telegram.editMessage(cq.chatId, cq.messageId, `🧾 ${answer}`);
+      return;
+    }
     if (cq.data.startsWith('fb:')) {
       const answer = await handleFeedback(cq.data);
       await telegram.answerCallback(cq.id, answer.slice(0, 190));
@@ -1428,6 +1526,13 @@ async function handleUpdate(update: TelegramUpdate, lastProcessed: Map<string, n
   // query status, or (before the group check) change global settings.
   if (currentSettings.allowedSenders.length > 0 && !currentSettings.allowedSenders.includes(msg.senderId)) {
     return;
+  }
+
+  // A key or password the agent asked for (ask_secret): taken out of the
+  // normal flow before it is stored, logged or shown to the model.
+  if (groupFolder === 'main') {
+    const tgId = /^tg_(\d+)_/.exec(msg.id)?.[1];
+    if (await interceptSecret(msg.chatId, msg.text, tgId ? Number(tgId) : null)) return;
   }
 
   if (msg.text?.startsWith('/')) {
@@ -1560,6 +1665,7 @@ async function shutdown() {
   clearInterval(schedulerInterval);
   clearInterval(heartbeatInterval);
   rejectAllApprovals();
+  cancelAllCaptures();
   await watchers.stop().catch(() => {});
   await stopBrowser().catch(() => {});
   abortController.abort();

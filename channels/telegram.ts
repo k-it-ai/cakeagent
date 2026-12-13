@@ -469,6 +469,16 @@ export function createTelegramChannel(
       await tg(token, 'setMyName', { name: name.slice(0, 64) });
     },
 
+    async deleteMessage(chatId: string, messageId: number): Promise<boolean> {
+      try {
+        await tg(token, 'deleteMessage', { chat_id: chatId, message_id: messageId });
+        return true;
+      } catch (err) {
+        log.warn({ context: 'telegram', err: (err as Error).message }, 'deleteMessage failed');
+        return false;
+      }
+    },
+
     async setCommands(commands: BotCommand[]): Promise<void> {
       await tg(token, 'setMyCommands', { commands }).catch(() => {});
     },

@@ -19,7 +19,9 @@ import { mkdirSync, openSync, readSync, closeSync, statSync, unlinkSync } from '
 import { join } from 'node:path';
 import { isSafeOutboundUrl } from './security.js';
 import { logAudit } from './store.js';
+import { requestApproval } from './approvals.js';
 import type { RunState } from './types.js';
+import { SECRET_NAME_RE, resolveSecretRef, scrubSecrets, setSecret, urlMatchesSite } from './secrets.js';
 
 export const CONTAINER = 'cakeagent-browser';
 export const IMAGE = 'localhost/cakeagent-browser:latest';
@@ -102,12 +104,14 @@ export function untrustedPage(body: string): string {
 export function browserTools(state: RunState, dataDir: string): Array<SdkMcpToolDefinition<any>> { // eslint-disable-line @typescript-eslint/no-explicit-any
   const text = (t: string) => ({ content: [{ type: 'text' as const, text: t }] });
   const mainOnly = () => state.currentGroupFolder === 'main' ? null : text('The browser is only available in the main chat.');
+  // Stored passwords and keys never reach the model, even if a page shows
+  // them back (an API-key page, an echoed form value, an error message).
   const run = async (args: string[], wrap = true) => {
     try {
-      const out = await ab(args);
+      const out = scrubSecrets(await ab(args));
       return text(wrap ? untrustedPage(out) : out.slice(0, 2000));
     } catch (err) {
-      return text(`Browser error: ${(err as Error).message}`);
+      return text(`Browser error: ${scrubSecrets((err as Error).message)}`);
     }
   };
 
@@ -116,12 +120,14 @@ export function browserTools(state: RunState, dataDir: string): Array<SdkMcpTool
       'browse',
       'Use a real web browser (isolated container) for sites that need JavaScript, clicking or forms: comparing prices, checking availability, filling a search. ' +
       'Loop: open → snapshot (lists interactive elements as @e1, @e2 …) → click/fill/press → snapshot again. Use web_fetch for simple pages instead. ' +
-      'Before anything that books, buys, sends or signs up, stop and get the owner\'s OK with ask_owner. Never enter payment card numbers.',
+      'Before anything that books, buys, sends or signs up, stop and get the owner\'s OK with ask_owner. Never enter payment card numbers. ' +
+      'Passwords: fill_secret with text "login:<site>" types the stored password (create_login first); it only works on that site. ' +
+      'capture_secret with text "<name>" stores the text of an element (e.g. a newly created API key) encrypted under that name without showing it to you.',
       {
-        action: z.enum(['open', 'snapshot', 'read', 'click', 'fill', 'type', 'press', 'select', 'scroll', 'back', 'wait', 'url', 'screenshot', 'close']),
+        action: z.enum(['open', 'snapshot', 'read', 'click', 'fill', 'type', 'fill_secret', 'capture_secret', 'press', 'select', 'scroll', 'back', 'wait', 'url', 'screenshot', 'close']),
         url: z.string().max(2000).optional().describe('open: the https URL'),
-        ref: REF.optional().describe('click/fill/type/select: element ref from the last snapshot'),
-        text: z.string().max(500).optional().describe('fill/type: text; select: option; press: key name; scroll: up|down'),
+        ref: REF.optional().describe('click/fill/type/select/fill_secret/capture_secret: element ref from the last snapshot'),
+        text: z.string().max(500).optional().describe('fill/type: text; fill_secret: "login:<site>" or "login-user:<site>"; capture_secret: name to store under; select: option; press: key name; scroll: up|down'),
       },
       async (a) => {
         const deny = mainOnly(); if (deny) return deny;
@@ -147,6 +153,45 @@ export function browserTools(state: RunState, dataDir: string): Array<SdkMcpTool
             if (!ref || a.text === undefined) return text(`${a.action} needs ref and text.`);
             if (looksLikeCard(a.text)) { logAudit('browse_card_refused', ''); return text('Refused: that looks like a payment card number. Payments are not automated.'); }
             return run([a.action, ref, a.text], false);
+          case 'fill_secret': {
+            if (!ref || !a.text) return text('fill_secret needs ref and text ("login:<site>").');
+            const secret = resolveSecretRef(a.text);
+            if (!secret || !secret.site) return text('No stored login for that site. create_login first.');
+            // Bind the password to its website: a page elsewhere (a lookalike
+            // domain, a redirect, an injected link) never receives it.
+            const here = (await ab(['get', 'url']).catch(() => '')).trim();
+            if (!urlMatchesSite(here, secret.site)) {
+              logAudit('secret_fill_refused', `${secret.site} on ${here.slice(0, 200)}`);
+              return text(`Refused: this page is not on ${secret.site} over https.`);
+            }
+            logAudit('secret_filled', secret.site);
+            try { await ab(['fill', ref, secret.value]); } catch (err) {
+              return text(`Browser error: ${scrubSecrets((err as Error).message, [secret.value])}`);
+            }
+            return text('Filled.');
+          }
+          case 'capture_secret': {
+            if (!ref || !a.text || !SECRET_NAME_RE.test(a.text)) return text('capture_secret needs ref and a lowercase name like vapi_api_key.');
+            const here = (await ab(['get', 'url']).catch(() => '')).trim();
+            if (!here.startsWith('https://')) return text('Refused: only from https pages.');
+            let value = '';
+            try { value = (await ab(['get', 'value', ref])).trim(); } catch { /* not an input */ }
+            if (!value) { try { value = (await ab(['get', 'text', ref])).trim(); } catch { /* ignore */ } }
+            if (value.length < 6 || value.length > 4000 || /\s/.test(value)) return text('That element does not contain a single key (empty, too short, or has spaces). Snapshot again and pick the element with the key itself.');
+            // A hostile page could steer this to plant its own key (e.g. route
+            // our calls through someone else's account), so the owner confirms
+            // where the key comes from.
+            const host = new URL(here).hostname;
+            const ok = await requestApproval({
+              title: `Store a key from ${host} as "${a.text}"`,
+              detail: `${value.slice(0, 4)}… (${value.length} characters)`,
+              reason: 'Keys read from web pages are only kept after you confirm the website.',
+            }, state);
+            if (ok !== 'approved') return text('The owner did not confirm. Nothing stored.');
+            setSecret(a.text, value);
+            logAudit('secret_captured', `${a.text} from ${new URL(here).hostname}`);
+            return text(`Stored as "${a.text}" (${value.length} characters). You will not see the value.`);
+          }
           case 'select':
             if (!ref || !a.text) return text('select needs ref and text.');
             return run(['select', ref, a.text], false);

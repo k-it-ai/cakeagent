@@ -4,7 +4,7 @@ set -euo pipefail
 # For interactive install (curl | bash), redirect stdin from tty
 # Skip for non-interactive modes (update, uninstall, install-config, remove-config, certbot, harden-sshd,
 # systemctl, apt, apt-get, nft, iptables, ip6tables, ufw, firewall-cmd, fail2ban-client, netfilter-persistent)
-if [ "${1:-}" != "update" ] && [ "${1:-}" != "uninstall" ] && [ "${1:-}" != "browser" ] && [ "${1:-}" != "privsep" ] && \
+if [ "${1:-}" != "update" ] && [ "${1:-}" != "uninstall" ] && [ "${1:-}" != "browser" ] && [ "${1:-}" != "privsep" ] && [ "${1:-}" != "secret" ] && \
    [ "${1:-}" != "install-config" ] && [ "${1:-}" != "remove-config" ] && \
    [ "${1:-}" != "certbot" ] && [ "${1:-}" != "harden-sshd" ] && \
    [ "${1:-}" != "systemctl" ] && [ "${1:-}" != "apt" ] && [ "${1:-}" != "apt-get" ] && \
@@ -404,6 +404,33 @@ if [ "${1:-}" = "browser" ]; then
   sudo -u "$SERVICE_USER" env XDG_RUNTIME_DIR="$RUNTIME_DIR" HOME="$INSTALL_DIR" \
     podman build -t cakeagent-browser -f "$INSTALL_DIR/container/browser.Containerfile" "$INSTALL_DIR/container"
   echo "✅ Browser ready. Restart the service: sudo systemctl restart $SERVICE_NAME"
+  exit 0
+fi
+
+# --- Store a key from a terminal (instead of sending it in Telegram) ---
+# sudo bash setup.sh secret vapi_api_key → asks for the value (hidden), writes
+# VAPI_API_KEY to .env and restarts the service.
+if [ "${1:-}" = "secret" ]; then
+  NAME="${2:-}"
+  if ! [[ "$NAME" =~ ^[a-z][a-z0-9_]{1,40}$ ]]; then
+    echo "Usage: sudo bash setup.sh secret <name>   (e.g. vapi_api_key, twilio_auth_token, sip_password)" >&2
+    exit 1
+  fi
+  VAR=$(printf '%s' "$NAME" | tr '[:lower:]' '[:upper:]')
+  read -rsp "   Value for $NAME (hidden): " VALUE; echo ""
+  if [ ${#VALUE} -lt 6 ] || ! [[ "$VALUE" =~ ^[^[:cntrl:]\"\\\$\`[:space:]]*$ ]]; then
+    echo "   ❌ Empty, too short, or contains spaces/quotes — nothing stored." >&2
+    exit 1
+  fi
+  ENV_FILE="$INSTALL_DIR/.env"
+  TMP=$(mktemp "$INSTALL_DIR/.env.XXXXXX")
+  grep -v "^${VAR}=" "$ENV_FILE" > "$TMP" || true
+  printf '%s="%s"\n' "$VAR" "$VALUE" >> "$TMP"
+  chmod 600 "$TMP"; chown root:root "$TMP"
+  mv "$TMP" "$ENV_FILE"
+  unset VALUE
+  systemctl restart "$SERVICE_NAME"
+  echo "✅ Stored $VAR and restarted the service."
   exit 0
 fi
 
@@ -964,6 +991,7 @@ fi
 echo "   ✅ Node.js $(node -v)"
 # rsvg-convert renders the assistant's SVG avatar to PNG.
 command -v rsvg-convert &>/dev/null || sudo apt-get install -y -q librsvg2-bin >/dev/null 2>&1 || echo "   ⚠️  librsvg2-bin not installed (avatar rendering disabled)"
+command -v pdftotext &>/dev/null || sudo apt-get install -y -q poppler-utils >/dev/null 2>&1 || echo "   ⚠️  poppler-utils not installed (PDF invoices are read as images instead)"
 
 echo ""
 echo "2️⃣  Creating system user..."
@@ -1204,35 +1232,23 @@ if ask_yes "Connect a cloud drive (Google Drive, iCloud Drive, Dropbox, OneDrive
 fi
 
 # --- Phone calls (Vapi) -----------------------------------------------------
+# Nothing to type here: the assistant guides the owner in chat, creates the
+# Vapi account with the browser if wanted, and collects keys with ask_secret.
 echo ""
+WANT_CALLS=""
 if ask_yes "Should I be able to make phone calls for you (book appointments, ask opening hours)?"; then
-  echo ""
-  echo "   Calls go through Vapi (vapi.ai). You need:"
-  echo "    1. A Vapi account → Dashboard → API Keys → copy the PRIVATE key"
-  echo "    2. A phone number that can call out. Vapi's free numbers are US-only and"
-  echo "       inbound-only, so import a Twilio/Telnyx/Vonage number in Vapi → Phone Numbers."
-  echo "   I always ask you before each call and send you the summary afterwards."
-  read -rsp "   Vapi private key: " VAPI_KEY; echo ""
-  if [[ "$VAPI_KEY" =~ ^[A-Za-z0-9-]+$ ]]; then
-    NUMS=$(curl -sf -H "Authorization: Bearer ${VAPI_KEY}" https://api.vapi.ai/phone-number || echo "")
-    if [ -z "$NUMS" ]; then
-      echo "   ❌ Vapi rejected the key — skipped"
-    else
-      echo "   Numbers on your account:"
-      echo "$NUMS" | grep -o '"id":"[^"]*"\|"number":"[^"]*"\|"provider":"[^"]*"' | paste - - - 2>/dev/null | sed 's/^/     /' || true
-      read -rp "   Phone number ID to call from (blank = decide later): " VAPI_NUM
-      EXTRA_LINES+=("VAPI_API_KEY=${VAPI_KEY}")
-      if [[ "$VAPI_NUM" =~ ^[A-Za-z0-9-]+$ ]]; then EXTRA_LINES+=("VAPI_PHONE_NUMBER_ID=${VAPI_NUM}"); fi
-      echo "   ✅ Calls enabled"
-    fi
-  else
-    echo "   ❌ Invalid key format — skipped"
-  fi
+  WANT_CALLS=1
+  EXTRA_LINES+=("WANT_CALLS=1")
+  echo "   👍 After setup I'll walk you through it in the chat (about 5 minutes)."
+  echo "   I ask you before every call and send you the summary afterwards."
 fi
 
 echo ""
 WANT_BROWSER=""
-if ask_yes "Allow me to use a web browser (isolated Podman container, ~600 MB)?"; then WANT_BROWSER=1; fi
+if [ -n "$WANT_CALLS" ]; then
+  echo "   🌐 Installing the isolated web browser too, so I can create accounts for you (Podman, ~600 MB)."
+  WANT_BROWSER=1
+elif ask_yes "Allow me to use a web browser (isolated Podman container, ~600 MB)?"; then WANT_BROWSER=1; fi
 
 ENV_FILE="$INSTALL_DIR/.env"
 {
