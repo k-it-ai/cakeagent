@@ -213,7 +213,8 @@ test('sensitive path: blocks .env, .ssh, credentials, id_rsa, .pem, /etc/shadow'
 });
 
 test('sensitive path: ordinary dirs pass', () => {
-  assert.equal(findSensitivePath('/opt/cakeagent/data/memory.md'), null);
+  // Outside the install root (in production the install root IS /opt/cakeagent).
+  assert.equal(findSensitivePath('/srv/notes/memory.md'), null);
   assert.equal(findSensitivePath('/tmp/scratch.txt'), null);
 });
 
@@ -437,7 +438,8 @@ test('bash deny: attached interpreter code after quote removal', () => {
 
 test('bash allow: ordinary parameter expansion remains usable', () => {
   assert.equal(findBashDeny('for f in *.md; do echo "${f}"; done'), null);
-  assert.equal(findBashDeny('echo $HOME'), null);
+  // Not $HOME: for the service user it is the install root, which is protected.
+  assert.equal(findBashDeny('echo $LANG'), null);
 });
 
 test('bash deny: recursive search roots that contain protected state', () => {

@@ -697,9 +697,14 @@ if [ "${1:-}" = "update" ]; then
     if ! rebuild; then
       echo "   ❌ Build failed"; rollback; exit 1
     fi
-    if ! npm_as_svc "npm test >/dev/null 2>&1"; then
+    TEST_LOG=$(mktemp)
+    if ! npm_as_svc "npm test" > "$TEST_LOG" 2>&1; then
+      # Name the failing tests, so the report in the chat says which.
+      grep -E '^not ok' "$TEST_LOG" | head -5 | sed 's/^/   /' || true
+      rm -f "$TEST_LOG"
       echo "   ❌ Tests failed"; rollback; exit 1
     fi
+    rm -f "$TEST_LOG"
     CHANGED=1
   else
     echo "   No changes."
