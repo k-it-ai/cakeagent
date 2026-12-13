@@ -79,3 +79,32 @@ test('helper: every root job runs without a terminal', async () => {
   // A failing job must still write its result (no bare RC=$? under set -e).
   assert.match(src, /< \/dev\/null \|\| RC=\$\?/);
 });
+
+test('update: database copy is taken and put back', async () => {
+  const { mkdtempSync, writeFileSync, readFileSync, existsSync, readdirSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const src = (await import('node:fs')).readFileSync(SETUP, 'utf-8');
+  const fns = src.slice(src.indexOf('# >>> dbsnap'), src.indexOf('# <<< dbsnap'));
+  const data = mkdtempSync(join(tmpdir(), 'dbsnap-'));
+  writeFileSync(join(data, 'store.db'), 'old');
+  writeFileSync(join(data, 'store.db-wal'), 'oldwal');
+  const run = (cmd: string) => spawnSync('bash', ['-c', `as_svc() { "$@"; }\n${fns}\n${cmd}`], { encoding: 'utf-8' });
+  assert.equal(run(`db_snapshot '${data}'`).status, 0);
+  // The new version migrates and checkpoints: the WAL is gone, a SHM appears.
+  writeFileSync(join(data, 'store.db'), 'new');
+  writeFileSync(join(data, 'store.db-shm'), 'newshm');
+  (await import('node:fs')).rmSync(join(data, 'store.db-wal'));
+  assert.equal(run(`db_restore '${data}'`).status, 0);
+  assert.equal(readFileSync(join(data, 'store.db'), 'utf-8'), 'old');
+  assert.equal(readFileSync(join(data, 'store.db-wal'), 'utf-8'), 'oldwal');
+  assert.equal(existsSync(join(data, 'store.db-shm')), false);
+  assert.deepEqual(readdirSync(join(data, '.pre-update')).sort(), ['store.db', 'store.db-wal']);
+  // Without a copy there is nothing to put back.
+  const empty = mkdtempSync(join(tmpdir(), 'dbsnap-'));
+  assert.notEqual(run(`db_restore '${empty}'`).status, 0);
+  // The update stops the service before the copy and restores after the rollback.
+  const upd = src.slice(src.indexOf('if [ "${1:-}" = "update" ]'));
+  assert.ok(upd.indexOf('systemctl stop "$SERVICE_NAME"') < upd.indexOf('db_snapshot "$INSTALL_DIR/data"'));
+  assert.ok(upd.indexOf('rollback\n        if [ "$SNAP" = 1 ]') > 0);
+});

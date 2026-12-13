@@ -43,7 +43,7 @@ export function backupExcludes(rootDir: string, dataDir: string): string[] {
   return [
     `${d}/store.db`, `${d}/store.db-wal`, `${d}/store.db-shm`,
     `${d}/tmp`, `${d}/models`, `${d}/.restic-cache`, `${d}/browser`,
-    `${d}/.restore`, `${d}/.pre-restore`,
+    `${d}/.restore`, `${d}/.pre-restore`, `${d}/.pre-update`,
   ];
 }
 

@@ -622,6 +622,30 @@ fi
 # trusted key, e.g. "me@example.com ssh-ed25519 AAAA…"), only the newest v*
 # tag with a valid SSH signature from that file is installed. Otherwise the
 # tracked branch is followed.
+# Copy of the database taken while the service is stopped, right before the
+# new version starts; put back if that version does not come up (it may have
+# changed the schema). Runs as the service user, so a symlink planted in data/
+# gives it nothing it could not already read. Usage: db_snapshot <data dir>.
+# >>> dbsnap
+db_snapshot() {
+  local snap="$1/.pre-update" f
+  as_svc rm -rf "$snap" && as_svc install -d -m 0700 "$snap" || return 1
+  for f in store.db store.db-wal store.db-shm; do
+    [ -e "$1/$f" ] || continue
+    as_svc cp --no-dereference --preserve=mode "$1/$f" "$snap/$f" || return 1
+  done
+  [ -f "$snap/store.db" ]
+}
+db_restore() {
+  local snap="$1/.pre-update" f
+  [ -f "$snap/store.db" ] || return 1
+  for f in store.db store.db-wal store.db-shm; do
+    as_svc rm -f "$1/$f" || return 1
+    [ -e "$snap/$f" ] || continue
+    as_svc cp --no-dereference --preserve=mode "$snap/$f" "$1/$f" || return 1
+  done
+}
+# <<< dbsnap
 ALLOWED_SIGNERS="/etc/cakeagent/allowed_signers"
 if [ "${1:-}" = "update" ]; then
   echo "🍰 Updating CakeAgent..."
@@ -740,8 +764,12 @@ if [ "${1:-}" = "update" ]; then
     # Restart if we can (SSH context). Inside the systemd sandbox the caller
     # handles the restart.
     HEALTH="$INSTALL_DIR/data/health"
-    STAMP=$(date +%s)
-    if systemctl restart "$SERVICE_NAME" 2>/dev/null; then
+    if systemctl stop "$SERVICE_NAME" 2>/dev/null; then
+      SNAP=0
+      if db_snapshot "$INSTALL_DIR/data"; then SNAP=1
+      else echo "   ⚠️ Could not copy the database — going on without a copy." >&2; fi
+      STAMP=$(date +%s)
+      systemctl start "$SERVICE_NAME"
       echo "   Waiting for the agent to come up…"
       ok=0
       for _ in $(seq 1 45); do
@@ -752,8 +780,13 @@ if [ "${1:-}" = "update" ]; then
         echo "✅ Updated to $TARGET_LABEL and running."
       else
         echo "   ❌ The new version did not come up within 90s."
+        systemctl stop "$SERVICE_NAME" 2>/dev/null || true
         rollback
-        systemctl restart "$SERVICE_NAME" 2>/dev/null || true
+        if [ "$SNAP" = 1 ]; then
+          if db_restore "$INSTALL_DIR/data"; then echo "   Database put back as it was before the update."
+          else echo "   ⚠️ Could not put the database back — copy is in data/.pre-update." >&2; fi
+        fi
+        systemctl start "$SERVICE_NAME" 2>/dev/null || true
         echo "   Restored ${BEFORE:0:7}. Logs: journalctl -u $SERVICE_NAME -n 100"
         exit 1
       fi

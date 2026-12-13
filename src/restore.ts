@@ -29,7 +29,7 @@ const PRE_DAYS = 7;
 /** Top-level entries of data/ a restore leaves alone. */
 const KEEP_DATA = new Set([
   'backup', 'rclone', 'tmp', 'downloads', 'models', 'browser', '.restic-cache',
-  'vault.key', 'store.db', 'store.db-wal', 'store.db-shm', '.restore', '.pre-restore',
+  'vault.key', 'store.db', 'store.db-wal', 'store.db-shm', '.restore', '.pre-restore', '.pre-update',
 ]);
 /** Settings carried over from the running server into the restored database. */
 const KEEP_KV = ['tg_offset', 'config:RCLONE_REMOTE', 'config:RCLONE_PROVIDER', 'config:RCLONE_READONLY', 'drive:connected_at', 'drive:reminded_at', 'config:BACKUP_REPO'];
