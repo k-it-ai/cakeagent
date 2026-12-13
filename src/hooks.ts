@@ -3,6 +3,8 @@ import type { RunState } from './types.js';
 import { logAudit, getMessagesSince } from './store.js';
 import { isSafeOutboundUrl, canonicalPath, isPathInside } from './security.js';
 import { mkdirSync, writeFileSync } from 'node:fs';
+import { requestApproval, DEFAULT_APPROVAL_TIMEOUT_MS } from './approvals.js';
+import { bashApproval, mcpApproval, taintSource } from './policy.js';
 import { homedir } from 'node:os';
 import { join, resolve, isAbsolute } from 'node:path';
 
@@ -483,6 +485,8 @@ function allow() {
   };
 }
 
+const APPROVAL_HOOK_TIMEOUT_S = Math.ceil(DEFAULT_APPROVAL_TIMEOUT_MS / 1000) + 60;
+
 export function createHooks(state: RunState, groupsDir = './groups', dataDir = DEFAULT_DATA_DIR) {
   const groupFolder = /^[a-zA-Z0-9_-]{1,50}$/.test(state.currentGroupFolder ?? '') ? state.currentGroupFolder! : 'main';
   const baseDir = join(resolve(groupsDir), groupFolder);
@@ -512,6 +516,8 @@ export function createHooks(state: RunState, groupsDir = './groups', dataDir = D
       },
       {
         matcher: '^Bash$',
+        // Room for the owner to answer an approval card.
+        timeout: APPROVAL_HOOK_TIMEOUT_S,
         hooks: [async (input: HookInput) => {
           const ti = 'tool_input' in input ? input.tool_input as { command?: string } : null;
           const command: string = ti?.command ?? '';
@@ -532,7 +538,33 @@ export function createHooks(state: RunState, groupsDir = './groups', dataDir = D
             logAudit('bash_denied', command.slice(0, 500));
             return deny('Command matches a blocked pattern');
           }
+          const ask = bashApproval(command, state);
+          if (ask) {
+            const decision = await requestApproval(ask, state);
+            if (decision !== 'approved') {
+              return deny(decision === 'timeout'
+                ? 'The owner did not answer the approval request in time. Do not retry; tell them what you wanted to do.'
+                : 'The owner rejected this command. Do not retry it or work around it.');
+            }
+          }
           logAudit('bash_allowed', command.slice(0, 200));
+          return allow();
+        }],
+      },
+      {
+        // External integrations: reads are free, changes need approval.
+        matcher: '^mcp__',
+        timeout: APPROVAL_HOOK_TIMEOUT_S,
+        hooks: [async (input: HookInput) => {
+          const toolName = 'tool_name' in input ? String(input.tool_name) : '';
+          const ask = mcpApproval(toolName, 'tool_input' in input ? input.tool_input : undefined);
+          if (!ask) return {};
+          const decision = await requestApproval(ask, state);
+          if (decision !== 'approved') {
+            return deny(decision === 'timeout'
+              ? 'The owner did not answer the approval request in time.'
+              : 'The owner rejected this action. Do not retry it.');
+          }
           return allow();
         }],
       },
@@ -609,7 +641,21 @@ export function createHooks(state: RunState, groupsDir = './groups', dataDir = D
         }],
       },
     ],
-    PostToolUse: [],
+    PostToolUse: [
+      {
+        // Taint rule: remember that this run has read outside content.
+        matcher: '.*',
+        hooks: [async (input: HookInput) => {
+          const toolName = 'tool_name' in input ? String(input.tool_name) : '';
+          const source = taintSource(toolName);
+          if (source && !state.tainted) {
+            state.tainted = source;
+            logAudit('run_tainted', `${toolName} (${source})`);
+          }
+          return {};
+        }],
+      },
+    ],
     SubagentStart: [
       {
         matcher: '.*',

@@ -1,0 +1,70 @@
+// What needs the owner's approval before it runs.
+//
+// The rules are deliberately few and predictable:
+//  1. Every admin (sudo) command.
+//  2. External integrations (MCP servers the owner installed): reading is
+//     free, anything that changes something (send, create, delete, …) asks.
+//  3. Taint: once a run has read outside content (web pages, search results,
+//     mail, calendar invites, the browser, external integrations), every shell
+//     command except simple read-only ones asks. Injected text can suggest an
+//     action, but it cannot carry it out alone.
+// Tools that act in the owner's name (send_mail, place_call, …) ask inside
+// the tool, where they can show the exact content.
+
+import { normalizeCommand } from './hooks.js';
+import type { ApprovalRequest } from './approvals.js';
+import type { RunState } from './types.js';
+
+const READ_ONLY_VERB = /^(get|list|search|read|find|fetch|query|describe|show|lookup|check|count|view|download|export)(_|-|[A-Z]|$)/i;
+
+/** Tools whose results are untrusted outside content. */
+export function taintSource(toolName: string): string | null {
+  if (toolName === 'WebFetch' || toolName === 'WebSearch') return 'the web';
+  if (toolName === 'mcp__cakeagent__web_fetch') return 'the web';
+  if (/^mcp__cakeagent__(read_mail|search_mail|list_mail|calendar_list|browse)/.test(toolName)) return 'mail, calendar or the browser';
+  if (toolName.startsWith('mcp__') && !toolName.startsWith('mcp__cakeagent__')) return 'an external integration';
+  return null;
+}
+
+export function isExternalMcpTool(toolName: string): boolean {
+  return toolName.startsWith('mcp__') && !toolName.startsWith('mcp__cakeagent__');
+}
+
+const SIMPLE_READ_COMMAND = /^(ls|cat|head|tail|wc|grep|find|echo|date|pwd|df|du|free|uptime|whoami|stat|file|sort|uniq|jq|which)(\s|$)/;
+const SHELL_META = /[|;&`<>]|\$\(/;
+
+export function isSimpleReadCommand(command: string): boolean {
+  const c = normalizeCommand(command);
+  return SIMPLE_READ_COMMAND.test(c) && !SHELL_META.test(c) && !/\s-(exec|delete|fprint)/.test(c);
+}
+
+export function usesSudo(command: string): boolean {
+  return /(^|[\s;&|(`])sudo(\s|$)/.test(normalizeCommand(command));
+}
+
+export function bashApproval(command: string, state: RunState): ApprovalRequest | null {
+  if (usesSudo(command)) {
+    return { title: 'Run an admin command', detail: command, reason: 'Admin (sudo) commands always need your OK.' };
+  }
+  if (state.tainted && !isSimpleReadCommand(command)) {
+    return {
+      title: 'Run a command',
+      detail: command,
+      reason: `I read content from ${state.tainted} in this task, so shell commands need your OK.`,
+    };
+  }
+  return null;
+}
+
+export function mcpApproval(toolName: string, input: unknown): ApprovalRequest | null {
+  if (!isExternalMcpTool(toolName)) return null;
+  const [, server = '', tool = ''] = toolName.split('__');
+  if (READ_ONLY_VERB.test(tool)) return null;
+  let detail = '';
+  try { detail = JSON.stringify(input, null, 1).slice(0, 1500); } catch { /* unprintable */ }
+  return {
+    title: `Use ${server}: ${tool.replace(/_/g, ' ')}`,
+    detail,
+    reason: 'Integrations need your OK before they change anything.',
+  };
+}

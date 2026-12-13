@@ -130,6 +130,14 @@ export async function runAgent(
         effort: deps.settings.thinkingLevel === 'off' ? undefined
           : (deps.settings.thinkingLevel as 'low' | 'medium' | 'high'),
         permissionMode: 'acceptEdits',
+        // Only reached for tools that are not pre-allowed: integrations the
+        // owner installed (.mcp.json). Main chat only; the PreToolUse hook has
+        // already asked for approval where needed. Everything else is denied.
+        canUseTool: async (toolName) => {
+          const external = toolName.startsWith('mcp__') && !toolName.startsWith('mcp__cakeagent__');
+          if (external && params.groupFolder === 'main' && !deps.allowedTools) return { behavior: 'allow' as const };
+          return { behavior: 'deny' as const, message: 'This tool is not available here.' };
+        },
         allowedTools: deps.allowedTools ?? (params.groupFolder === 'main'
           ? [
             'Read', 'Write', 'Edit', 'Bash', 'Glob', 'Grep',

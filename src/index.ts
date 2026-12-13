@@ -9,6 +9,7 @@ import {
   getPause, setPause, clearPause,
 } from './usage.js';
 import type { Lane, RateLimitInfo, UsageAlert } from './usage.js';
+import { initApprovals, resolveApproval, rejectAllApprovals } from './approvals.js';
 import { initVoice, transcribeAudio, synthesizeSpeech, checkVoiceDeps, edgeTtsPath } from './voice.js';
 import { createTelegramChannel, acquireTelegramLock } from '../channels/telegram.js';
 import { log, redactForLog } from './logger.js';
@@ -288,6 +289,13 @@ function refreshBotCommands(force = false) {
 );
 }
 refreshBotCommands(true);
+
+// Approval cards always go to the owner's main chat, whichever chat or task
+// the request came from.
+initApprovals({
+  send: (text, buttons) => telegram.sendButtons(config.telegramChatId, text, buttons),
+  edit: (messageId, text) => telegram.editMessage(config.telegramChatId, messageId, text),
+});
 
 // --- System tasks + missed task recovery ---
 
@@ -786,6 +794,7 @@ function beginRun(lane: Lane, label: string): AbortController {
 /** /stop: abort every running agent. Queued work stays queued. */
 function stopAllRuns(): number {
   const n = activeRuns.size;
+  rejectAllApprovals();
   for (const c of activeRuns.keys()) c.abort();
   return n;
 }
@@ -1154,6 +1163,7 @@ async function executeScheduledTask(task: ScheduledTask): Promise<void> {
     const sessionId = task.contextMode === 'group' ? (store.getSession(task.groupFolder) ?? undefined) : undefined;
     const currentSettings = store.loadSettings();
     run = makeRunContext(task.groupFolder, task.chatId);
+    run.state.label = label;
     const constrainedTools = task.system
       ? SYSTEM_TASK_ALLOWED_TOOLS[task.systemKey ?? ''] ?? SYSTEM_TASK_ALLOWED_TOOLS['system:dream']
       : undefined;
@@ -1264,6 +1274,12 @@ async function handleUpdate(update: TelegramUpdate, lastProcessed: Map<string, n
     }
     if (callbackGroup !== 'main') {
       await telegram.answerCallback(cq.id, 'Settings are only available in the main chat');
+      return;
+    }
+    if (cq.data.startsWith('ap:')) {
+      const ok = resolveApproval(cq.data);
+      await telegram.answerCallback(cq.id, ok ? undefined : 'This request is no longer open');
+      if (!ok) await telegram.editMessage(cq.chatId, cq.messageId, '⌛ This request is no longer open.');
       return;
     }
     if (cq.data === 'usage:pause' || cq.data === 'usage:resume') {
@@ -1424,6 +1440,7 @@ async function shutdown() {
   pendingChats.clear();
   clearInterval(schedulerInterval);
   clearInterval(heartbeatInterval);
+  rejectAllApprovals();
   abortController.abort();
   await new Promise(r => setTimeout(r, 5000));
   store.closeDb();
