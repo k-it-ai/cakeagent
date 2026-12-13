@@ -1,0 +1,152 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, writeFileSync, existsSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { backupDue, backupExcludes } from '../src/backup.js';
+import { sortVersionTags, resolveTarget, safeUpdate, savePendingUpdate, takePendingUpdate } from '../src/update.js';
+import { agentUser, sudoArgs } from '../src/privsep.js';
+
+// --- backup ---
+
+test('backup: due once a night after 03:00, failures retried hourly', () => {
+  const at = (h: number, m = 0) => new Date(2026, 5, 10, h, m);
+  assert.equal(backupDue(at(2, 59), null), false);
+  assert.equal(backupDue(at(3, 0), null), true);
+  const okTonight = { at: at(3, 5).toISOString(), ok: true };
+  assert.equal(backupDue(at(4), okTonight), false);
+  const okYesterday = { at: new Date(2026, 5, 9, 3, 5).toISOString(), ok: true };
+  assert.equal(backupDue(at(3, 10), okYesterday), true);
+  const failed = { at: at(3, 5).toISOString(), ok: false };
+  assert.equal(backupDue(at(3, 30), failed), false);
+  assert.equal(backupDue(at(4, 10), failed), true);
+});
+
+test('backup: live database files and caches are excluded', () => {
+  const ex = backupExcludes('/opt/cakeagent', '/opt/cakeagent/data');
+  assert.ok(ex.includes('data/store.db'));
+  assert.ok(ex.includes('data/store.db-wal'));
+  assert.ok(ex.includes('data/tmp'));
+  assert.ok(ex.includes('data/models'));
+  assert.ok(!ex.includes('data/backup'), 'the consistent snapshot must be included');
+});
+
+// --- update ---
+
+test('update: version tags sort newest first, junk ignored', () => {
+  assert.deepEqual(sortVersionTags(['v1.2.0', 'v1.10.0', 'v1.9.3', 'latest', 'v2', 'v1.2.0-rc1']),
+    ['v2', 'v1.10.0', 'v1.9.3', 'v1.2.0']);
+});
+
+function fakeGit(opts: { verified: string[] }) {
+  const calls: string[][] = [];
+  const git = async (args: string[]) => {
+    calls.push(args);
+    if (args.includes('verify-tag')) {
+      const tag = args[args.length - 1];
+      if (!opts.verified.includes(tag)) throw new Error('bad signature');
+      return '';
+    }
+    if (args[0] === 'tag') return 'v1.0.0\nv1.1.0\nv1.2.0\n';
+    if (args[0] === 'rev-parse' && args[1]?.endsWith('^{commit}')) return `sha-${args[1].replace('^{commit}', '')}\n`;
+    if (args[0] === 'rev-parse' && args[1] === '--abbrev-ref') return 'origin/main\n';
+    if (args[0] === 'rev-parse') return 'sha-main\n';
+    return '';
+  };
+  return { git, calls };
+}
+
+test('update: with a pinned signer, the newest verified tag wins; unsigned newer tags are skipped', async () => {
+  const { git, calls } = fakeGit({ verified: ['v1.1.0'] });
+  const t = await resolveTarget(git, '/etc/cakeagent/allowed_signers');
+  assert.deepEqual(t, { ref: 'sha-v1.1.0', label: 'v1.1.0' });
+  const verify = calls.find(c => c.includes('verify-tag'))!;
+  assert.ok(verify.includes('gpg.format=ssh'));
+  assert.ok(verify.includes('gpg.ssh.allowedSignersFile=/etc/cakeagent/allowed_signers'));
+});
+
+test('update: with a pinned signer and no valid signature, nothing is installed', async () => {
+  const { git } = fakeGit({ verified: [] });
+  await assert.rejects(resolveTarget(git, '/x'), /trusted signature/);
+});
+
+test('update: without a signer, the tracked branch is followed', async () => {
+  const { git } = fakeGit({ verified: [] });
+  assert.deepEqual(await resolveTarget(git, null), { ref: 'sha-main', label: 'origin/main' });
+});
+
+test('update: failing tests roll back to the previous commit and rebuild', async () => {
+  const calls: string[] = [];
+  let head = 'old';
+  const run = async (cmd: string, args: string[]) => {
+    calls.push(`${cmd} ${args.join(' ')}`);
+    if (cmd === 'git') {
+      if (args[0] === 'status') return '';
+      if (args[0] === 'rev-parse' && args[1] === 'HEAD') return head;
+      if (args[0] === 'rev-parse' && args[1] === '--abbrev-ref') return 'origin/main';
+      if (args[0] === 'rev-parse') return 'new';
+      if (args[0] === 'merge') head = 'new';
+      if (args[0] === 'reset') head = args[args.length - 1];
+      return '';
+    }
+    if (cmd === 'npm' && args[0] === 'test') throw new Error('1 failing');
+    return '';
+  };
+  const r = await safeUpdate(run, { signersFile: '/nonexistent' });
+  assert.equal(r.status, 'failed');
+  assert.match(r.message, /rolled back/);
+  assert.equal(head, 'old');
+  const afterReset = calls.slice(calls.findIndex(c => c.startsWith('git reset')));
+  assert.ok(afterReset.some(c => c === 'npm run build'), 'previous version is rebuilt');
+});
+
+test('update: local changes and non-fast-forward targets are refused', async () => {
+  const dirty = await safeUpdate(async (cmd, args) => (cmd === 'git' && args[0] === 'status' ? ' M src/x.ts' : ''), { signersFile: '/nonexistent' });
+  assert.equal(dirty.status, 'refused');
+  const nonFf = await safeUpdate(async (cmd, args) => {
+    if (args[0] === 'status') return '';
+    if (args[0] === 'rev-parse' && args[1] === 'HEAD') return 'old';
+    if (args[0] === 'rev-parse' && args[1] === '--abbrev-ref') return 'origin/main';
+    if (args[0] === 'rev-parse') return 'rewritten';
+    if (args[0] === 'merge-base') throw new Error('not ancestor');
+    return '';
+  }, { signersFile: '/nonexistent' });
+  assert.equal(nonFf.status, 'refused');
+  assert.match(nonFf.message, /fast-forward/);
+});
+
+test('update: the pending report is read once', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'cake-upd-'));
+  savePendingUpdate(dir, { chatId: '1', before: 'a', after: 'b', message: 'Updated to v1.' });
+  assert.equal(takePendingUpdate(dir)?.message, 'Updated to v1.');
+  assert.equal(takePendingUpdate(dir), null);
+  writeFileSync(join(dir, 'update-pending.json'), '{broken');
+  assert.equal(takePendingUpdate(dir), null);
+  assert.equal(existsSync(join(dir, 'update-pending.json')), false);
+});
+
+// --- privilege split ---
+
+test('privsep: only a plausible user name enables it', () => {
+  assert.equal(agentUser({}), null);
+  assert.equal(agentUser({ CAKEAGENT_AGENT_USER: 'cakeagent-agent' }), 'cakeagent-agent');
+  assert.equal(agentUser({ CAKEAGENT_AGENT_USER: 'root; rm -rf /' }), null);
+  assert.equal(agentUser({ CAKEAGENT_AGENT_USER: '-u' }), null);
+});
+
+test('privsep: sudo drops to the agent user without forwarding HOME or odd names', () => {
+  const args = sudoArgs('cakeagent-agent', {
+    command: '/opt/cakeagent/node_modules/x/claude', args: ['--print'],
+    env: { ANTHROPIC_API_KEY: 'k', HOME: '/opt/cakeagent', XDG_RUNTIME_DIR: '/run/user/999', PATH: '/usr/bin', 'BAD-NAME': 'x', UNSET: undefined },
+  });
+  assert.deepEqual(args.slice(0, 3), ['-n', '-u', 'cakeagent-agent']);
+  const keep = args[3].replace('--preserve-env=', '').split(',');
+  assert.ok(keep.includes('ANTHROPIC_API_KEY'));
+  assert.ok(!keep.includes('HOME'));
+  assert.ok(!keep.includes('XDG_RUNTIME_DIR'));
+  assert.ok(!keep.includes('BAD-NAME'));
+  assert.ok(!keep.includes('UNSET'));
+  assert.ok(!args.join(' ').includes('=k'), 'values never appear in argv (sudo logs argv)');
+  assert.deepEqual(args.slice(4), ['--', '/opt/cakeagent/node_modules/x/claude', '--print']);
+  assert.equal(sudoArgs('u', { command: 'node', args: [], env: {} })[4 + 1], process.execPath);
+});

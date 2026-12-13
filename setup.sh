@@ -4,7 +4,7 @@ set -euo pipefail
 # For interactive install (curl | bash), redirect stdin from tty
 # Skip for non-interactive modes (update, uninstall, install-config, remove-config, certbot, harden-sshd,
 # systemctl, apt, apt-get, nft, iptables, ip6tables, ufw, firewall-cmd, fail2ban-client, netfilter-persistent)
-if [ "${1:-}" != "update" ] && [ "${1:-}" != "uninstall" ] && [ "${1:-}" != "browser" ] && \
+if [ "${1:-}" != "update" ] && [ "${1:-}" != "uninstall" ] && [ "${1:-}" != "browser" ] && [ "${1:-}" != "privsep" ] && \
    [ "${1:-}" != "install-config" ] && [ "${1:-}" != "remove-config" ] && \
    [ "${1:-}" != "certbot" ] && [ "${1:-}" != "harden-sshd" ] && \
    [ "${1:-}" != "systemctl" ] && [ "${1:-}" != "apt" ] && [ "${1:-}" != "apt-get" ] && \
@@ -28,15 +28,26 @@ SERVICE_USER="cakeagent"
 SERVICE_NAME="cakeagent"
 HELPER_DIR="/usr/local/lib/cakeagent"
 HELPER="$HELPER_DIR/setup.sh"
+AGENT_USER="cakeagent-agent"
 BASH_BIN="$(command -v bash || echo /usr/bin/bash)"
 
 # The agent may invoke only these setup.sh subcommands through sudo. In
 # particular it may not run `update` or `uninstall`: those mutate the
 # installation and are human/root operations.
 write_sudoers() {
-  local file="/etc/sudoers.d/$SERVICE_NAME"
+  local file="/etc/sudoers.d/$SERVICE_NAME" users="$SERVICE_USER" split=""
+  # With the privilege split (setup.sh privsep) the agent's shell runs as
+  # $AGENT_USER: it gets the same admin helpers, and the orchestrator may
+  # start processes as it (dropping privileges, never gaining them).
+  if id "$AGENT_USER" &>/dev/null; then
+    users="$SERVICE_USER, $AGENT_USER"
+    split="$SERVICE_USER ALL=($AGENT_USER) NOPASSWD:SETENV: ALL
+Defaults:$AGENT_USER !requiretty
+Defaults:$AGENT_USER env_keep += \"DEBIAN_FRONTEND\""
+  fi
   cat <<SUDOERS > "$file"
-$SERVICE_USER ALL=(ALL) NOPASSWD: \\
+User_Alias CAKEAGENT_USERS = $users
+CAKEAGENT_USERS ALL=(ALL) NOPASSWD: \\
   $BASH_BIN $HELPER install-config *, \\
   $BASH_BIN $HELPER remove-config *, \\
   $BASH_BIN $HELPER certbot *, \\
@@ -53,6 +64,7 @@ $SERVICE_USER ALL=(ALL) NOPASSWD: \\
   $BASH_BIN $HELPER netfilter-persistent *
 Defaults:$SERVICE_USER !requiretty
 Defaults:$SERVICE_USER env_keep += "DEBIAN_FRONTEND"
+$split
 SUDOERS
   chmod 440 "$file"
   if ! visudo -cf "$file" >/dev/null 2>&1; then
@@ -395,25 +407,108 @@ if [ "${1:-}" = "browser" ]; then
   exit 0
 fi
 
-# --- Update (pulls code, builds, refreshes service, restarts) ---
+# --- Privilege split (human/root only) ---
+# Claude Code, its shell and external MCP servers run as $AGENT_USER. The
+# orchestrator keeps the secrets: .env values live only in its process, and
+# data/ is closed to the agent except data/tmp and data/downloads.
+if [ "${1:-}" = "privsep" ]; then
+  echo "🍰 Enabling the privilege split..."
+  command -v setfacl &>/dev/null || apt-get install -y -q acl >/dev/null
+  AGENT_HOME="$INSTALL_DIR/agent-home"
+  if ! id "$AGENT_USER" &>/dev/null; then
+    useradd --system --shell /usr/sbin/nologin --home-dir "$AGENT_HOME" --no-create-home \
+      --gid "$SERVICE_USER" "$AGENT_USER"
+  fi
+  # Shared trees: setgid + default ACL so both users can read what the other
+  # writes, whatever the creating process's umask is.
+  share_dir() {
+    install -d -o "$SERVICE_USER" -g "$SERVICE_USER" -m 2770 "$1"
+    chgrp -R "$SERVICE_USER" "$1"
+    chmod -R g+rwX "$1"
+    find "$1" -type d -exec chmod g+s {} +
+    setfacl -R -m "g:$SERVICE_USER:rwX,d:g:$SERVICE_USER:rwX" "$1"
+  }
+  share_dir "$AGENT_HOME"; chown "$AGENT_USER" "$AGENT_HOME"
+  share_dir "$INSTALL_DIR/groups"
+  share_dir "$INSTALL_DIR/data/tmp"
+  share_dir "$INSTALL_DIR/data/downloads"
+  # Code is readable, not writable. data/ is traverse-only; everything in it
+  # except the two shared folders is private to the orchestrator.
+  chgrp "$SERVICE_USER" "$INSTALL_DIR" "$INSTALL_DIR/data"
+  chmod 750 "$INSTALL_DIR"
+  chmod 710 "$INSTALL_DIR/data"
+  find "$INSTALL_DIR/data" -mindepth 1 -maxdepth 1 ! -name tmp ! -name downloads -exec chmod -R go-rwx {} +
+  ENV_FILE="$INSTALL_DIR/.env"
+  if grep -q '^CAKEAGENT_AGENT_USER=' "$ENV_FILE"; then
+    sed -i "s|^CAKEAGENT_AGENT_USER=.*|CAKEAGENT_AGENT_USER=\"$AGENT_USER\"|" "$ENV_FILE"
+  else
+    printf 'CAKEAGENT_AGENT_USER="%s"\n' "$AGENT_USER" >> "$ENV_FILE"
+  fi
+  write_sudoers || exit 1
+  systemctl restart "$SERVICE_NAME"
+  echo "✅ Privilege split on. Conversations start fresh (memory is kept)."
+  echo "   Undo: remove CAKEAGENT_AGENT_USER from $ENV_FILE and restart."
+  exit 0
+fi
+
+# --- Update (pulls code, builds, tests, restarts, health-checks, rolls back) ---
+# Signed releases: if /etc/cakeagent/allowed_signers exists (one line per
+# trusted key, e.g. "me@example.com ssh-ed25519 AAAA…"), only the newest v*
+# tag with a valid SSH signature from that file is installed. Otherwise the
+# tracked branch is followed.
+ALLOWED_SIGNERS="/etc/cakeagent/allowed_signers"
 if [ "${1:-}" = "update" ]; then
   echo "🍰 Updating CakeAgent..."
   cd "$INSTALL_DIR"
-  if [ -n "$(sudo -u "$SERVICE_USER" git status --porcelain --untracked-files=no)" ]; then
+  as_svc() { sudo -u "$SERVICE_USER" "$@"; }
+  if [ -n "$(as_svc git status --porcelain --untracked-files=no)" ]; then
     echo "   ❌ Working tree has local changes — commit or stash them first." >&2
     exit 1
   fi
-  BEFORE=$(sudo -u "$SERVICE_USER" git rev-parse HEAD)
+  BEFORE=$(as_svc git rev-parse HEAD)
   NODE_DIR=$(dirname "$(command -v node)")
   NODE_BIN=$(command -v node)
-  sudo -u "$SERVICE_USER" git pull --ff-only
-  AFTER=$(sudo -u "$SERVICE_USER" git rev-parse HEAD)
-  if [ "$BEFORE" != "$AFTER" ]; then
-    if ! sudo -u "$SERVICE_USER" bash -c "export PATH='$NODE_DIR':\$PATH && npm ci --no-fund --no-audit && npm run build"; then
-      echo "   ❌ Build failed — rolling back to previous version"
-      sudo -u "$SERVICE_USER" git reset --hard "$BEFORE"
+  npm_as_svc() { as_svc bash -c "export PATH='$NODE_DIR':\$PATH && $1"; }
+  rebuild() { npm_as_svc "npm ci --no-fund --no-audit && npm run build"; }
+  rollback() {
+    echo "   ↩️  Rolling back to ${BEFORE:0:7}"
+    as_svc git reset --hard --quiet "$BEFORE"
+    rebuild || echo "   ⚠️ Rebuild of the previous version failed — check manually." >&2
+  }
+
+  if [ -f "$ALLOWED_SIGNERS" ]; then
+    as_svc git fetch --quiet --tags --force origin
+    TARGET="" TARGET_LABEL=""
+    for tag in $(as_svc git tag --list 'v*' --sort=-v:refname); do
+      if as_svc git -c gpg.format=ssh -c "gpg.ssh.allowedSignersFile=$ALLOWED_SIGNERS" verify-tag -- "$tag" >/dev/null 2>&1; then
+        TARGET=$(as_svc git rev-parse "$tag^{commit}"); TARGET_LABEL="$tag"; break
+      fi
+    done
+    if [ -z "$TARGET" ]; then
+      echo "   ❌ No release tag with a trusted signature found." >&2
       exit 1
     fi
+  else
+    as_svc git fetch --quiet origin
+    TARGET_LABEL=$(as_svc git rev-parse --abbrev-ref --symbolic-full-name '@{u}')
+    TARGET=$(as_svc git rev-parse "$TARGET_LABEL")
+  fi
+
+  CHANGED=0
+  if [ "$TARGET" != "$BEFORE" ]; then
+    if ! as_svc git merge-base --is-ancestor "$BEFORE" "$TARGET"; then
+      echo "   ❌ $TARGET_LABEL is not a fast-forward of the installed version." >&2
+      exit 1
+    fi
+    echo "   → $TARGET_LABEL (${TARGET:0:7})"
+    as_svc git merge --ff-only --quiet "$TARGET"
+    if ! rebuild; then
+      echo "   ❌ Build failed"; rollback; exit 1
+    fi
+    if ! npm_as_svc "npm test >/dev/null 2>&1"; then
+      echo "   ❌ Tests failed"; rollback; exit 1
+    fi
+    CHANGED=1
   else
     echo "   No changes."
   fi
@@ -432,9 +527,30 @@ if [ "${1:-}" = "update" ]; then
     ensure_vault
     systemctl daemon-reload
   fi
-  if [ "$BEFORE" != "$AFTER" ]; then
-    # Restart if we can (SSH context). Inside systemd sandbox, the caller handles restart.
-    systemctl restart "$SERVICE_NAME" 2>/dev/null && echo "✅ Updated and restarted." || echo "✅ Updated and built. Restart pending."
+  if [ "$CHANGED" = 1 ]; then
+    # Restart if we can (SSH context). Inside the systemd sandbox the caller
+    # handles the restart.
+    HEALTH="$INSTALL_DIR/data/health"
+    STAMP=$(date +%s)
+    if systemctl restart "$SERVICE_NAME" 2>/dev/null; then
+      echo "   Waiting for the agent to come up…"
+      ok=0
+      for _ in $(seq 1 45); do
+        sleep 2
+        if [ -f "$HEALTH" ] && [ "$(stat -c %Y "$HEALTH")" -ge "$STAMP" ]; then ok=1; break; fi
+      done
+      if [ "$ok" = 1 ]; then
+        echo "✅ Updated to $TARGET_LABEL and running."
+      else
+        echo "   ❌ The new version did not come up within 90s."
+        rollback
+        systemctl restart "$SERVICE_NAME" 2>/dev/null || true
+        echo "   Restored ${BEFORE:0:7}. Logs: journalctl -u $SERVICE_NAME -n 100"
+        exit 1
+      fi
+    else
+      echo "✅ Updated and built. Restart pending."
+    fi
   else
     echo "✅ No changes."
   fi

@@ -9,6 +9,8 @@ import {
   getPause, setPause, clearPause,
 } from './usage.js';
 import type { Lane, RateLimitInfo, UsageAlert } from './usage.js';
+import { safeUpdate, savePendingUpdate, takePendingUpdate, writeHealthMarker } from './update.js';
+import { backupConfigured, backupDue, backupReport, backupRunning, lastBackup, runBackup } from './backup.js';
 import { initApprovals, resolveApproval, rejectAllApprovals, approvalTools } from './approvals.js';
 import { browserTools, stopBrowser } from './browser.js';
 import { personaTools } from './persona.js';
@@ -252,6 +254,7 @@ function refreshBotCommands(force = false) {
     { command: 'stop', description: 'Stop what I am doing right now' },
     { command: 'pause', description: 'Pause background tasks' },
     { command: 'resume', description: 'Resume background tasks' },
+    { command: 'backup', description: 'Backup status (or /backup now)' },
     { command: 'settings', description: 'Open settings menu' },
     { command: 'skills', description: 'Installed skills' },
     { command: 'reset', description: 'Reset conversation session' },
@@ -456,6 +459,7 @@ log.info({ context: "startup", model: settings.model, mainChat: config.telegramC
 const COMMANDS_HELP =
   '/status — Bot status\n/usage — Usage and limits\n' +
   '/stop — Stop what I am doing right now\n/pause — Pause background tasks · /resume — Resume them\n' +
+  '/backup — Backup status · /backup now — Run one now\n' +
   '/settings — Settings menu\n/skills — Installed skills\n' +
   '/reset — Reset session\n/update — Pull latest code and restart\n/restart — Restart bot\n' +
   '/help — This message\n\nEverything else goes to the agent.';
@@ -549,27 +553,18 @@ function runCmd(cmd: string, args: string[], opts?: { env?: NodeJS.ProcessEnv; t
 
 async function selfUpdate(chatId: string): Promise<void> {
   try {
-    const dirty = (await runCmd('git', ['status', '--porcelain', '--untracked-files=no'])).trim();
-    if (dirty) {
-      await telegram.send(chatId, 'Update refused: the working tree has local changes. Revert or commit them first.');
+    // The service runs with UMask=0077; code must stay readable by the agent
+    // user when the privilege split is on, so build steps use 022.
+    const r = await safeUpdate((cmd, args, o) =>
+      runCmd('sh', ['-c', 'umask 022 && exec "$0" "$@"', cmd, ...args], { timeout: o?.timeout }));
+    if (r.status !== 'updated') {
+      await telegram.send(chatId, r.message);
       return;
     }
-    const before = (await runCmd('git', ['rev-parse', 'HEAD'])).trim();
-    await runCmd('git', ['pull', '--ff-only']);
-    const after = (await runCmd('git', ['rev-parse', 'HEAD'])).trim();
-
-    if (before === after) {
-      await telegram.send(chatId, 'Already up to date.');
-      return;
-    }
-
-    await runCmd('npm', ['ci', '--no-fund', '--no-audit']);
-    await runCmd('npm', ['run', 'build']);
-
     // Clear all sessions — old context is stale after code update
     for (const g of store.getGroups()) store.setSession(g.folder, '');
-
-    await telegram.send(chatId, 'Updated. Restarting...');
+    savePendingUpdate(config.dataDir, { chatId, before: r.before!, after: r.after!, message: r.message });
+    await telegram.send(chatId, `${r.message} Tests passed. Restarting…`);
     abortController.abort();
     setTimeout(() => process.exit(0), 200);
   } catch (err) {
@@ -657,7 +652,7 @@ async function handleChatCommand(cmd: string, chatId: string): Promise<boolean> 
   // Global/privileged controls are restricted to the owner's main chat. Group
   // members must not be able to change the model, restart/update the service,
   // or manage global integrations through a group conversation.
-  if (['settings', 'update', 'restart', 'usage', 'stop', 'pause', 'resume'].includes(command) && groupFolder !== 'main') {
+  if (['settings', 'update', 'restart', 'usage', 'stop', 'pause', 'resume', 'backup'].includes(command) && groupFolder !== 'main') {
     await telegram.send(chatId, `/${command} is only available in the main chat.`);
     return true;
   }
@@ -715,6 +710,19 @@ async function handleChatCommand(cmd: string, chatId: string): Promise<boolean> 
       clearPause();
       await telegram.send(chatId, 'Background tasks resumed.');
       drain();
+      return true;
+    }
+    case 'backup': {
+      if (/\bnow\b/i.test(cmd) && backupConfigured()) {
+        if (backupRunning()) { await telegram.send(chatId, 'A backup is already running.'); return true; }
+        await telegram.send(chatId, 'Backing up…');
+        // Not awaited: a backup can take minutes and must not hold the poll loop.
+        runBackup(process.cwd(), config.dataDir)
+          .then(r => telegram.send(chatId, r.ok ? `Backup done (snapshot ${r.snapshot ?? '?'}, ${r.seconds}s).` : `Backup failed: ${r.error}`))
+          .catch(err => log.error({ context: 'backup', err: (err as Error).message }, 'Backup crashed'));
+      } else {
+        await telegram.send(chatId, backupReport());
+      }
       return true;
     }
     case 'settings': {
@@ -1274,10 +1282,25 @@ const heartbeatInterval = setInterval(() => {
     log.info({ context: 'heartbeat', uptime, messagesProcessed, activeSchedules: store.countActiveSchedules() }, 'Heartbeat');
     store.pruneOldData();
     cleanupExpiredMcpInstalls();
+    maybeBackup();
   } catch (err) {
     log.error({ context: 'heartbeat', err: (err as Error).message }, 'Maintenance failed');
   }
 }, 5 * 60_000);
+
+// Nightly backup. Runs outside the agent; a failure is reported once per day
+// so a broken remote does not become a nag.
+function maybeBackup(): void {
+  if (!backupConfigured() || backupRunning() || !backupDue(new Date(), lastBackup())) return;
+  const before = lastBackup();
+  runBackup(process.cwd(), config.dataDir).then(r => {
+    if (r.ok) return;
+    const alreadyTold = before && !before.ok && before.at.slice(0, 10) === r.at.slice(0, 10);
+    if (!alreadyTold) {
+      telegram.send(config.telegramChatId, `⚠️ Tonight's backup failed: ${r.error}\n/backup now to retry.`).catch(() => {});
+    }
+  }).catch(err => log.error({ context: 'backup', err: (err as Error).message }, 'Backup crashed'));
+}
 
 // --- Watchers ---
 // Mail triage is a tool-less run on the fast model: the email text can only
@@ -1331,6 +1354,15 @@ initCalls((outcome) => {
 
 async function main() {
   startWatchdog();
+  // Healthy = still running 20s after start. `setup.sh update` waits for this
+  // marker and rolls back if it never appears.
+  setTimeout(() => {
+    try { writeHealthMarker(config.dataDir); } catch (err) {
+      log.warn({ context: 'update', err: (err as Error).message }, 'Health marker not written');
+    }
+    const pending = takePendingUpdate(config.dataDir);
+    if (pending) telegram.send(pending.chatId, `✅ Back up. ${pending.message}`).catch(() => {});
+  }, 20_000).unref();
 
   for await (const update of telegram.poll(abortController.signal)) {
     try {

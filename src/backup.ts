@@ -1,0 +1,143 @@
+// Nightly encrypted backup with restic (repository usually on the rclone
+// remote). Runs in the orchestrator only: the agent never sees the password.
+//
+// What goes in: data/ (minus caches and the live database files) and groups/,
+// plus a consistent SQLite snapshot and the vault key, so a restore on a new
+// machine brings back saved addresses too.
+
+import { execFile } from 'node:child_process';
+import { copyFileSync, chmodSync, existsSync, mkdirSync, rmSync } from 'node:fs';
+import { join, relative } from 'node:path';
+import { getDb, getKv, setKv } from './store.js';
+import { log } from './logger.js';
+
+export interface BackupStatus { at: string; ok: boolean; snapshot?: string; error?: string; seconds?: number }
+
+const LAST_KEY = 'backup:last';
+const PRUNE_KEY = 'backup:last_prune';
+const BACKUP_HOUR = 3;
+
+export function backupConfigured(env = process.env): boolean {
+  return !!(env.BACKUP_REPO && env.RESTIC_PASSWORD);
+}
+
+export function lastBackup(): BackupStatus | null {
+  const raw = getKv(LAST_KEY);
+  if (!raw) return null;
+  try { return JSON.parse(raw) as BackupStatus; } catch { return null; }
+}
+
+/** Once a night, after 03:00 local time, unless a run succeeded in the last 20h. */
+export function backupDue(now: Date, last: BackupStatus | null): boolean {
+  if (now.getHours() < BACKUP_HOUR) return false;
+  if (!last) return true;
+  const since = now.getTime() - Date.parse(last.at);
+  // A failure is retried at the next check-in an hour later, not every 5 min.
+  return last.ok ? since > 20 * 3600_000 : since > 3600_000;
+}
+
+/** Paths restic must skip, relative to the install root. */
+export function backupExcludes(rootDir: string, dataDir: string): string[] {
+  const d = relative(rootDir, dataDir) || '.';
+  return [
+    `${d}/store.db`, `${d}/store.db-wal`, `${d}/store.db-shm`,
+    `${d}/tmp`, `${d}/models`, `${d}/.restic-cache`, `${d}/browser`,
+  ];
+}
+
+function resticEnv(dataDir: string): NodeJS.ProcessEnv {
+  return {
+    PATH: process.env.PATH, HOME: process.env.HOME,
+    RESTIC_REPOSITORY: process.env.BACKUP_REPO,
+    RESTIC_PASSWORD: process.env.RESTIC_PASSWORD,
+    RESTIC_CACHE_DIR: join(dataDir, '.restic-cache'),
+    RCLONE_CONFIG: join(dataDir, 'rclone', 'rclone.conf'),
+  };
+}
+
+function restic(dataDir: string, cwd: string, args: string[], timeoutMs = 3600_000): Promise<string> {
+  return new Promise((resolve, reject) => {
+    execFile('restic', args, { cwd, timeout: timeoutMs, maxBuffer: 8 * 1024 * 1024, env: resticEnv(dataDir) },
+      (err, stdout, stderr) => {
+        if (err) reject(new Error((stderr || err.message).trim().slice(-400)));
+        else resolve(stdout);
+      });
+  });
+}
+
+function vaultKeyPath(dataDir: string): string | null {
+  const dir = process.env.CREDENTIALS_DIRECTORY;
+  if (dir && existsSync(join(dir, 'cakeagent-vault'))) return join(dir, 'cakeagent-vault');
+  const dev = join(dataDir, 'vault.key');
+  return existsSync(dev) ? dev : null;
+}
+
+let running = false;
+export function backupRunning(): boolean { return running; }
+
+export async function runBackup(rootDir: string, dataDir: string): Promise<BackupStatus> {
+  if (!backupConfigured()) return { at: new Date().toISOString(), ok: false, error: 'Backup is not set up (run setup.sh again and enable it).' };
+  if (running) return { at: new Date().toISOString(), ok: false, error: 'A backup is already running.' };
+  running = true;
+  const started = Date.now();
+  const staging = join(dataDir, 'backup');
+  let status: BackupStatus;
+  try {
+    mkdirSync(staging, { recursive: true, mode: 0o700 });
+    chmodSync(staging, 0o700);
+    await getDb().backup(join(staging, 'store.db'));
+    chmodSync(join(staging, 'store.db'), 0o600);
+    const key = vaultKeyPath(dataDir);
+    if (key) {
+      copyFileSync(key, join(staging, 'vault.key'));
+      chmodSync(join(staging, 'vault.key'), 0o600);
+    }
+
+    try {
+      await restic(dataDir, rootDir, ['cat', 'config'], 120_000);
+    } catch {
+      await restic(dataDir, rootDir, ['init'], 300_000);
+      log.info({ context: 'backup' }, 'Initialized backup repository');
+    }
+
+    const groupsDir = join(rootDir, 'groups');
+    const args = ['backup', '--json', '--tag', 'cakeagent'];
+    for (const ex of backupExcludes(rootDir, dataDir)) args.push('--exclude', ex);
+    args.push('--', relative(rootDir, dataDir) || '.');
+    if (existsSync(groupsDir)) args.push('groups');
+    const out = await restic(dataDir, rootDir, args);
+    const summary = out.split('\n').reverse().find(l => l.includes('"message_type":"summary"'));
+    const snapshot = summary ? (JSON.parse(summary) as { snapshot_id?: string }).snapshot_id?.slice(0, 8) : undefined;
+
+    // Weekly: keep 7 daily, 4 weekly, 6 monthly.
+    const lastPrune = Number(getKv(PRUNE_KEY) || 0);
+    if (Date.now() - lastPrune > 7 * 86400_000) {
+      await restic(dataDir, rootDir, ['forget', '--tag', 'cakeagent', '--keep-daily', '7', '--keep-weekly', '4', '--keep-monthly', '6', '--prune']);
+      setKv(PRUNE_KEY, String(Date.now()));
+    }
+    status = { at: new Date().toISOString(), ok: true, snapshot, seconds: Math.round((Date.now() - started) / 1000) };
+    log.info({ context: 'backup', snapshot, seconds: status.seconds }, 'Backup finished');
+  } catch (err) {
+    status = { at: new Date().toISOString(), ok: false, error: (err as Error).message };
+    log.error({ context: 'backup', err: status.error }, 'Backup failed');
+  } finally {
+    // The staged copies are in the snapshot now; do not leave a second
+    // plaintext copy of the key lying around.
+    rmSync(join(staging, 'vault.key'), { force: true });
+    running = false;
+  }
+  setKv(LAST_KEY, JSON.stringify(status));
+  return status;
+}
+
+export function backupReport(): string {
+  if (!backupConfigured()) return 'Backup is off. Run `sudo bash setup.sh` again and answer yes to the backup question to turn it on.';
+  const last = lastBackup();
+  const lines = ['Backup: encrypted (restic), nightly after 03:00.'];
+  if (running) lines.push('A backup is running right now.');
+  if (!last) lines.push('No backup has run yet.');
+  else if (last.ok) lines.push(`Last backup: ${last.at.slice(0, 16).replace('T', ' ')} UTC, snapshot ${last.snapshot ?? '?'} (${last.seconds ?? '?'}s).`);
+  else lines.push(`Last attempt failed at ${last.at.slice(0, 16).replace('T', ' ')} UTC: ${last.error}`);
+  lines.push('`/backup now` runs one right away.');
+  return lines.join('\n');
+}

@@ -1,4 +1,5 @@
 import { query } from '@anthropic-ai/claude-agent-sdk';
+import { agentUser, makeSpawner } from './privsep.js';
 import type { HookCallbackMatcher } from '@anthropic-ai/claude-agent-sdk';
 import { readFileSync, existsSync, lstatSync } from 'node:fs';
 import { resolve } from 'node:path';
@@ -170,6 +171,7 @@ export async function runAgent(
         hooks: deps.hooks,
         abortController: controller,
         env: childEnv(),
+        ...(agentUser() ? { spawnClaudeCodeProcess: makeSpawner(agentUser()!) } : {}),
       },
     })) {
       // Explicit casts avoid expensive narrowing on SDKMessage's 20+ type union.
