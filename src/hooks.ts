@@ -385,6 +385,8 @@ const SENSITIVE_BASE_PATHS = [
   /(^|\/)\.git-credentials$/,
   /(^|\/)\.netrc$/,
   /(^|\/)conversations(\/|$)/i,
+  /\/etc\/credstore(\.encrypted)?(\/|$)/,
+  /(^|\/)rclone\.conf$/,
 ];
 
 function sensitivePaths(dataDir: string, groupFolder = 'main'): RegExp[] {

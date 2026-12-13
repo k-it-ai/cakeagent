@@ -1,4 +1,5 @@
 import { createSdkMcpServer, tool } from '@anthropic-ai/claude-agent-sdk';
+import type { SdkMcpToolDefinition } from '@anthropic-ai/claude-agent-sdk';
 import * as z from 'zod';
 import { readFileSync, writeFileSync, existsSync, mkdirSync, unlinkSync, renameSync, statSync, lstatSync, chmodSync, openSync, fstatSync, closeSync, constants } from 'node:fs';
 import { lookup } from 'node:dns/promises';
@@ -77,6 +78,10 @@ function generateMcpInstallToken(): string {
 
 interface ToolDeps {
   onSettingsChanged?: () => void;
+  // Feature tools (connectors, receipts, calls, …) served by the same
+  // in-process server so they share its name and permission rules.
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  extraTools?: Array<SdkMcpToolDefinition<any>>;
 }
 
 // Files the agent may return to the user. Generated/user files live in the
@@ -246,7 +251,7 @@ async function readLimitedText(res: Response, maxBytes = MAX_FETCH_BYTES): Promi
   return Buffer.concat(chunks.map(c => Buffer.from(c))).toString('utf-8');
 }
 
-function htmlToText(html: string): string {
+export function htmlToText(html: string): string {
   // Single-pass, non-backtracking HTML-to-text to avoid ReDoS and double-decoding.
   // Order: strip scripts/styles → strip tags → decode entities (once, longest-first).
   let text = html;
@@ -1140,6 +1145,7 @@ export function createTools(
           return { content: [{ type: 'text' as const, text: r.message }] };
         },
       ),
+      ...(deps.extraTools ?? []),
     ],
   });
 }

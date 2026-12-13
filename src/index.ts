@@ -24,6 +24,8 @@ import {
 import { parseCronExpression, computeNextCronRun } from './cron.js';
 import { advanceScheduledTask } from './scheduler.js';
 import { buildIndex, migrateLegacyMemory } from './memory.js';
+import { initVault } from './vault.js';
+import { connectorTools } from './connectors/tools.js';
 
 // Match the systemd unit's UMask even when running under `npm run dev`.
 // Temporary audio, generated files, and SQLite sidecars stay private.
@@ -120,6 +122,7 @@ if (!Number.isFinite(nodeMajor) || nodeMajor < 22) {
 const config = loadConfig();
 store.initDb(config.dataDir);
 initVoice(config.dataDir);
+initVault(config.dataDir);
 store.registerGroup(
   { chatId: config.telegramChatId, name: 'Main', folder: 'main', trigger: '' },
   { allowFolderTakeover: true },
@@ -859,6 +862,16 @@ function scheduleNextPendingChat(): boolean {
   return true;
 }
 
+function featureTools(state: RunState) {
+  const base = join(groupsDir, state.currentGroupFolder ?? 'main');
+  return [
+    ...connectorTools({
+      state, dataDir: config.dataDir, groupsDir,
+      isAllowedOutboundFile: (p) => isAllowedOutboundFile(p, config.dataDir, groupsDir, base, state.currentGroupFolder ?? 'main'),
+    }),
+  ];
+}
+
 function makeRunContext(groupFolder: string, chatId: string) {
   const state = createRunState();
   state.currentGroupFolder = groupFolder;
@@ -867,6 +880,7 @@ function makeRunContext(groupFolder: string, chatId: string) {
     state,
     picoServer: createTools(state, config.dataDir, groupsDir, {
       onSettingsChanged: () => ensureSystemTasks(config.telegramChatId),
+      extraTools: featureTools(state),
     }),
     hooks: createHooks(state, groupsDir, config.dataDir),
   };

@@ -1,0 +1,260 @@
+// Mail over IMAP (read, search, draft, move) and SMTP (send). Credentials come
+// from the orchestrator's environment and never reach the agent process.
+
+import { ImapFlow } from 'imapflow';
+import type { MessageStructureObject } from 'imapflow';
+import nodemailer from 'nodemailer';
+import MailComposer from 'nodemailer/lib/mail-composer/index.js';
+import { htmlToText } from '../tools.js';
+
+export interface MailSummary {
+  uid: number;
+  from: string;
+  subject: string;
+  date: string;
+  unread: boolean;
+  flagged: boolean;
+}
+
+export interface MailMessage extends MailSummary {
+  to: string;
+  messageId?: string;
+  references?: string;
+  text: string;
+  attachments: string[];
+}
+
+export function mailConfigured(env = process.env): boolean {
+  return !!(env.MAIL_ADDRESS && env.MAIL_IMAP_HOST && env.MAIL_PASSWORD);
+}
+
+function cfg() {
+  const address = process.env.MAIL_ADDRESS ?? '';
+  return {
+    address,
+    user: process.env.MAIL_USERNAME || address,
+    pass: process.env.MAIL_PASSWORD ?? '',
+    imapHost: process.env.MAIL_IMAP_HOST ?? '',
+    imapPort: Number(process.env.MAIL_IMAP_PORT || 993),
+    smtpHost: process.env.MAIL_SMTP_HOST ?? '',
+    smtpPort: Number(process.env.MAIL_SMTP_PORT || 465),
+  };
+}
+
+export function newImapClient(): ImapFlow {
+  const c = cfg();
+  return new ImapFlow({
+    host: c.imapHost, port: c.imapPort, secure: true,
+    auth: { user: c.user, pass: c.pass },
+    logger: false,
+  });
+}
+
+export async function withImap<T>(fn: (client: ImapFlow) => Promise<T>): Promise<T> {
+  const client = newImapClient();
+  await client.connect();
+  try {
+    return await fn(client);
+  } finally {
+    await client.logout().catch(() => client.close());
+  }
+}
+
+/** Mailbox path for a special-use folder (\Drafts, \Archive, \Sent, \Junk). */
+async function specialFolder(client: ImapFlow, use: string, fallbacks: string[]): Promise<string | null> {
+  const boxes = await client.list();
+  const hit = boxes.find(b => b.specialUse === use)
+    ?? boxes.find(b => fallbacks.some(f => b.path.toLowerCase() === f.toLowerCase()));
+  return hit?.path ?? null;
+}
+
+function addr(list?: Array<{ name?: string; address?: string }>): string {
+  return (list ?? []).map(a => a.name ? `${a.name} <${a.address ?? ''}>` : a.address ?? '').join(', ');
+}
+
+async function summarize(client: ImapFlow, uids: number[]): Promise<MailSummary[]> {
+  if (uids.length === 0) return [];
+  const out: MailSummary[] = [];
+  for await (const m of client.fetch(uids.join(','), { envelope: true, flags: true, uid: true }, { uid: true })) {
+    out.push({
+      uid: m.uid,
+      from: addr(m.envelope?.from),
+      subject: m.envelope?.subject ?? '(no subject)',
+      date: m.envelope?.date ? new Date(m.envelope.date).toISOString() : '',
+      unread: !m.flags?.has('\\Seen'),
+      flagged: !!m.flags?.has('\\Flagged'),
+    });
+  }
+  return out.sort((a, b) => b.uid - a.uid);
+}
+
+export async function listMail(opts: { folder?: string; unreadOnly?: boolean; limit?: number; sinceUid?: number }): Promise<MailSummary[]> {
+  return withImap(async client => {
+    const lock = await client.getMailboxLock(opts.folder ?? 'INBOX');
+    try {
+      const query = opts.sinceUid ? { uid: `${opts.sinceUid + 1}:*` }
+        : opts.unreadOnly ? { seen: false } : { all: true };
+      const uids = (await client.search(query, { uid: true })) || [];
+      const recent = uids.filter(u => !opts.sinceUid || u > opts.sinceUid).slice(-(opts.limit ?? 20));
+      return summarize(client, recent);
+    } finally { lock.release(); }
+  });
+}
+
+export async function searchMail(query: string, limit = 20, folder = 'INBOX'): Promise<MailSummary[]> {
+  return withImap(async client => {
+    const lock = await client.getMailboxLock(folder);
+    try {
+      const uids = (await client.search({ or: [{ subject: query }, { from: query }, { body: query }] }, { uid: true })) || [];
+      return summarize(client, uids.slice(-limit));
+    } finally { lock.release(); }
+  });
+}
+
+function findPart(node: MessageStructureObject | undefined, type: string): string | null {
+  if (!node) return null;
+  if (node.type === type && node.disposition !== 'attachment') return node.part ?? '1';
+  for (const child of node.childNodes ?? []) {
+    const p = findPart(child, type);
+    if (p) return p;
+  }
+  return null;
+}
+
+function attachmentNames(node: MessageStructureObject | undefined, out: string[] = []): string[] {
+  if (!node) return out;
+  const name = node.dispositionParameters?.filename ?? node.parameters?.name;
+  if (node.disposition === 'attachment' || (name && !node.type.startsWith('text/'))) out.push(`${name ?? 'file'} (part ${node.part ?? '1'}, ${node.type})`);
+  for (const c of node.childNodes ?? []) attachmentNames(c, out);
+  return out;
+}
+
+async function readPart(client: ImapFlow, uid: number, part: string, maxBytes: number): Promise<string> {
+  const dl = await client.download(String(uid), part, { uid: true, maxBytes });
+  if (!('content' in dl) || !dl.content) return '';
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const chunk of dl.content) {
+    total += (chunk as Buffer).length;
+    chunks.push(chunk as Buffer);
+    if (total > maxBytes) break;
+  }
+  return Buffer.concat(chunks).toString('utf-8');
+}
+
+export async function readMail(uid: number, folder = 'INBOX', maxChars = 20_000): Promise<MailMessage | null> {
+  return withImap(async client => {
+    const lock = await client.getMailboxLock(folder);
+    try {
+      const m = await client.fetchOne(String(uid), { envelope: true, flags: true, bodyStructure: true, uid: true, headers: ['references'] }, { uid: true });
+      if (!m) return null;
+      let text = '';
+      const plain = findPart(m.bodyStructure, 'text/plain');
+      if (plain) text = await readPart(client, uid, plain, 256 * 1024);
+      else {
+        const html = findPart(m.bodyStructure, 'text/html');
+        if (html) text = htmlToText(await readPart(client, uid, html, 512 * 1024));
+      }
+      const refs = m.headers?.toString('utf-8').replace(/^references:\s*/i, '').trim();
+      return {
+        uid: m.uid,
+        from: addr(m.envelope?.from),
+        to: addr(m.envelope?.to),
+        subject: m.envelope?.subject ?? '(no subject)',
+        date: m.envelope?.date ? new Date(m.envelope.date).toISOString() : '',
+        unread: !m.flags?.has('\\Seen'),
+        flagged: !!m.flags?.has('\\Flagged'),
+        messageId: m.envelope?.messageId,
+        references: refs || undefined,
+        text: text.slice(0, maxChars),
+        attachments: attachmentNames(m.bodyStructure),
+      };
+    } finally { lock.release(); }
+  });
+}
+
+/** Download one attachment part (for receipts). */
+export async function downloadAttachment(uid: number, part: string, folder = 'INBOX', maxBytes = 20 * 1024 * 1024): Promise<{ data: Buffer; filename: string; contentType: string } | null> {
+  return withImap(async client => {
+    const lock = await client.getMailboxLock(folder);
+    try {
+      const dl = await client.download(String(uid), part, { uid: true, maxBytes });
+      if (!('content' in dl) || !dl.content) return null;
+      const chunks: Buffer[] = [];
+      let total = 0;
+      for await (const chunk of dl.content) {
+        total += (chunk as Buffer).length;
+        if (total > maxBytes) throw new Error('Attachment too large');
+        chunks.push(chunk as Buffer);
+      }
+      return { data: Buffer.concat(chunks), filename: dl.meta?.filename ?? 'attachment', contentType: dl.meta?.contentType ?? 'application/octet-stream' };
+    } finally { lock.release(); }
+  });
+}
+
+export async function moveMail(uid: number, to: 'archive' | 'junk' | string, folder = 'INBOX'): Promise<string> {
+  return withImap(async client => {
+    const dest = to === 'archive' ? await specialFolder(client, '\\Archive', ['Archive', 'Archives', '[Gmail]/All Mail'])
+      : to === 'junk' ? await specialFolder(client, '\\Junk', ['Junk', 'Spam', '[Gmail]/Spam'])
+      : to;
+    if (!dest) throw new Error(`No ${to} folder found`);
+    const lock = await client.getMailboxLock(folder);
+    try {
+      const ok = await client.messageMove(String(uid), dest, { uid: true });
+      if (!ok) throw new Error('Move failed');
+      return dest;
+    } finally { lock.release(); }
+  });
+}
+
+export async function markRead(uid: number, folder = 'INBOX'): Promise<void> {
+  await withImap(async client => {
+    const lock = await client.getMailboxLock(folder);
+    try { await client.messageFlagsAdd(String(uid), ['\\Seen'], { uid: true }); } finally { lock.release(); }
+  });
+}
+
+export interface OutgoingMail {
+  to: string[];
+  cc?: string[];
+  subject: string;
+  body: string;
+  inReplyTo?: string;
+  references?: string;
+}
+
+export const EMAIL_RE = /^[^\s@<>(),;:"]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$/;
+
+function mailOptions(m: OutgoingMail) {
+  return {
+    from: cfg().address,
+    to: m.to.join(', '),
+    cc: m.cc?.length ? m.cc.join(', ') : undefined,
+    subject: m.subject,
+    text: m.body,
+    inReplyTo: m.inReplyTo,
+    references: m.references ? `${m.references} ${m.inReplyTo ?? ''}`.trim() : m.inReplyTo,
+  };
+}
+
+export async function saveDraft(m: OutgoingMail): Promise<string> {
+  const raw = await new MailComposer(mailOptions(m)).compile().build();
+  return withImap(async client => {
+    const drafts = await specialFolder(client, '\\Drafts', ['Drafts', '[Gmail]/Drafts']);
+    if (!drafts) throw new Error('No Drafts folder found');
+    await client.append(drafts, raw, ['\\Draft', '\\Seen']);
+    return drafts;
+  });
+}
+
+export async function sendMail(m: OutgoingMail): Promise<string> {
+  const c = cfg();
+  if (!c.smtpHost) throw new Error('No SMTP server configured');
+  const transport = nodemailer.createTransport({
+    host: c.smtpHost, port: c.smtpPort, secure: c.smtpPort === 465,
+    requireTLS: c.smtpPort !== 465,
+    auth: { user: c.user, pass: c.pass },
+  });
+  const info = await transport.sendMail(mailOptions(m));
+  return info.messageId;
+}
