@@ -98,8 +98,37 @@ ensure_vault() {
 # service user, so pointing sudoers at /opt/cakeagent/setup.sh would let a
 # compromised agent edit the helper and then execute it as root.
 install_helper() {
+  local src="${1:-$INSTALL_DIR/setup.sh}"
   install -d -m 0755 "$HELPER_DIR"
-  install -m 0755 -o root -g root "$INSTALL_DIR/setup.sh" "$HELPER"
+  install -m 0755 -o root -g root "$src" "$HELPER"
+}
+
+# --- Release mirror ------------------------------------------------------------
+# Update trust decisions never touch the service user's checkout: its .git is
+# writable by the agent (config, hooks, refs/replace, origin URL), so anything
+# git reads there could be forged. Root keeps its own bare mirror, fetched from
+# a fixed upstream URL with all user/system config ignored, and takes the files
+# it installs as root (helper, unit) from the verified commit in that mirror.
+UPSTREAM_FILE="/etc/cakeagent/upstream"   # "https://… [branch]", root-owned
+DEFAULT_UPSTREAM="https://github.com/k-it-ai/cakeagent.git"
+RELEASE_DIR="/var/lib/cakeagent/release.git"
+root_git() {
+  env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/nonexistent LANG=C \
+    GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_NO_REPLACE_OBJECTS=1 GIT_TERMINAL_PROMPT=0 \
+    git -c core.hooksPath=/dev/null -c protocol.allow=never -c protocol.https.allow=always \
+    -c gpg.format=ssh -c "gpg.ssh.program=$(command -v ssh-keygen || echo /usr/bin/ssh-keygen)" \
+    --git-dir="$RELEASE_DIR" "$@"
+}
+# Record where this install came from, once, while the checkout is still ours.
+record_upstream() {
+  local dir="$1" url branch
+  [ -f "$UPSTREAM_FILE" ] && return 0
+  url=$(git -C "$dir" -c safe.directory="$dir" remote get-url origin 2>/dev/null || true)
+  branch=$(git -C "$dir" -c safe.directory="$dir" symbolic-ref --short -q HEAD 2>/dev/null || true)
+  case "$url" in https://*) ;; *) url="$DEFAULT_UPSTREAM" ;; esac
+  install -d -m 0755 -o root -g root /etc/cakeagent
+  printf '%s %s\n' "$url" "${branch:-main}" > "$UPSTREAM_FILE"
+  chown root:root "$UPSTREAM_FILE"; chmod 0644 "$UPSTREAM_FILE"
 }
 
 # --- Shared: validate a target path for install-config / remove-config ---
@@ -503,12 +532,32 @@ if [ "${1:-}" = "update" ]; then
     rebuild || echo "   ⚠️ Rebuild of the previous version failed — check manually." >&2
   }
 
+  # Pick the target in root's mirror (see root_git), never in the checkout.
+  if ! install -d -m 0755 -o root -g root /etc/cakeagent 2>/dev/null || ! touch /etc/cakeagent/.writetest 2>/dev/null; then
+    echo "   ❌ Run this as root over SSH: sudo bash $INSTALL_DIR/setup.sh update" >&2
+    exit 1
+  fi
+  rm -f /etc/cakeagent/.writetest
+  [ -f "$UPSTREAM_FILE" ] || printf '%s main\n' "$DEFAULT_UPSTREAM" > "$UPSTREAM_FILE"
+  read -r UPSTREAM_URL UPSTREAM_BRANCH _ < "$UPSTREAM_FILE" || true
+  case "$UPSTREAM_URL" in
+    https://*) ;;
+    *) echo "   ❌ $UPSTREAM_FILE must name an https:// repository." >&2; exit 1 ;;
+  esac
+  case "${UPSTREAM_BRANCH:=main}" in
+    *[!A-Za-z0-9._/-]*|-*) echo "   ❌ Invalid branch in $UPSTREAM_FILE." >&2; exit 1 ;;
+  esac
+  if [ ! -d "$RELEASE_DIR" ]; then
+    install -d -m 0700 -o root -g root "$(dirname "$RELEASE_DIR")"
+    root_git init --quiet --bare "$RELEASE_DIR"
+  fi
+  root_git fetch --quiet --force --prune --no-tags "$UPSTREAM_URL" \
+    "+refs/heads/$UPSTREAM_BRANCH:refs/heads/upstream" "+refs/tags/v*:refs/tags/v*"
+  TARGET="" TARGET_LABEL=""
   if [ -f "$ALLOWED_SIGNERS" ]; then
-    as_svc git fetch --quiet --tags --force origin
-    TARGET="" TARGET_LABEL=""
-    for tag in $(as_svc git tag --list 'v*' --sort=-v:refname); do
-      if as_svc git -c gpg.format=ssh -c "gpg.ssh.allowedSignersFile=$ALLOWED_SIGNERS" verify-tag -- "$tag" >/dev/null 2>&1; then
-        TARGET=$(as_svc git rev-parse "$tag^{commit}"); TARGET_LABEL="$tag"; break
+    for tag in $(root_git tag --list 'v*' --sort=-v:refname); do
+      if root_git -c "gpg.ssh.allowedSignersFile=$ALLOWED_SIGNERS" verify-tag -- "$tag" >/dev/null 2>&1; then
+        TARGET=$(root_git rev-parse --verify "$tag^{commit}"); TARGET_LABEL="$tag"; break
       fi
     done
     if [ -z "$TARGET" ]; then
@@ -516,10 +565,16 @@ if [ "${1:-}" = "update" ]; then
       exit 1
     fi
   else
-    as_svc git fetch --quiet origin
-    TARGET_LABEL=$(as_svc git rev-parse --abbrev-ref --symbolic-full-name '@{u}')
-    TARGET=$(as_svc git rev-parse "$TARGET_LABEL")
+    TARGET=$(root_git rev-parse --verify 'refs/heads/upstream^{commit}'); TARGET_LABEL="$UPSTREAM_BRANCH"
   fi
+  root_git update-ref refs/cakeagent/target "$TARGET"
+  # Hand the verified commit to the checkout as a bundle file, so the service
+  # user never opens root's repository and root never opens the checkout.
+  BUNDLE=$(mktemp /tmp/cakeagent-release.XXXXXX)
+  root_git bundle create --quiet "$BUNDLE" refs/cakeagent/target
+  chmod 0644 "$BUNDLE"
+  as_svc git fetch --quiet --no-tags "$BUNDLE" refs/cakeagent/target
+  rm -f "$BUNDLE"
 
   CHANGED=0
   if [ "$TARGET" != "$BEFORE" ]; then
@@ -543,13 +598,24 @@ if [ "${1:-}" = "update" ]; then
   # read-only (e.g. invoked from inside the systemd sandbox).
   if touch /etc/sudoers.d/.writetest 2>/dev/null; then
     rm -f /etc/sudoers.d/.writetest
-    install_helper
+    # Root-installed files come from the verified commit in root's mirror,
+    # not from the agent-writable checkout.
+    VERIFIED=$(mktemp -d)
+    if ! root_git show "$TARGET:setup.sh" > "$VERIFIED/setup.sh" ||
+       ! root_git show "$TARGET:cakeagent.service" > "$VERIFIED/cakeagent.service" ||
+       [ ! -s "$VERIFIED/setup.sh" ] || [ ! -s "$VERIFIED/cakeagent.service" ]; then
+      rm -rf "$VERIFIED"
+      echo "   ❌ Could not read setup.sh / cakeagent.service from the verified release." >&2
+      exit 1
+    fi
+    install_helper "$VERIFIED/setup.sh"
     sed -e "s|/opt/cakeagent|${INSTALL_DIR}|g" \
         -e "s|^ExecStart=/usr/bin/node |ExecStart=${NODE_BIN} |" \
         -e "s|User=cakeagent|User=${SERVICE_USER}|g" \
         -e "s|Group=cakeagent|Group=${SERVICE_USER}|g" \
         -e "/\[Service\]/a Environment=PATH=${NODE_DIR}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
-        "$INSTALL_DIR/cakeagent.service" > "/etc/systemd/system/${SERVICE_NAME}.service"
+        "$VERIFIED/cakeagent.service" > "/etc/systemd/system/${SERVICE_NAME}.service"
+    rm -rf "$VERIFIED"
     write_sudoers || exit 1
     ensure_vault
     systemctl daemon-reload
@@ -1013,6 +1079,7 @@ if [ "$SCRIPT_DIR" != "$INSTALL_DIR" ]; then
   sudo cp -a "$SCRIPT_DIR"/. "$INSTALL_DIR/"
   sudo chown -R "$SERVICE_USER:$SERVICE_USER" "$INSTALL_DIR"
 fi
+record_upstream "$SCRIPT_DIR"
 
 echo ""
 echo "4️⃣  Installing dependencies..."

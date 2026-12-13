@@ -62,6 +62,7 @@ test('update: with a pinned signer, the newest verified tag wins; unsigned newer
   assert.deepEqual(t, { ref: 'sha-v1.1.0', label: 'v1.1.0' });
   const verify = calls.find(c => c.includes('verify-tag'))!;
   assert.ok(verify.includes('gpg.format=ssh'));
+  assert.ok(verify.includes('gpg.ssh.program=ssh-keygen'), 'verifier pinned, not taken from repo config');
   assert.ok(verify.includes('gpg.ssh.allowedSignersFile=/etc/cakeagent/allowed_signers'));
 });
 

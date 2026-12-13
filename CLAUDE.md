@@ -127,6 +127,6 @@ npm test             # Run test suite (tsx)
 - **Logins**: `fill_secret` only types `login:<site>` when the page URL is https on that site; `capture_secret` needs an approval card; all browser output is scrubbed of stored secret values
 - **Browser**: rootless Podman, read-only, `--cap-drop=ALL`, no-new-privileges, host loopback blocked (LAN still reachable), Luhn card refusal
 - **Privilege split (opt-in)**: `setup.sh privsep` + `CAKEAGENT_AGENT_USER` → Claude Code spawned via `sudo -u cakeagent-agent` (env names only in argv); data/ closed to it except tmp/downloads
-- **Signed updates (optional)**: `/etc/cakeagent/allowed_signers` → only SSH-signed `v*` tags are installed
+- **Signed updates (optional)**: `/etc/cakeagent/allowed_signers` → only SSH-signed `v*` tags are installed. Trust decisions run as root in a root-only bare mirror (`/var/lib/cakeagent/release.git`) fetched from `/etc/cakeagent/upstream` (https only), with system/global config ignored, hooks off, replace refs off and `gpg.ssh.program` pinned; the verified commit reaches the checkout as a bundle, and the helper + unit are taken from the mirror, never from the agent-writable checkout
 - Prompt-injection regression tests in `tests/injection.test.ts`
 - MCP external servers: `.mcp.json` symlink refused; dangerous env (`LD_PRELOAD`, `NODE_OPTIONS`, etc.) and args (`-e`, `-c`, `--privileged`, `-v`, `--mount`, `--env-file`) blocked; registry metadata marked untrusted

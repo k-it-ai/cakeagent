@@ -336,6 +336,8 @@ git tag -s v1.4.0 -m "v1.4.0" && git push origin v1.4.0
 
 Without that file the server follows the `main` branch.
 
+`setup.sh update` never trusts the server's own checkout for this: it fetches into a root-only mirror (`/var/lib/cakeagent/release.git`) from the URL recorded at install (`/etc/cakeagent/upstream`), ignores every git config file while checking signatures, and installs the root-owned helper and service file from the verified commit. A compromised agent cannot fake a release by editing the repository.
+
 ### Backup and restore
 
 Backups are encrypted with restic (the repository password is required; there is no unencrypted mode). Every night after 03:00 the agent snapshots the database, memory, receipts, settings, group folders and the key for saved details to `cakeagent-backup` on your cloud remote. It keeps 7 daily, 4 weekly and 6 monthly snapshots.

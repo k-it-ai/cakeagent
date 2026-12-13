@@ -29,8 +29,12 @@ export function sortVersionTags(tags: string[]): string[] {
     });
 }
 
+// This check runs as the service user in its own checkout, so a compromised
+// agent could still fake it (repo config, refs). That only ever changes code
+// the service user runs anyway; everything root installs comes from
+// `setup.sh update`, which verifies in a root-owned mirror instead.
 function verifyArgs(signers: string, tag: string): string[] {
-  return ['-c', 'gpg.format=ssh', '-c', `gpg.ssh.allowedSignersFile=${signers}`, 'verify-tag', '--', tag];
+  return ['-c', 'gpg.format=ssh', '-c', 'gpg.ssh.program=ssh-keygen', '-c', `gpg.ssh.allowedSignersFile=${signers}`, 'verify-tag', '--', tag];
 }
 
 /** Resolve the commit to move to. Throws with a user-facing reason. */
