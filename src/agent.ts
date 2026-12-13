@@ -31,6 +31,9 @@ function childEnv(): Record<string, string | undefined> {
   }
   Object.assign(out, providerEnv(detectProvider()));
   out.CLAUDE_AGENT_SDK_CLIENT_APP = 'cakeagent';
+  // Tools that wait for an approval card (send_mail, place_call, ask_owner)
+  // can take up to 10 minutes; give MCP calls 15.
+  out.MCP_TOOL_TIMEOUT = '900000';
   // Claude Code otherwise preserves `cd` inside the project between Bash
   // calls. Our hooks resolve relative paths against the group directory, so a
   // persisted subdirectory cwd would let relative writes bypass that policy.

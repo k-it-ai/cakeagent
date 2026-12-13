@@ -9,7 +9,8 @@ import {
   getPause, setPause, clearPause,
 } from './usage.js';
 import type { Lane, RateLimitInfo, UsageAlert } from './usage.js';
-import { initApprovals, resolveApproval, rejectAllApprovals } from './approvals.js';
+import { initApprovals, resolveApproval, rejectAllApprovals, approvalTools } from './approvals.js';
+import { browserTools, stopBrowser } from './browser.js';
 import { initVoice, transcribeAudio, synthesizeSpeech, checkVoiceDeps, edgeTtsPath } from './voice.js';
 import { createTelegramChannel, acquireTelegramLock } from '../channels/telegram.js';
 import { log, redactForLog } from './logger.js';
@@ -30,6 +31,7 @@ import { receiptTools } from './receipts.js';
 import { startWatchers, watchTools, handleFeedback, triagePrompt, parseTriage } from './watchers.js';
 import type { MailCandidate } from './watchers.js';
 import { FAST_MODEL } from './provider.js';
+import { callTools, callsConfigured, initCalls, formatOutcome } from './calls.js';
 
 // Match the systemd unit's UMask even when running under `npm run dev`.
 // Temporary audio, generated files, and SQLite sidecars stay private.
@@ -885,6 +887,9 @@ function featureTools(state: RunState) {
     ...connectorTools({ state, dataDir: config.dataDir, groupsDir, isAllowedOutboundFile: outbound }),
     ...receiptTools({ state, dataDir: config.dataDir, isAllowedOutboundFile: outbound }),
     ...watchTools(state),
+    ...(callsConfigured() ? callTools(state) : []),
+    ...browserTools(state, config.dataDir),
+    ...approvalTools(state),
   ];
 }
 
@@ -1047,6 +1052,8 @@ async function processChat(chatId: string, groupFolder: string, lastProcessed: M
 
     const sessionId = store.getSession(groupFolder) ?? undefined;
     run = makeRunContext(groupFolder, chatId);
+    // Call transcripts are what a stranger said: same rule as web content.
+    if (recent.some(m => m.sender_name === 'Phone call')) run.state.tainted = 'a phone call transcript';
     let lastSentText = '';
 
     const { sessionId: newSessionId, result } = await runAgent(
@@ -1289,10 +1296,21 @@ const watchers = startWatchers({
 });
 
 const abortController = new AbortController();
+const lastProcessed = new Map<string, number>();
+
+// A finished call comes back as a message in the main chat, so the agent can
+// report the result and offer follow-ups. The transcript is untrusted.
+initCalls((outcome) => {
+  const now = Date.now();
+  store.saveMessage({
+    id: `call_${outcome.id}`, text: formatOutcome(outcome), senderId: 'call', senderName: 'Phone call',
+    chatId: config.telegramChatId, timestamp: now, isGroup: false,
+  });
+  scheduleAgentRun(config.telegramChatId, 'main', lastProcessed);
+});
 
 async function main() {
   startWatchdog();
-  const lastProcessed = new Map<string, number>();
 
   for await (const update of telegram.poll(abortController.signal)) {
     try {
@@ -1491,6 +1509,7 @@ async function shutdown() {
   clearInterval(heartbeatInterval);
   rejectAllApprovals();
   await watchers.stop().catch(() => {});
+  await stopBrowser().catch(() => {});
   abortController.abort();
   await new Promise(r => setTimeout(r, 5000));
   store.closeDb();

@@ -18,6 +18,8 @@ TimeoutStopSec=30
 WatchdogSec=60
 
 EnvironmentFile=/opt/cakeagent/.env
+# Rootless Podman (browser container) needs the service user's runtime dir.
+Environment=XDG_RUNTIME_DIR=/run/user/%U
 
 # Filesystem: strict read-only baseline. The agent is explicitly an
 # administrative assistant, so package/service/config management needs write
@@ -26,7 +28,7 @@ EnvironmentFile=/opt/cakeagent/.env
 # /etc/sudoers or /etc/shadow in InaccessiblePaths: sudo must be able to read
 # its policy, and hiding those paths breaks the scoped sudoers model.
 ProtectSystem=strict
-ReadWritePaths=/opt/cakeagent /usr /var /etc
+ReadWritePaths=/opt/cakeagent /usr /var /etc -/run/user/%U
 
 # Isolation
 ProtectHome=true

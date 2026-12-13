@@ -4,7 +4,7 @@ set -euo pipefail
 # For interactive install (curl | bash), redirect stdin from tty
 # Skip for non-interactive modes (update, uninstall, install-config, remove-config, certbot, harden-sshd,
 # systemctl, apt, apt-get, nft, iptables, ip6tables, ufw, firewall-cmd, fail2ban-client, netfilter-persistent)
-if [ "${1:-}" != "update" ] && [ "${1:-}" != "uninstall" ] && \
+if [ "${1:-}" != "update" ] && [ "${1:-}" != "uninstall" ] && [ "${1:-}" != "browser" ] && \
    [ "${1:-}" != "install-config" ] && [ "${1:-}" != "remove-config" ] && \
    [ "${1:-}" != "certbot" ] && [ "${1:-}" != "harden-sshd" ] && \
    [ "${1:-}" != "systemctl" ] && [ "${1:-}" != "apt" ] && [ "${1:-}" != "apt-get" ] && \
@@ -375,6 +375,23 @@ HARDENING
   # Debian/Ubuntu, so a broken reload won't kill the running daemon.
   systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null || true
   echo "Installed $DROPIN and reloaded sshd"
+  exit 0
+fi
+
+# --- Browser (human/root only: installs Podman and builds the container) ---
+if [ "${1:-}" = "browser" ]; then
+  echo "🍰 Setting up the isolated browser..."
+  apt-get install -y -q podman uidmap slirp4netns >/dev/null
+  if ! grep -q "^${SERVICE_USER}:" /etc/subuid 2>/dev/null; then
+    usermod --add-subuids 200000-265535 --add-subgids 200000-265535 "$SERVICE_USER"
+  fi
+  # Rootless Podman needs a runtime dir for the service user.
+  loginctl enable-linger "$SERVICE_USER" 2>/dev/null || true
+  RUNTIME_DIR="/run/user/$(id -u "$SERVICE_USER")"
+  for _ in 1 2 3 4 5; do [ -d "$RUNTIME_DIR" ] && break; sleep 1; done
+  sudo -u "$SERVICE_USER" env XDG_RUNTIME_DIR="$RUNTIME_DIR" HOME="$INSTALL_DIR" \
+    podman build -t cakeagent-browser -f "$INSTALL_DIR/container/browser.Containerfile" "$INSTALL_DIR/container"
+  echo "✅ Browser ready. Restart the service: sudo systemctl restart $SERVICE_NAME"
   exit 0
 fi
 
@@ -1095,6 +1112,10 @@ if ask_yes "Should I be able to make phone calls for you (book appointments, ask
   fi
 fi
 
+echo ""
+WANT_BROWSER=""
+if ask_yes "Allow me to use a web browser (isolated Podman container, ~600 MB)?"; then WANT_BROWSER=1; fi
+
 ENV_FILE="$INSTALL_DIR/.env"
 {
   echo "TELEGRAM_BOT_TOKEN=${BOT_TOKEN}"
@@ -1112,6 +1133,11 @@ echo "   ✅ Configuration saved"
 ensure_vault
 
 echo ""
+if [ -n "$WANT_BROWSER" ]; then
+  echo "   Building the browser container (a few minutes)..."
+  bash "$INSTALL_DIR/setup.sh" browser || echo "   ⚠️  Browser setup failed — retry later with: sudo bash setup.sh browser"
+fi
+
 echo "9️⃣  Starting service..."
 
 NODE_PATH_DIR=$(dirname "$(command -v node)")

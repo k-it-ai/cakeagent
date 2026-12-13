@@ -6,6 +6,9 @@
 // answered in time counts as rejected. /stop rejects everything pending.
 
 import { randomBytes } from 'node:crypto';
+import { tool } from '@anthropic-ai/claude-agent-sdk';
+import type { SdkMcpToolDefinition } from '@anthropic-ai/claude-agent-sdk';
+import * as z from 'zod';
 import { logAudit } from './store.js';
 import { log } from './logger.js';
 import type { Button, RunState } from './types.js';
@@ -105,4 +108,28 @@ export function rejectAllApprovals(): number {
   let n = 0;
   for (const id of [...pending.keys()]) if (settle(id, 'rejected')) n++;
   return n;
+}
+
+// --- Agent tool -----------------------------------------------------------------
+
+
+/** ask_owner: the agent asks for a final OK (booking, order, sign-up, sending). */
+export function approvalTools(state: RunState): Array<SdkMcpToolDefinition<any>> { // eslint-disable-line @typescript-eslint/no-explicit-any
+  return [
+    tool(
+      'ask_owner',
+      'Ask the owner to approve a step before you take it: confirming a booking or order, signing up, submitting a form, contacting someone. ' +
+      'Shows Approve/Reject buttons and waits (up to 10 minutes). Put the exact details (price, date, recipient) in detail.',
+      {
+        title: z.string().min(3).max(200).describe('What you are about to do'),
+        detail: z.string().max(2500).optional().describe('Exact details the owner should check'),
+      },
+      async (a) => {
+        if (state.currentGroupFolder !== 'main') return { content: [{ type: 'text' as const, text: 'Only available in the main chat.' }] };
+        const d = await requestApproval({ title: a.title, detail: a.detail }, state);
+        const msg = d === 'approved' ? 'Approved — go ahead.' : d === 'rejected' ? 'Rejected — do not do it.' : 'No answer — do not do it; tell the owner it is waiting for them.';
+        return { content: [{ type: 'text' as const, text: msg }] };
+      },
+    ),
+  ];
 }
