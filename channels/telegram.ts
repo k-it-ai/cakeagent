@@ -465,6 +465,10 @@ export function createTelegramChannel(
       await tgForm(token, 'setMyProfilePhoto', form);
     },
 
+    async setName(name: string): Promise<void> {
+      await tg(token, 'setMyName', { name: name.slice(0, 64) });
+    },
+
     async setCommands(commands: BotCommand[]): Promise<void> {
       await tg(token, 'setMyCommands', { commands }).catch(() => {});
     },

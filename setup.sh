@@ -846,6 +846,8 @@ if [ "$NODE_VER" -lt 22 ]; then
   exit 1
 fi
 echo "   ✅ Node.js $(node -v)"
+# rsvg-convert renders the assistant's SVG avatar to PNG.
+command -v rsvg-convert &>/dev/null || sudo apt-get install -y -q librsvg2-bin >/dev/null 2>&1 || echo "   ⚠️  librsvg2-bin not installed (avatar rendering disabled)"
 
 echo ""
 echo "2️⃣  Creating system user..."

@@ -11,6 +11,7 @@ import {
 import type { Lane, RateLimitInfo, UsageAlert } from './usage.js';
 import { initApprovals, resolveApproval, rejectAllApprovals, approvalTools } from './approvals.js';
 import { browserTools, stopBrowser } from './browser.js';
+import { personaTools } from './persona.js';
 import { initVoice, transcribeAudio, synthesizeSpeech, checkVoiceDeps, edgeTtsPath } from './voice.js';
 import { createTelegramChannel, acquireTelegramLock } from '../channels/telegram.js';
 import { log, redactForLog } from './logger.js';
@@ -474,7 +475,21 @@ const welcome = isFreshInstall
     `• Toggle voice, model, and thinking level via /settings\n\n` +
     `*Commands:*\n${COMMANDS_HELP}\n\nMorning briefs run according to the configured cron schedule unless you disable them.`
   : 'Restarted.';
-telegram.send(config.telegramChatId, welcome).catch(() => {});
+if (isFreshInstall && !store.getKv('intro_done')) {
+  // First start: let the agent introduce itself (name, avatar, a few
+  // questions) instead of a static text.
+  store.setKv('intro_done', String(Date.now()));
+  setTimeout(() => {
+    store.saveMessage({
+      id: `intro_${Date.now()}`, chatId: config.telegramChatId, senderId: 'system', senderName: 'System',
+      text: '[First start] Introduce yourself warmly and briefly (follow "First Run" in your instructions).',
+      timestamp: Date.now(), isGroup: false,
+    });
+    scheduleAgentRun(config.telegramChatId, 'main', lastProcessed);
+  }, 3000);
+} else {
+  telegram.send(config.telegramChatId, welcome).catch(() => {});
+}
 
 checkVoiceDeps(settings).then(({ missing }) => {
   if (missing.length) log.warn({ context: 'voice', missing }, 'Voice dependencies missing');
@@ -890,6 +905,11 @@ function featureTools(state: RunState) {
     ...(callsConfigured() ? callTools(state) : []),
     ...browserTools(state, config.dataDir),
     ...approvalTools(state),
+    ...personaTools(state, config.dataDir, {
+      setName: (name) => telegram.setName(name),
+      setPhoto: (png) => telegram.setProfilePhoto(png),
+      sendPhoto: (png, caption) => telegram.sendFile(config.telegramChatId, png, caption),
+    }),
   ];
 }
 
