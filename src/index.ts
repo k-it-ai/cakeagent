@@ -19,10 +19,11 @@ import { join, resolve } from 'node:path';
 import type { RunState, TelegramUpdate, CakeSettings, IncomingMessage, ScheduledTask, Config } from './types.js';
 import {
   DEFAULT_SETTINGS, VALID_MODELS, VALID_THINKING_LEVELS, INJECTION_PATTERNS,
-  MAX_SCHEDULE_INTERVAL_MS, sanitizeMemory, createRunState, truncateUtf8Tail, redactSecrets,
+  MAX_SCHEDULE_INTERVAL_MS, createRunState, redactSecrets,
 } from './types.js';
 import { parseCronExpression, computeNextCronRun } from './cron.js';
 import { advanceScheduledTask } from './scheduler.js';
+import { buildIndex, migrateLegacyMemory } from './memory.js';
 
 // Match the systemd unit's UMask even when running under `npm run dev`.
 // Temporary audio, generated files, and SQLite sidecars stay private.
@@ -153,42 +154,18 @@ if (!existsSync(join(mainDir, 'CLAUDE.md'))) {
 
 const memPath = join(config.dataDir, 'memory.md');
 try {
-  const st = lstatSync(memPath);
-  if (st.isSymbolicLink()) log.warn({ context: "security" }, "memory.md is a symlink — refusing to initialize it");
+  if (migrateLegacyMemory(config.dataDir)) log.info({ context: 'memory' }, 'Moved memory.md into data/memory/general.md');
 } catch (err) {
-  if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
-    try { writeFileSync(memPath, '', { mode: 0o600, flag: 'wx' }); }
-    catch (writeErr) { log.warn({ context: "security", err: (writeErr as Error).message }, "Could not initialize memory.md"); }
-  } else {
-    log.warn({ context: "security", err: (err as Error).message }, "Could not inspect memory.md");
-  }
+  log.warn({ context: 'memory', err: (err as Error).message }, 'Memory migration failed');
 }
 
 function readMemoryForPrompt(): string {
-  let memory = '';
-  if (existsSync(memPath)) {
-    let fd: number | null = null;
-    try {
-      // O_NOFOLLOW closes the symlink-swap race after the lstat/exists checks.
-      fd = openSync(memPath, constants.O_RDONLY | constants.O_NOFOLLOW);
-      const st = fstatSync(fd);
-      if (!st.isFile()) throw new Error('not a regular file');
-      memory = readFileSync(fd, 'utf-8').trim();
-    } catch (err) {
-      log.warn({ context: "memory", err: (err as Error).message }, "Could not read memory.md");
-      memory = '';
-    } finally {
-      if (fd !== null) closeSync(fd);
-    }
+  try {
+    return buildIndex(config.dataDir);
+  } catch (err) {
+    log.warn({ context: 'memory', err: (err as Error).message }, 'Could not read memory');
+    return '';
   }
-  memory = sanitizeMemory(memory);
-  if (Buffer.byteLength(memory, 'utf-8') > store.MAX_MEMORY_SIZE) {
-    log.warn({ context: "memory", maxSize: store.MAX_MEMORY_SIZE }, "memory.md is over limit — keeping newest content");
-    const prefix = '[…older memory truncated…]\n';
-    const tailBytes = Math.max(0, store.MAX_MEMORY_SIZE - Buffer.byteLength(prefix, 'utf-8'));
-    memory = prefix + truncateUtf8Tail(memory, tailBytes);
-  }
-  return memory;
 }
 
 function validateStartup(): void {
@@ -314,7 +291,7 @@ const SYSTEM_TASKS: Array<{
   {
     key: 'system:dream',
     settingsField: 'dreamCron',
-    task: 'Review the [MEMORY] block. Remove outdated entries, merge duplicates, fix contradictions, and keep it concise and well-organized. Use the rewrite_memory tool with the cleaned content. Only use send_message if something notable was found or changed.',
+    task: 'Tidy memory. The [MEMORY] block lists the topics. For each topic that changed recently or looks messy: read_memory, then rewrite_memory with merged duplicates, corrected contradictions and outdated facts removed. Move misplaced facts to the right topic (e.g. sort "general" into topics). Keep "profile" short: name, how to address them, language, home city, key people. Only use send_message if you found something the owner should know.',
     contextMode: 'isolated',
   },
 ];
@@ -323,8 +300,8 @@ const SYSTEM_TASKS: Array<{
 // to the tools their prompts actually need so a malicious memory entry cannot
 // turn the nightly maintenance run into an unrestricted shell session.
 const SYSTEM_TASK_ALLOWED_TOOLS: Record<string, string[]> = {
-  'system:morning-checkin': ['mcp__cakeagent__send_message', 'mcp__cakeagent__list_schedules'],
-  'system:dream': ['mcp__cakeagent__update_memory', 'mcp__cakeagent__rewrite_memory', 'mcp__cakeagent__send_message'],
+  'system:morning-checkin': ['mcp__cakeagent__send_message', 'mcp__cakeagent__list_schedules', 'mcp__cakeagent__read_memory'],
+  'system:dream': ['mcp__cakeagent__update_memory', 'mcp__cakeagent__read_memory', 'mcp__cakeagent__rewrite_memory', 'mcp__cakeagent__send_message'],
 };
 
 function ensureSystemTasks(chatId: string): void {
@@ -953,7 +930,7 @@ async function extractMemory(chatId: string, groupFolder: string, currentSetting
     // it to memory writes so a prompt injection cannot install tools, change
     // settings, or schedule work. The hook enforces this independently of the
     // SDK's allowedTools handling.
-    const memoryTools = ['mcp__cakeagent__update_memory', 'mcp__cakeagent__rewrite_memory'];
+    const memoryTools = ['mcp__cakeagent__update_memory', 'mcp__cakeagent__read_memory'];
     run.state.allowedTools = memoryTools;
     const prompt = `You are a memory extraction agent. Review recent messages and extract new information.
 
@@ -967,7 +944,7 @@ ${messagesXml}
 
 Instructions:
 1. Scan messages for NEW facts, preferences, corrections, or context not already in memory.
-2. If found, use update_memory to append concise bullet points (1-3 per extraction).
+2. If found, use update_memory with the best-fitting topic from the index (or a new, well-named topic with a summary). One short fact per line, 1-3 facts per extraction. Read a topic first if unsure whether a fact is already there.
 3. Extract only truly new information — skip anything already captured.
 4. If nothing new, respond "Memory up to date." and do NOT call update_memory.`;
 

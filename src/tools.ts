@@ -5,6 +5,7 @@ import { lookup } from 'node:dns/promises';
 import { randomBytes } from 'node:crypto';
 import { join, resolve } from 'node:path';
 import * as store from './store.js';
+import * as memory from './memory.js';
 import { writeAtomic } from './store.js';
 import type { RunState, CakeSettings } from './types.js';
 import {
@@ -1102,45 +1103,41 @@ export function createTools(
 
       tool(
         'update_memory',
-        'Append a new entry to persistent memory. Use for new preferences, facts, or context.',
-        { content: z.string().describe('Content to add to memory') },
+        'Remember a fact under a topic. Topics keep memory organized: "profile" (who the owner is, how to address them), "preferences", "travel", "health", "work-<org>", "people", etc. A new topic needs a one-line summary. Keep facts short and specific; one fact per line.',
+        {
+          topic: z.string().min(1).max(40).describe('Topic slug, e.g. "travel" or "people"'),
+          content: z.string().min(1).max(2000).describe('The fact(s) to remember, one per line'),
+          summary: z.string().max(120).optional().describe('One-line summary of the topic (required for a new topic)'),
+        },
         async (args) => {
-          const memPath = join(dataDir, 'memory.md');
-          const unsafe = memoryWriteError(memPath);
-          if (unsafe) return { content: [{ type: 'text' as const, text: unsafe }] };
-          const sanitized = sanitizeMemory(args.content);
-          if (!sanitized.trim()) return { content: [{ type: 'text' as const, text: 'Content was empty after sanitization.' }] };
-          const entry = `\n## ${new Date().toISOString().slice(0, 10)}\n${sanitized}\n`;
-          let existing = '';
-          try { existing = readFileNoFollow(memPath) ?? ''; }
-          catch { return { content: [{ type: 'text' as const, text: 'Memory could not be read.' }] }; }
-          const next = existing + entry;
-          if (Buffer.byteLength(next, 'utf-8') > store.MAX_MEMORY_SIZE) {
-            return { content: [{ type: 'text' as const, text: `Memory is full (${Buffer.byteLength(existing, 'utf-8')} / ${store.MAX_MEMORY_SIZE} bytes). Use rewrite_memory to consolidate before adding more.` }] };
-          }
-          writeAtomic(memPath, next);
-          store.logAudit('memory_updated', `${sanitized.length} chars`);
-          return { content: [{ type: 'text' as const, text: 'Memory updated.' }] };
+          const r = memory.remember(dataDir, args.topic, args.content, args.summary);
+          if (r.ok) store.logAudit('memory_updated', `${args.topic}: ${args.content.length} chars`);
+          return { content: [{ type: 'text' as const, text: r.message }] };
+        },
+      ),
+
+      tool(
+        'read_memory',
+        'Read everything remembered under a topic. The [MEMORY] block only lists topics; read the topic before relying on its details.',
+        { topic: z.string().min(1).max(40).describe('Topic slug from the [MEMORY] index') },
+        async (args) => {
+          const text = memory.readTopic(dataDir, args.topic);
+          return { content: [{ type: 'text' as const, text: text ?? `No topic "${args.topic}".` }] };
         },
       ),
 
       tool(
         'rewrite_memory',
-        'Replace the entire persistent memory with cleaned-up, reorganized content. Use this to remove outdated entries, merge duplicates, and keep memory concise. The full current memory is in the [MEMORY] block at the top of your prompt — review it before rewriting.',
-        { content: z.string().describe('Complete new memory content (replaces everything)') },
+        'Replace a topic with condensed, corrected content (merge duplicates, drop outdated facts). Read it first. Empty content forgets the topic. Use this to keep each topic sharp and small.',
+        {
+          topic: z.string().min(1).max(40).describe('Topic slug'),
+          content: z.string().max(8192).describe('Complete new content for the topic as "- fact" lines (empty = forget the topic)'),
+          summary: z.string().max(120).optional().describe('New one-line summary (keeps the old one if omitted)'),
+        },
         async (args) => {
-          const memPath = join(dataDir, 'memory.md');
-          const unsafe = memoryWriteError(memPath);
-          if (unsafe) return { content: [{ type: 'text' as const, text: unsafe }] };
-          const sanitized = sanitizeMemory(args.content);
-          if (!sanitized.trim()) return { content: [{ type: 'text' as const, text: 'Content was empty after sanitization.' }] };
-          const size = Buffer.byteLength(sanitized, 'utf-8');
-          if (size > store.MAX_MEMORY_SIZE) {
-            return { content: [{ type: 'text' as const, text: `Memory content is ${size} bytes, over the ${store.MAX_MEMORY_SIZE}-byte limit. Consolidate further before rewriting.` }] };
-          }
-          writeAtomic(memPath, sanitized);
-          store.logAudit('memory_rewritten', `${sanitized.length} chars`);
-          return { content: [{ type: 'text' as const, text: `Memory rewritten (${sanitized.length} chars).` }] };
+          const r = memory.rewriteTopic(dataDir, args.topic, args.content, args.summary);
+          if (r.ok) store.logAudit('memory_rewritten', `${args.topic}: ${args.content.length} chars`);
+          return { content: [{ type: 'text' as const, text: r.message }] };
         },
       ),
     ],

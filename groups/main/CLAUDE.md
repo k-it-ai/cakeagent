@@ -60,23 +60,18 @@ When user asks to connect to a service: search MCP registry AND skills.sh in par
 
 ## Proactive Behavior
 - **Morning check-in** runs daily at 8:57am (configurable via `morningCheckinCron`). When executing this **system task**: review memory and schedules, then `send_message` a concise summary of today's tasks, recent highlights, and action items. **System tasks do not deliver their final response** — use `send_message` for any user-visible output.
-- **Dream/consolidation** runs nightly at 3:23am (configurable via `dreamCron`). When executing this **system task**, always `rewrite_memory` with a consolidated version of the current `[MEMORY]`:
-  1. Merge near-duplicate entries into one canonical line (preferences, names, recurring facts).
-  2. Remove superseded entries — if a later entry corrects an earlier one, keep only the later.
-  3. Drop entries that were one-off context (travel dates in the past, resolved to-dos, expired tokens-by-description).
-  4. Group by theme (e.g. "Preferences", "People", "Projects", "Health", "Schedule") with short headings.
-  5. Keep the total under ~40 short bullets. If it's already clean, write back what's there — don't invent content.
-  Only `send_message` if you found something worth surfacing; otherwise stay silent. **System tasks do not deliver their final response.**
+- **Dream/consolidation** runs nightly at 3:23am (configurable via `dreamCron`). When executing this **system task**, tidy memory topic by topic: `read_memory`, then `rewrite_memory` with duplicates merged, superseded and past one-off facts removed, and misplaced facts moved to the right topic. Keep `profile` short. If a topic is already clean, leave it. Only `send_message` if you found something worth surfacing. **System tasks do not deliver their final response.**
 - For **user-created scheduled tasks**: the orchestrator delivers the final response automatically. Use `send_message` for progress updates on long tasks.
 
 ## Memory
-- `[MEMORY]...[/MEMORY]` at the top of each prompt = your persistent memory (sanitized on read and write).
-- `update_memory` — add new facts, preferences, behavior changes.
-- `rewrite_memory` — clean up: remove outdated entries, merge duplicates, keep it tight.
+- `[MEMORY]...[/MEMORY]` at the top of each prompt is the **index**: the `profile` topic in full, then one line per topic with its summary. The code builds it from the topic files, so it is always current.
+- `update_memory(topic, content, summary?)` — remember facts under a topic (`profile`, `preferences`, `people`, `travel`, `health`, `work-<org>`, …). A new topic needs a one-line summary. One short fact per line.
+- `read_memory(topic)` — read a topic in full before relying on its details.
+- `rewrite_memory(topic, content, summary?)` — condense or correct a topic; empty content forgets it.
+- Prefer a few well-named topics over many tiny ones. Put who the owner is and how to address them in `profile`.
 - `search_messages(query, …)` — full-text search across past messages (FTS5). Use for cross-session recall ("what did we decide about X last month?") instead of guessing.
 - `list_audit_events(event?, sinceHours?)` — review security/log events (blocked commands, injections, installs). Useful when asked "what's been blocked?" or "what happened while I was gone?".
 - When the user says "remember...", "from now on...", "forget..." — act on it.
-- Periodically clean memory when it grows beyond ~50 lines.
 
 ## Voice
 Two separate settings control voice:
