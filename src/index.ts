@@ -16,7 +16,8 @@ import { driveReminder, driveSetupTools } from './connectors/drivesetup.js';
 import { backupConfigured, backupDue, backupReport, backupRunning, checkDue, lastBackup, lastCheck, runBackup, runBackupCheck } from './backup.js';
 import { backupTools, cleanupPreRestore, takeRestoreNote } from './restore.js';
 import { initApprovals, resolveApproval, rejectAllApprovals, approvalTools } from './approvals.js';
-import { browserTools, stopBrowser } from './browser.js';
+import { browserTools, maybeRefreshBrowser, stopBrowser } from './browser.js';
+import { closeRelays } from './mcpproxy.js';
 import { personaTools } from './persona.js';
 import { secretTools, initSecretCapture, interceptSecret, cancelAllCaptures } from './secrets.js';
 import { initVoice, transcribeAudio, synthesizeSpeech, checkVoiceDeps, edgeTtsPath } from './voice.js';
@@ -1327,6 +1328,9 @@ const heartbeatInterval = setInterval(() => {
     cleanupPreRestore(config.dataDir);
     const driveNote = driveReminder();
     if (driveNote) telegram.send(config.telegramChatId, driveNote).catch(() => {});
+    maybeRefreshBrowser(process.cwd()).then(note => {
+      if (note) telegram.send(config.telegramChatId, note).catch(() => {});
+    }).catch(() => {});
   } catch (err) {
     log.error({ context: 'heartbeat', err: (err as Error).message }, 'Maintenance failed');
   }
@@ -1722,6 +1726,7 @@ async function shutdown() {
   cancelAllCaptures();
   await watchers.stop().catch(() => {});
   await stopBrowser().catch(() => {});
+  await closeRelays().catch(() => {});
   abortController.abort();
   await new Promise(r => setTimeout(r, 5000));
   store.closeDb();

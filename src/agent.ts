@@ -1,5 +1,6 @@
 import { query } from '@anthropic-ai/claude-agent-sdk';
 import { agentUser, makeSpawner } from './privsep.js';
+import { mcpUser, relayServers } from './mcpproxy.js';
 import type { HookCallbackMatcher } from '@anthropic-ai/claude-agent-sdk';
 import { readFileSync, existsSync, lstatSync } from 'node:fs';
 import { resolve } from 'node:path';
@@ -103,6 +104,10 @@ export async function runAgent(
   if (deps.allowedTools) externalMcp = {};
   // The in-process server must win if a config tries to shadow it.
   delete externalMcp.cakeagent;
+  // Privilege split: the agent user must not hold the servers' tokens. The
+  // orchestrator starts them as their own user and relays their tools.
+  const mcp = mcpUser();
+  if (agentUser() && mcp && Object.keys(externalMcp).length) externalMcp = relayServers(externalMcp, mcp);
 
   let sessionId = params.sessionId ?? '';
   let result = '';

@@ -31,6 +31,10 @@ SERVICE_NAME="cakeagent"
 HELPER_DIR="/usr/local/lib/cakeagent"
 HELPER="$HELPER_DIR/setup.sh"
 AGENT_USER="cakeagent-agent"
+# External MCP servers under the privilege split: own user, own home, no sudo
+# rights of its own and no access to the checkout or data/.
+MCP_USER="cakeagent-mcp"
+MCP_HOME="/var/lib/cakeagent-mcp"
 BASH_BIN="$(command -v bash || echo /usr/bin/bash)"
 
 # The agent may invoke only these setup.sh subcommands through sudo. In
@@ -46,6 +50,11 @@ write_sudoers() {
     split="$SERVICE_USER ALL=($AGENT_USER) NOPASSWD:SETENV: ALL
 Defaults:$AGENT_USER !requiretty
 Defaults:$AGENT_USER env_keep += \"DEBIAN_FRONTEND\""
+    if id "$MCP_USER" &>/dev/null; then
+      split="$split
+$SERVICE_USER ALL=($MCP_USER) NOPASSWD:SETENV: ALL
+Defaults:$MCP_USER !requiretty"
+    fi
   fi
   cat <<SUDOERS > "$file"
 User_Alias CAKEAGENT_USERS = $users
@@ -563,6 +572,24 @@ if [ "${1:-}" = "secret" ]; then
   exit 0
 fi
 
+# The MCP user exists only alongside the privilege split. Idempotent: run by
+# `privsep` and by `update`, so installs that had the split before get it too.
+ensure_mcp_user() {
+  id "$AGENT_USER" &>/dev/null || return 0
+  if ! id "$MCP_USER" &>/dev/null; then
+    useradd --system --shell /usr/sbin/nologin --home-dir "$MCP_HOME" --no-create-home \
+      --user-group "$MCP_USER" || return 1
+  fi
+  if [ -L "$MCP_HOME" ]; then echo "   ❌ $MCP_HOME is a symlink — refusing." >&2; return 1; fi
+  install -d -m 0700 -o "$MCP_USER" -g "$MCP_USER" "$MCP_HOME"
+  # Its tokens live in .mcp.json: closed to the agent user (same group).
+  local cfg="$INSTALL_DIR/.mcp.json" env_file="$INSTALL_DIR/.env"
+  if [ -f "$cfg" ] && [ ! -L "$cfg" ]; then chmod 600 "$cfg"; fi
+  if [ -f "$env_file" ] && ! grep -q '^CAKEAGENT_MCP_USER=' "$env_file"; then
+    printf 'CAKEAGENT_MCP_USER="%s"\n' "$MCP_USER" >> "$env_file"
+  fi
+}
+
 # --- Privilege split (human/root only) ---
 # Claude Code, its shell and external MCP servers run as $AGENT_USER. The
 # orchestrator keeps the secrets: .env values live only in its process, and
@@ -610,6 +637,7 @@ if [ "${1:-}" = "privsep" ]; then
   else
     printf 'CAKEAGENT_AGENT_USER="%s"\n' "$AGENT_USER" >> "$ENV_FILE"
   fi
+  ensure_mcp_user || exit 1
   write_sudoers || exit 1
   systemctl restart "$SERVICE_NAME"
   echo "✅ Privilege split on. Conversations start fresh (memory is kept)."
@@ -756,6 +784,7 @@ if [ "${1:-}" = "update" ]; then
         -e "/\[Service\]/a Environment=PATH=${NODE_DIR}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
         "$VERIFIED/cakeagent.service" > "/etc/systemd/system/${SERVICE_NAME}.service"
     rm -rf "$VERIFIED"
+    ensure_mcp_user || echo "   ⚠️ Could not set up the MCP user — external MCP servers keep running as $AGENT_USER." >&2
     write_sudoers || exit 1
     ensure_vault
     systemctl daemon-reload
@@ -828,6 +857,14 @@ if [ "${1:-}" = "uninstall" ]; then
   sudo rm -rf "$HELPER_DIR"
   echo "   ✅ Sudoers entry and root helper removed"
 
+  for u in "$MCP_USER" "$AGENT_USER"; do
+    if id "$u" &>/dev/null; then
+      sudo pkill -u "$u" 2>/dev/null || true
+      sudo userdel "$u" 2>/dev/null || true
+      echo "   ✅ User '$u' removed"
+    fi
+  done
+  sudo rm -rf "$MCP_HOME"
   if id "$SERVICE_USER" &>/dev/null; then
     sudo userdel "$SERVICE_USER" 2>/dev/null || true
     echo "   ✅ User '$SERVICE_USER' removed"

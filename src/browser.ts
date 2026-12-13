@@ -2,7 +2,8 @@
 //
 // Why a container: pages run arbitrary JavaScript and can push downloads.
 // The browser runs rootless, read-only, without capabilities, volumes or host
-// loopback; files it downloads never leave its tmpfs. Only screenshots are
+// loopback, and an egress filter in the container keeps it off the home
+// network (container/egress-proxy.mjs); files it downloads never leave its tmpfs. Only screenshots are
 // copied out, after checking they are PNGs. The container stops after 10
 // idle minutes, taking cookies and downloads with it.
 //
@@ -18,7 +19,7 @@ import { execFile } from 'node:child_process';
 import { mkdirSync, openSync, readSync, closeSync, statSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { isSafeOutboundUrl } from './security.js';
-import { logAudit } from './store.js';
+import { getKv, logAudit, setKv } from './store.js';
 import { requestApproval } from './approvals.js';
 import type { RunState } from './types.js';
 import { SECRET_NAME_RE, resolveSecretRef, scrubSecrets, setSecret, urlMatchesSite } from './secrets.js';
@@ -39,11 +40,29 @@ function podman(args: string[], timeoutMs = 60_000): Promise<string> {
   });
 }
 
+/** Image version this code needs (LABEL cakeagent.browser.version). */
+export const IMAGE_VERSION = 2;
+let outdated = false;
+
 export async function browserAvailable(): Promise<boolean> {
   if (available !== null) return available;
-  try { await podman(['image', 'exists', IMAGE], 10_000); available = true; } catch { available = false; }
+  try {
+    const v = await podman(['image', 'inspect', '--format', '{{index .Config.Labels "cakeagent.browser.version"}}', IMAGE], 10_000);
+    // An older image has no egress filter: never run it.
+    outdated = !(Number(v.trim()) >= IMAGE_VERSION);
+    available = !outdated;
+  } catch { available = false; }
   return available;
 }
+
+// Chromium sends everything, loopback included, through the egress filter in
+// the container; WebRTC may not open its own UDP paths around it.
+export const CHROME_ARGS = [
+  '--no-sandbox',
+  '--proxy-server=http://127.0.0.1:3128',
+  '--proxy-bypass-list=<-loopback>',
+  '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
+].join(',');
 
 export function runArgs(): string[] {
   return [
@@ -54,6 +73,50 @@ export function runArgs(): string[] {
     '--network=slirp4netns:allow_host_loopback=false',
     IMAGE,
   ];
+}
+
+// Rebuilding needs only rootless Podman, no root job: done here when the
+// image is older than this code (no egress filter yet) and weekly, so
+// Chromium gets its security fixes. Never while the browser is in use.
+const REFRESH_MS = 7 * 24 * 3600_000;
+let rebuilding = false;
+
+/** Whether a rebuild is due now: outdated image, or a week old in the night hours. */
+export function refreshDue(now: Date, builtAt: number | null, isOutdated: boolean): boolean {
+  if (isOutdated) return true;
+  if (builtAt !== null && now.getTime() - builtAt < REFRESH_MS) return false;
+  const h = now.getHours();
+  return h >= 3 && h < 6;
+}
+
+/**
+ * Called from the heartbeat. Returns a note for the owner when the image was
+ * rebuilt because it was outdated (a weekly refresh stays quiet).
+ */
+export async function maybeRefreshBrowser(rootDir: string, now = new Date()): Promise<string | null> {
+  if (rebuilding) return null;
+  await browserAvailable();
+  if (!available && !outdated) return null;           // not set up
+  const builtAt = Number(getKv('browser:built_at')) || null;
+  if (!refreshDue(now, builtAt, outdated)) return null;
+  try { await podman(['container', 'exists', CONTAINER], 10_000); return null; } catch { /* idle: go on */ }
+  rebuilding = true;
+  const wasOutdated = outdated;
+  try {
+    const ctx = join(rootDir, 'container');
+    await podman(['build', '--quiet', '--pull=always', '-t', 'cakeagent-browser', '-f', join(ctx, 'browser.Containerfile'), ctx], 30 * 60_000);
+    setKv('browser:built_at', String(now.getTime()));
+    available = null; outdated = false;
+    logAudit('browser_rebuild', wasOutdated ? 'outdated image' : 'weekly');
+    return wasOutdated && await browserAvailable() ? 'The browser got its security update and is ready again.' : null;
+  } catch (err) {
+    // Retry tomorrow, not every 5 minutes.
+    setKv('browser:built_at', String(now.getTime() - REFRESH_MS + 24 * 3600_000));
+    logAudit('browser_rebuild_failed', (err as Error).message.slice(0, 300));
+    return null;
+  } finally {
+    rebuilding = false;
+  }
 }
 
 async function ensureContainer(): Promise<void> {
@@ -75,7 +138,7 @@ async function ab(args: string[], timeoutMs = 60_000): Promise<string> {
   await ensureContainer();
   // Chromium's own sandbox needs privileges the container does not have; the
   // container is the sandbox.
-  return podman(['exec', CONTAINER, 'agent-browser', '--args', '--no-sandbox', ...args], timeoutMs);
+  return podman(['exec', CONTAINER, 'agent-browser', '--args', CHROME_ARGS, ...args], timeoutMs);
 }
 
 /** Luhn check: refuse to type anything that looks like a payment card number. */
@@ -131,7 +194,13 @@ export function browserTools(state: RunState, dataDir: string): Array<SdkMcpTool
       },
       async (a) => {
         const deny = mainOnly(); if (deny) return deny;
-        if (!(await browserAvailable())) return text('The browser is not set up yet. Offer to set it up: server_job "browser" (the owner confirms; takes a few minutes).');
+        if (!(await browserAvailable())) {
+          if (outdated) {
+            maybeRefreshBrowser(process.cwd()).catch(() => {});
+            return text('The browser is getting a security update right now (a few minutes). Tell the owner and try again later.');
+          }
+          return text('The browser is not set up yet. Offer to set it up: server_job "browser" (the owner confirms; takes a few minutes).');
+        }
         const ref = a.ref ? (a.ref.startsWith('@') ? a.ref : `@${a.ref}`) : '';
         switch (a.action) {
           case 'open': {
