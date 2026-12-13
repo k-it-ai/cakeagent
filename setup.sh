@@ -112,7 +112,7 @@ install_helper() {
 # inside the bot's sandbox. The bot may only *start* a job from a fixed list
 # (sudo setup.sh run-job <name>); what a job does is fixed in the root-owned
 # helper, and the agent's own shell cannot start jobs (Bash hook).
-JOBS="update browser privsep"
+JOBS="update browser privsep cloudtools"
 JOB_DIR="/run/cakeagent-jobs"
 install_job_unit() {
   cat > /etc/systemd/system/cakeagent-job@.service <<UNIT
@@ -484,6 +484,33 @@ if [ "${1:-}" = "job" ]; then
   printf '{"job":"%s","state":"done","rc":%d,"finished":%s}\n' "$JOB" "$RC" "$(date +%s)" > "$JOB_DIR/$JOB.json.tmp"
   mv "$JOB_DIR/$JOB.json.tmp" "$JOB_DIR/$JOB.json"
   exit "$RC"
+fi
+
+# --- Cloud tools: rclone (cloud drives) + restic (backup) ---------------------
+# Distribution rclone is often too old (iCloud Drive/Photos need 1.69+), so the
+# official release is installed, checked against rclone's SHA256SUMS.
+if [ "${1:-}" = "cloudtools" ]; then
+  echo "🍰 Installing cloud tools..."
+  DEBIAN_FRONTEND=noninteractive apt-get install -y -q restic curl >/dev/null
+  CUR=$(rclone version 2>/dev/null | sed -n 's/^rclone v\([0-9]*\.[0-9]*\).*/\1/p' | head -1)
+  if [ -z "$CUR" ] || [ "$(printf '%s\n1.69\n' "$CUR" | sort -V | head -1)" != "1.69" ]; then
+    ARCH=$(dpkg --print-architecture)
+    case "$ARCH" in amd64|arm64|i386) ;; armhf) ARCH=arm-v7 ;; *) echo "❌ Unsupported architecture $ARCH" >&2; exit 1 ;; esac
+    V=$(curl -fsS --proto '=https' --max-time 30 https://downloads.rclone.org/version.txt | awk '{print $2}')
+    case "$V" in v[0-9]*.[0-9]*.[0-9]*) ;; *) echo "❌ Could not read the rclone version" >&2; exit 1 ;; esac
+    TMPD=$(mktemp -d)
+    DEB="rclone-$V-linux-$ARCH.deb"
+    curl -fsS --proto '=https' --max-time 300 -o "$TMPD/$DEB" "https://downloads.rclone.org/$V/$DEB"
+    curl -fsS --proto '=https' --max-time 30 -o "$TMPD/SHA256SUMS" "https://downloads.rclone.org/$V/SHA256SUMS"
+    if ! (cd "$TMPD" && grep " $DEB\$" SHA256SUMS | sha256sum -c --status -); then
+      rm -rf "$TMPD"; echo "❌ rclone download did not match its checksum" >&2; exit 1
+    fi
+    dpkg -i "$TMPD/$DEB" >/dev/null
+    rm -rf "$TMPD"
+  fi
+  sudo -u "$SERVICE_USER" mkdir -p "$INSTALL_DIR/data/rclone"
+  echo "✅ $(rclone version | head -1), $(restic version | cut -d' ' -f1-2)"
+  exit 0
 fi
 
 if [ "${1:-}" = "browser" ]; then
@@ -1336,46 +1363,13 @@ if ask_yes "Connect your email (read, sort, draft; send only after you approve)?
 fi
 
 # --- Files + backup (rclone / restic) ---------------------------------------
+# The sign-in happens in the chat (a link for Google/Dropbox/OneDrive, Apple ID
+# + code for iCloud); here we only install the tools.
 echo ""
-if ask_yes "Connect a cloud drive (Google Drive, iCloud Drive, Dropbox, OneDrive…) for files and backups?"; then
-  sudo apt-get install -y -q rclone restic >/dev/null 2>&1 || echo "   ⚠️  Could not install rclone/restic via apt"
-  sudo -u "$SERVICE_USER" mkdir -p "$INSTALL_DIR/data/rclone"
-  echo "   Starting rclone's setup. Name the remote 'cloud'."
-  echo "   (iCloud Drive: choose 'iclouddrive'; it asks for your Apple ID and a 2FA code.)"
-  sudo -u "$SERVICE_USER" env RCLONE_CONFIG="$INSTALL_DIR/data/rclone/rclone.conf" rclone config || true
-  if sudo -u "$SERVICE_USER" env RCLONE_CONFIG="$INSTALL_DIR/data/rclone/rclone.conf" rclone listremotes 2>/dev/null | grep -q '^cloud:$'; then
-    EXTRA_LINES+=("RCLONE_REMOTE=cloud")
-    echo "   ✅ Drive connected"
-    echo ""
-    if ask_yes "Back up my memory, settings and files to that drive every night?"; then
-      echo ""
-      echo "   Backups are always encrypted — they contain your memory and messages."
-      echo "   [1] Generate a strong password for me   [2] I'll type my own"
-      read -rp "   Choose [1/2]: " BK
-      if [ "$BK" = "2" ]; then
-        read -rsp "   Backup password (16+ characters): " RESTIC_PASSWORD; echo ""
-        if [ ${#RESTIC_PASSWORD} -lt 16 ] || ! env_safe "$RESTIC_PASSWORD"; then echo "   ❌ Too short or unsupported characters"; exit 1; fi
-      else
-        RESTIC_PASSWORD="$(head -c 24 /dev/urandom | base64 | tr -d '/+=' | head -c 32)"
-        echo ""
-        echo "   ┌──────────────────────────────────────────────────────────┐"
-        echo "   │  Backup password: ${RESTIC_PASSWORD}       │"
-        echo "   └──────────────────────────────────────────────────────────┘"
-      fi
-      echo ""
-      echo "   ⚠️  STORE THIS PASSWORD NOW in your password manager."
-      echo "      This server keeps a copy so nightly backups can run, but if the"
-      echo "      server is lost, only your copy can unlock the backup."
-      read -rp "   Type 'stored' once you have saved it: " STORED
-      [ "$STORED" = "stored" ] || { echo "   ❌ Backup not set up (password not confirmed)"; RESTIC_PASSWORD=""; }
-      if [ -n "$RESTIC_PASSWORD" ]; then
-        EXTRA_LINES+=("BACKUP_REPO=rclone:cloud:cakeagent-backup" "RESTIC_PASSWORD=${RESTIC_PASSWORD}")
-        echo "   ✅ Nightly backup enabled (03:30)"
-      fi
-    fi
-  else
-    echo "   ⚠️  No remote named 'cloud' — skipped. Run setup again or ask me later."
-  fi
+if ask_yes "Connect a cloud drive (Google Drive, iCloud Drive/Photos, Dropbox, OneDrive, Nextcloud) for files and an encrypted nightly backup?"; then
+  "$BASH_BIN" "$0" cloudtools || echo "   ⚠️  Could not install the cloud tools — ask me later in the chat."
+  EXTRA_LINES+=("WANT_CLOUD=1")
+  echo "   ✅ I'll connect it with you in the chat."
 fi
 
 # --- Phone calls (Vapi) -----------------------------------------------------

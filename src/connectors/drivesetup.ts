@@ -1,0 +1,250 @@
+// Connecting a cloud drive from the chat with rclone's non-interactive config.
+//
+// OAuth providers (Google Drive, Dropbox, OneDrive): rclone's local login
+// helper runs on the server (127.0.0.1:53682). We give the owner the provider's
+// real consent link; after "Allow", their browser tries to open
+// http://127.0.0.1:53682/?state=…&code=… and shows an error page. The owner
+// copies that address and sends it through ask_secret; we replay only the
+// query to rclone's helper ourselves. Password providers (iCloud, WebDAV) take
+// the password from ask_secret and show an approval card naming the server.
+
+import { execFile, spawn } from 'node:child_process';
+import type { ChildProcess } from 'node:child_process';
+import { request } from 'node:http';
+import { mkdirSync } from 'node:fs';
+import { join } from 'node:path';
+import { tool } from '@anthropic-ai/claude-agent-sdk';
+import type { SdkMcpToolDefinition } from '@anthropic-ai/claude-agent-sdk';
+import * as z from 'zod';
+import { getSecret, setConfig } from '../secrets.js';
+import { vaultDelete } from '../vault.js';
+import { requestApproval } from '../approvals.js';
+import { logAudit } from '../store.js';
+import { validCaldavUrl } from './setup.js';
+import type { RunState } from '../types.js';
+
+export const REMOTE = 'cloud';
+const AUTH_PORT = 53682;
+const OAUTH_PROVIDERS = ['drive', 'dropbox', 'onedrive'] as const;
+const PROVIDERS = [...OAUTH_PROVIDERS, 'iclouddrive', 'webdav'] as const;
+type Provider = typeof PROVIDERS[number];
+const LABEL: Record<Provider, string> = {
+  drive: 'Google Drive', dropbox: 'Dropbox', onedrive: 'OneDrive', iclouddrive: 'iCloud', webdav: 'WebDAV / Nextcloud',
+};
+
+export interface RcloneQuestion { State: string; Option: null | { Name: string; Help?: string; DefaultStr?: string; Required?: boolean; IsPassword?: boolean; Examples?: Array<{ Value: string; Help: string }> }; Error: string }
+
+/** The JSON question rclone prints in --non-interactive mode (last object in stdout). */
+export function parseQuestion(stdout: string): RcloneQuestion | null {
+  const i = stdout.indexOf('{');
+  if (i < 0) return null;
+  try { return JSON.parse(stdout.slice(i)) as RcloneQuestion; } catch { return null; }
+}
+
+/** Questions answered with rclone's default (e.g. OneDrive "personal", first drive). */
+export function canAutoAnswer(q: RcloneQuestion): boolean {
+  const o = q.Option;
+  return !!o && !o.IsPassword && o.DefaultStr !== undefined && o.DefaultStr !== '' && !/2fa|code|password/i.test(o.Name);
+}
+
+/**
+ * The address the owner pasted after consenting. Only the query is kept and
+ * it must carry the state of the login we started: a pasted link can never
+ * make us request anything but rclone's own helper on loopback.
+ */
+export function callbackQuery(pasted: string, expectedState: string): string | null {
+  let u: URL;
+  try { u = new URL(pasted.trim()); } catch { return null; }
+  if (u.protocol !== 'http:' || !['127.0.0.1', 'localhost'].includes(u.hostname) || u.port !== String(AUTH_PORT)) return null;
+  if (u.searchParams.get('state') !== expectedState || !u.searchParams.get('code')) return null;
+  const q = new URLSearchParams();
+  for (const [k, v] of u.searchParams) if (/^[a-z_]{1,40}$/.test(k) && v.length < 4000) q.append(k, v);
+  return q.toString();
+}
+
+export function versionAtLeast(version: string, min: [number, number]): boolean {
+  const m = /v?(\d+)\.(\d+)/.exec(version);
+  if (!m) return false;
+  const [maj, minor] = [Number(m[1]), Number(m[2])];
+  return maj > min[0] || (maj === min[0] && minor >= min[1]);
+}
+
+function env(dataDir: string): NodeJS.ProcessEnv {
+  return { PATH: process.env.PATH, HOME: process.env.HOME, RCLONE_CONFIG: join(dataDir, 'rclone', 'rclone.conf') };
+}
+
+function run(dataDir: string, args: string[], input?: string, timeoutMs = 60_000): Promise<{ stdout: string; stderr: string }> {
+  return new Promise((resolve, reject) => {
+    const child = execFile('rclone', args, { env: env(dataDir), timeout: timeoutMs, maxBuffer: 2 * 1024 * 1024 }, (err, stdout, stderr) => {
+      if (err && !stdout.includes('{')) reject(new Error((stderr || err.message).replace(/\d{4}\/\d\d\/\d\d \d\d:\d\d:\d\d /g, '').trim().slice(-400)));
+      else resolve({ stdout, stderr });
+    });
+    if (input !== undefined) { child.stdin?.end(input); }
+  });
+}
+
+function loopbackGet(path: string): Promise<{ status: number; location: string | null }> {
+  return new Promise((resolve, reject) => {
+    const req = request({ host: '127.0.0.1', port: AUTH_PORT, path, method: 'GET', timeout: 15_000 }, res => {
+      res.resume();
+      resolve({ status: res.statusCode ?? 0, location: (res.headers.location as string | undefined) ?? null });
+    });
+    req.on('error', reject);
+    req.on('timeout', () => req.destroy(new Error('timeout')));
+    req.end();
+  });
+}
+
+interface PendingLogin { provider: Provider; child: ChildProcess; state: string; output: Promise<{ stdout: string; stderr: string }>; timer: NodeJS.Timeout }
+let pending: PendingLogin | null = null;
+let lastQuestion: { state: string; name: string } | null = null;
+
+function cancelPending(): void {
+  if (!pending) return;
+  clearTimeout(pending.timer);
+  pending.child.kill();
+  pending = null;
+}
+
+async function startOauth(dataDir: string, provider: Provider): Promise<string> {
+  cancelPending();
+  const child = spawn('rclone', ['config', 'create', REMOTE, provider, 'config_is_local=true', '--non-interactive'], { env: env(dataDir) });
+  let stdout = '', stderr = '';
+  child.stdout.on('data', d => { stdout += d; });
+  const output = new Promise<{ stdout: string; stderr: string }>(resolve => child.on('close', () => resolve({ stdout, stderr })));
+  const state = await new Promise<string>((resolve, reject) => {
+    const t = setTimeout(() => reject(new Error('rclone did not start its login helper')), 20_000);
+    child.stderr.on('data', d => {
+      stderr += d;
+      const m = /127\.0\.0\.1:53682\/auth\?state=([A-Za-z0-9_-]+)/.exec(stderr);
+      if (m) { clearTimeout(t); resolve(m[1]); }
+    });
+    child.on('close', () => { clearTimeout(t); reject(new Error(stderr.replace(/\d{4}\/\d\d\/\d\d \d\d:\d\d:\d\d /g, '').trim().slice(-300) || 'rclone exited')); });
+  });
+  pending = { provider, child, state, output, timer: setTimeout(cancelPending, 15 * 60_000) };
+  const r = await loopbackGet(`/auth?state=${state}`);
+  if (!r.location || !r.location.startsWith('https://')) throw new Error('rclone did not return a sign-in link');
+  return r.location;
+}
+
+/** Answer rclone's follow-up questions with defaults where safe; stop at one that needs the owner. */
+async function settle(dataDir: string, q: RcloneQuestion | null): Promise<RcloneQuestion | null> {
+  for (let i = 0; i < 10 && q && q.Option && canAutoAnswer(q); i++) {
+    const r = await run(dataDir, ['config', 'update', REMOTE, '--continue', '--state', q.State, '--result', q.Option.DefaultStr!, '--non-interactive']);
+    q = parseQuestion(r.stdout);
+  }
+  return q;
+}
+
+const clean = (s: string) => s.replace(/\d{4}\/\d\d\/\d\d \d\d:\d\d:\d\d /g, '').split('\n').filter(l => /error|failed/i.test(l)).slice(-2).join(' ').slice(0, 300);
+
+async function finishIfDone(dataDir: string, q: RcloneQuestion | null, provider: string, stderr = ''): Promise<string> {
+  if (!q) return `rclone did not finish: ${clean(stderr) || 'no answer'}. Start again.`;
+  if (q.Error) return `rclone: ${q.Error.slice(0, 300)}`;
+  if (q.Option) {
+    lastQuestion = { state: q.State, name: q.Option.Name };
+    const examples = q.Option.Examples?.slice(0, 8).map(e => `${e.Value} (${e.Help.split('\n')[0]})`).join('; ');
+    return `rclone asks "${q.Option.Name}": ${(q.Option.Help ?? '').split('\n').slice(0, 4).join(' ')}${examples ? ` Options: ${examples}` : ''}\n` +
+      'Ask the owner, then connect_drive action "answer" with value (a code they read out is fine in chat; never a password).';
+  }
+  lastQuestion = null;
+  try {
+    await run(dataDir, ['lsjson', '--max-depth', '1', '--', `${REMOTE}:`], undefined, 120_000);
+  } catch (err) {
+    return `Connected, but listing the drive failed: ${(err as Error).message}`;
+  }
+  setConfig('RCLONE_REMOTE', REMOTE);
+  for (const n of ['secret.oauth_reply', 'secret.drive_password']) { try { vaultDelete(n); } catch { /* ignore */ } }
+  logAudit('connect_drive', provider);
+  return 'Cloud drive connected and tested. Receipts are copied to it, and backups can use it (offer setup_backup if not set up).';
+}
+
+export function driveSetupTools(state: RunState, dataDir: string): Array<SdkMcpToolDefinition<any>> { // eslint-disable-line @typescript-eslint/no-explicit-any
+  const text = (t: string) => ({ content: [{ type: 'text' as const, text: t }] });
+  return [
+    tool(
+      'connect_drive',
+      'Connect the owner\'s cloud drive (one at a time). action "start" with provider: drive (Google), dropbox, onedrive → returns a sign-in link for the owner; ' +
+      'after they allow access their browser shows an error page — they copy that page\'s address; collect it with ask_secret name "oauth_reply", then action "finish". ' +
+      'iclouddrive (service "drive" or "photos"; needs apple_id and ask_secret "drive_password"; Apple then sends a code → action "answer"). ' +
+      'webdav (url, user, vendor nextcloud/owncloud/other; ask_secret "drive_password"). If rclone is missing or too old, run server_job "cloudtools" first.',
+      {
+        action: z.enum(['start', 'finish', 'answer', 'cancel']),
+        provider: z.enum(PROVIDERS).optional(),
+        apple_id: z.string().regex(/^[^\s@]+@[^\s@]+$/).max(200).optional(),
+        service: z.enum(['drive', 'photos']).optional(),
+        url: z.string().max(500).optional(),
+        user: z.string().regex(/^[^\s\x00-\x1f]+$/).max(200).optional(),
+        vendor: z.enum(['nextcloud', 'owncloud', 'other']).optional(),
+        value: z.string().regex(/^[^\x00-\x1f]*$/).max(200).optional().describe('Answer to rclone\'s question (action "answer")'),
+      },
+      async (a) => {
+        if (state.currentGroupFolder !== 'main') return text('Only available in the main chat.');
+        mkdirSync(join(dataDir, 'rclone'), { recursive: true, mode: 0o700 });
+        try {
+          switch (a.action) {
+            case 'cancel':
+              cancelPending(); lastQuestion = null;
+              return text('Cancelled.');
+            case 'start': {
+              if (!a.provider) return text('Which provider?');
+              const v = await run(dataDir, ['version']).then(r => r.stdout.split('\n')[0], () => '');
+              if (!v) return text('rclone is not installed: run server_job "cloudtools" first (the owner confirms).');
+              if (a.provider === 'iclouddrive' && !versionAtLeast(v, [1, 69])) return text(`iCloud needs rclone 1.69+ (installed: ${v}). Run server_job "cloudtools" first.`);
+              await run(dataDir, ['config', 'delete', REMOTE]).catch(() => {});
+              if ((OAUTH_PROVIDERS as readonly string[]).includes(a.provider)) {
+                const link = await startOauth(dataDir, a.provider);
+                return text(`Send the owner this sign-in link for ${LABEL[a.provider]}:\n${link}\n` +
+                  'Tell them: open it, allow access; the browser then shows an error page ("cannot connect") — that is expected. ' +
+                  'Copy that page\'s address. Then ask_secret name "oauth_reply" (label "the address of that error page") and call action "finish". The link works for 15 minutes.');
+              }
+              const pass = getSecret('drive_password');
+              if (!pass) return text('First ask_secret name "drive_password" (for iCloud: the Apple ID password; for WebDAV: an app password if the server offers one).');
+              const params: string[] = [];
+              let where = '';
+              if (a.provider === 'iclouddrive') {
+                if (!a.apple_id) return text('Need apple_id.');
+                params.push(`apple_id=${a.apple_id}`, `service=${a.service ?? 'drive'}`);
+                where = `Apple (${a.apple_id}, iCloud ${a.service === 'photos' ? 'Photos' : 'Drive'})`;
+              } else {
+                if (!a.url || !validCaldavUrl(a.url) || !a.user) return text('Need an https url of a public server and user.');
+                params.push(`url=${a.url}`, `vendor=${a.vendor ?? 'other'}`, `user=${a.user}`);
+                where = new URL(a.url).hostname;
+              }
+              const ok = await requestApproval({
+                title: `☁️ Connect ${LABEL[a.provider]}`,
+                detail: `Your password is sent only to ${where}.`,
+                reason: 'For receipts, files and backups.',
+              }, state);
+              if (ok !== 'approved') return text('Not approved. Nothing saved.');
+              const obscured = (await run(dataDir, ['obscure', '-'], pass)).stdout.trim();
+              const key = a.provider === 'iclouddrive' ? 'password' : 'pass';
+              const r = await run(dataDir, ['config', 'create', REMOTE, a.provider, ...params, `${key}=${obscured}`, '--non-interactive'], undefined, 120_000);
+              return text(await finishIfDone(dataDir, await settle(dataDir, parseQuestion(r.stdout)), a.provider));
+            }
+            case 'finish': {
+              if (!pending) return text('No sign-in is waiting. Start again.');
+              const pasted = getSecret('oauth_reply');
+              try { vaultDelete('secret.oauth_reply'); } catch { /* ignore */ }
+              if (!pasted) return text('No address yet: ask_secret name "oauth_reply" first.');
+              const query = callbackQuery(pasted, pending.state);
+              if (!query) return text('That is not the address of the error page from this sign-in (it starts with http://127.0.0.1:53682/?state=…). Ask again.');
+              const p = pending;
+              await loopbackGet(`/?${query}`);
+              const out = await Promise.race([p.output, new Promise<{ stdout: string; stderr: string }>(r => setTimeout(() => r({ stdout: '', stderr: 'timed out' }), 60_000))]);
+              clearTimeout(p.timer); pending = null;
+              return text(await finishIfDone(dataDir, await settle(dataDir, parseQuestion(out.stdout)), p.provider, out.stderr));
+            }
+            case 'answer': {
+              if (!lastQuestion || a.value === undefined) return text('Nothing to answer.');
+              const r = await run(dataDir, ['config', 'update', REMOTE, '--continue', '--state', lastQuestion.state, '--result', a.value, '--non-interactive'], undefined, 120_000);
+              return text(await finishIfDone(dataDir, await settle(dataDir, parseQuestion(r.stdout)), 'answer'));
+            }
+          }
+        } catch (err) {
+          return text(`Could not connect: ${(err as Error).message.slice(0, 400)}`);
+        }
+      },
+    ),
+  ];
+}

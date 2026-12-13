@@ -16,7 +16,7 @@ import { requestApproval } from './approvals.js';
 import { log } from './logger.js';
 import type { RunState } from './types.js';
 
-export const JOBS = ['update', 'browser', 'privsep'] as const;
+export const JOBS = ['update', 'browser', 'privsep', 'cloudtools'] as const;
 export type JobName = typeof JOBS[number];
 
 export const JOB_UNIT = '/etc/systemd/system/cakeagent-job@.service';
@@ -74,6 +74,7 @@ const DONE_TEXT: Record<JobName, [ok: string, failed: string]> = {
   update: ['✅ Update finished — I am running the new version.', '❌ The update did not go through; the previous version is running.'],
   browser: ['✅ The browser is set up. I can now open websites for you.', '❌ Setting up the browser failed.'],
   privsep: ['✅ Privilege split is on. My shell now runs as a separate, more limited user.', '❌ Turning on the privilege split failed.'],
+  cloudtools: ['✅ Cloud tools are installed. We can connect your cloud drive now.', '❌ Installing the cloud tools failed.'],
 };
 
 /**
@@ -115,6 +116,7 @@ const JOB_CARD: Record<JobName, { title: string; detail: string }> = {
   update: { title: '⬆️ Update CakeAgent', detail: 'Installs the newest release (verified), runs the tests, restarts. Rolls back if anything fails.' },
   browser: { title: '🌐 Set up the browser', detail: 'Installs Podman and builds the isolated browser container (a few minutes, ~500 MB).' },
   privsep: { title: '🔒 Turn on the privilege split', detail: 'My shell runs as a second, limited user that cannot read my keys or database. I restart; conversations start fresh, memory is kept.' },
+  cloudtools: { title: '☁️ Install cloud tools', detail: 'Installs rclone (official release, checksum-verified) and restic, for your cloud drive and backups.' },
 };
 
 export function jobTools(state: RunState, chatId: string, send: (chatId: string, text: string) => Promise<void>): Array<SdkMcpToolDefinition<any>> { // eslint-disable-line @typescript-eslint/no-explicit-any
@@ -123,7 +125,8 @@ export function jobTools(state: RunState, chatId: string, send: (chatId: string,
     tool(
       'server_job',
       'Run an admin job on the server that needs root, when the owner asks: "update" (newest release incl. installer), ' +
-      '"browser" (set up the isolated browser), "privsep" (privilege split, more isolation). The owner confirms with a button. ' +
+      '"browser" (set up the isolated browser), "privsep" (privilege split, more isolation), "cloudtools" (rclone + restic, needed before connect_drive/backup). ' +
+      'The owner confirms with a button. ' +
       'The result is reported in the chat automatically, also after a restart.',
       { job: z.enum(JOBS) },
       async (a) => {

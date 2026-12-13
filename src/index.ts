@@ -12,6 +12,7 @@ import type { Lane, RateLimitInfo, UsageAlert } from './usage.js';
 import { safeUpdate, savePendingUpdate, takePendingUpdate, writeHealthMarker } from './update.js';
 import { jobTools, jobsAvailable, pendingJob, startJob, watchPendingJob } from './jobs.js';
 import { connectionTools } from './connectors/setup.js';
+import { driveSetupTools } from './connectors/drivesetup.js';
 import { backupConfigured, backupDue, backupReport, backupRunning, lastBackup, runBackup } from './backup.js';
 import { initApprovals, resolveApproval, rejectAllApprovals, approvalTools } from './approvals.js';
 import { browserTools, stopBrowser } from './browser.js';
@@ -499,6 +500,7 @@ if (isFreshInstall && !store.getKv('intro_done')) {
     store.saveMessage({
       id: `intro_${Date.now()}`, chatId: config.telegramChatId, senderId: 'system', senderName: 'System',
       text: '[First start] Introduce yourself warmly and briefly (follow "First Run" in your instructions).' +
+        (process.env.WANT_CLOUD === '1' ? ' The owner chose a cloud drive and backup during setup: after the intro, offer to connect it now ("Cloud drive and backup" in your instructions).' : '') +
         (process.env.WANT_CALLS === '1' ? ' The owner chose phone calls during setup: after the intro, offer to set them up now ("Phone call setup" in your instructions).' : ''),
       timestamp: Date.now(), isGroup: false,
     });
@@ -943,6 +945,7 @@ function featureTools(state: RunState) {
     ...secretTools(state, config.telegramChatId),
     ...jobTools(state, config.telegramChatId, (chatId, t) => telegram.send(chatId, t)),
     ...connectionTools(state, () => restartWatchers()),
+    ...driveSetupTools(state, config.dataDir),
     ...personaTools(state, config.dataDir, {
       setName: (name) => telegram.setName(name),
       setPhoto: (png) => telegram.setProfilePhoto(png),
