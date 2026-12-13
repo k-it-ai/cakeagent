@@ -15,7 +15,10 @@ if [ "${1:-}" != "update" ] && [ "${1:-}" != "uninstall" ] && \
   exec </dev/tty
 fi
 
-if [ "$(id -u)" -ne 0 ]; then
+# CAKEAGENT_HELPER_SELFTEST=1 lets the test suite exercise the argument
+# checks without root. It only relaxes this check for non-root callers, who
+# cannot do anything privileged anyway (sudoers does not keep the variable).
+if [ "$(id -u)" -ne 0 ] && [ "${CAKEAGENT_HELPER_SELFTEST:-}" != "1" ]; then
   echo "This script must run as root (use: sudo bash setup.sh)." >&2
   exit 1
 fi
@@ -449,11 +452,25 @@ if [ "${1:-}" = "systemctl" ]; then
   shift
   VERB="${1:-}"
   UNIT="${2:-}"
+  if [ $# -gt 2 ]; then
+    echo "Denied: systemctl takes one verb and at most one unit" >&2
+    exit 1
+  fi
+  # Unit names only: a path (`systemctl enable /opt/.../x.service`) would load
+  # an agent-written unit and run its ExecStart as root.
+  if [ -n "$UNIT" ] && ! [[ "$UNIT" =~ ^[A-Za-z0-9][A-Za-z0-9@._:-]{0,127}$ ]]; then
+    echo "Denied: invalid unit name: $UNIT" >&2
+    exit 1
+  fi
+  if [ -z "$UNIT" ] && [ "$VERB" != "daemon-reload" ] && [ "$VERB" != "list-units" ] && [ "$VERB" != "list-unit-files" ]; then
+    echo "Denied: systemctl $VERB needs a unit name" >&2
+    exit 1
+  fi
 
   # Always allow these read-only verbs
   case "$VERB" in
     status|is-active|is-enabled|is-failed|list-units|list-unit-files|daemon-reload)
-      systemctl "$VERB" "$UNIT"
+      if [ -n "$UNIT" ]; then systemctl --no-pager "$VERB" "$UNIT"; else systemctl --no-pager "$VERB"; fi
       exit $?
       ;;
   esac
@@ -492,47 +509,60 @@ if [ "${1:-}" = "systemctl" ]; then
 fi
 
 # --- apt: safe package management wrapper ---
-# Allows install, update, upgrade. Blocks remove/purge of critical packages.
+# Allows install, update, upgrade, search. Blocks remove/purge of critical packages.
+# Every argument must be a plain package name or one of a few harmless flags:
+# apt options such as `-o APT::Update::Pre-Invoke::=<cmd>` and local `.deb`
+# paths (whose maintainer scripts run as root) would otherwise turn this
+# wrapper into a root shell.
+apt_pkg_ok() {
+  [[ "$1" =~ ^[a-z0-9][a-z0-9+.-]*(:[a-z0-9-]+)?(=[A-Za-z0-9.+:~-]+)?$ ]]
+}
+apt_critical() {
+  case "$1" in
+    *cakeagent*|*sshd*|*openssh-server*|*sudo*|*systemd*|*libc6*|*grub*|*kernel*|*linux-image*) return 0 ;;
+  esac
+  return 1
+}
 if [ "${1:-}" = "apt" ] || [ "${1:-}" = "apt-get" ]; then
   shift
   VERB="${1:-}"
-
-  # Allow read-only verbs
+  [ $# -gt 0 ] && shift
+  PKGS=()
+  for arg in "$@"; do
+    case "$arg" in
+      -y|--yes|-q|--quiet|--no-install-recommends|--only-upgrade) continue ;;
+      -*) echo "Denied: apt option not allowed: $arg" >&2; exit 1 ;;
+    esac
+    if [ "$VERB" = "search" ]; then
+      [[ "$arg" =~ ^[A-Za-z0-9.+_-]{1,64}$ ]] || { echo "Denied: invalid search term: $arg" >&2; exit 1; }
+    elif ! apt_pkg_ok "$arg"; then
+      echo "Denied: not a plain package name: $arg" >&2
+      exit 1
+    fi
+    PKGS+=("$arg")
+  done
   case "$VERB" in
-    update|list|search|show|policy|autoclean|autoremove)
-      apt "$VERB" "$@"
+    update|autoclean)
+      [ ${#PKGS[@]} -eq 0 ] || { echo "Denied: apt $VERB takes no arguments" >&2; exit 1; }
+      DEBIAN_FRONTEND=noninteractive apt-get "$VERB" -q
       exit $?
       ;;
-  esac
-
-  # Allow install/upgrade with package validation
-  case "$VERB" in
-    install|upgrade|full-upgrade|dist-upgrade)
-      shift
-      for pkg in "$@"; do
-        # Block removal of critical packages via install of conflicting packages
-        case "$pkg" in
-          *cakeagent*|*sshd*|*openssh-server*|*sudo*|*systemd*|*libc6*|*grub*|*kernel*|*linux-image*)
-            echo "Denied: installing/upgrading critical package: $pkg" >&2
-            exit 1
-            ;;
-        esac
-      done
-      DEBIAN_FRONTEND=noninteractive apt "$VERB" -y "$@"
+    list|search|show|policy)
+      apt "$VERB" "${PKGS[@]}"
       exit $?
       ;;
-    remove|purge|autoremove)
-      # Block removal of critical packages
-      shift
-      for pkg in "$@"; do
-        case "$pkg" in
-          *cakeagent*|*sshd*|*openssh-server*|*sudo*|*systemd*|*libc6*|*grub*|*kernel*|*linux-image*)
-            echo "Denied: removing critical package: $pkg" >&2
-            exit 1
-            ;;
-        esac
+    install|upgrade|full-upgrade|dist-upgrade|remove|purge|autoremove)
+      for pkg in "${PKGS[@]}"; do
+        if apt_critical "$pkg"; then
+          echo "Denied: critical package: $pkg" >&2
+          exit 1
+        fi
       done
-      DEBIAN_FRONTEND=noninteractive apt "$VERB" -y "$@"
+      if [ "$VERB" = "install" ] && [ ${#PKGS[@]} -eq 0 ]; then
+        echo "Denied: apt install needs at least one package" >&2
+        exit 1
+      fi
+      DEBIAN_FRONTEND=noninteractive apt-get "$VERB" -y "${PKGS[@]}"
       exit $?
       ;;
     *)
@@ -546,6 +576,14 @@ fi
 # Allows rule/chain/set add/delete/list. Blocks flush/delete table.
 if [ "${1:-}" = "nft" ]; then
   shift
+  for arg in "$@"; do
+    case "$arg" in
+      -f|--file|--file=*|-f*|-I|--includepath|--includepath=*|-I*|include)
+        echo "Denied: nft $arg (loading files is not allowed; add rules one by one or use install-config for /etc/nftables.d/)" >&2
+        exit 1
+        ;;
+    esac
+  done
   # Check for destructive operations
   for arg in "$@"; do
     case "$arg" in
@@ -579,8 +617,12 @@ if [ "${1:-}" = "iptables" ] || [ "${1:-}" = "ip6tables" ]; then
   shift
   for arg in "$@"; do
     case "$arg" in
-      -F|-X|-Z)
+      -F|-X|-Z|--flush|--delete-chain|--zero)
         echo "Denied: $CMD $arg (flush/delete/zero not allowed)" >&2
+        exit 1
+        ;;
+      --modprobe|--modprobe=*|-M)
+        echo "Denied: $CMD $arg (runs a program as root)" >&2
         exit 1
         ;;
       -P)
@@ -619,11 +661,12 @@ fi
 if [ "${1:-}" = "ufw" ]; then
   shift
   VERB="${1:-}"
+  [ $# -gt 0 ] && shift
   # Handle multi-word verbs first
-  case "$VERB $2" in
-    "status verbose"|"status numbered"|"app list"|"app info"|"app update")
+  case "$VERB ${1:-}" in
+    "status verbose"|"status numbered"|"app list"|"app info")
       # Read-only - allow
-      ufw "$VERB" "$2" "$3"
+      ufw "$VERB" "$@"
       exit $?
       ;;
   esac
@@ -644,16 +687,11 @@ if [ "${1:-}" = "ufw" ]; then
           exit 1
         fi
       done
-      # Check for "default allow"
-      if [ "$VERB" = "default" ] && [ "${2:-}" = "allow" ]; then
-        echo "Denied: ufw default allow not allowed" >&2
-        exit 1
-      fi
       ufw "$VERB" "$@"
       exit $?
       ;;
     default)
-      if [ "${2:-}" = "allow" ]; then
+      if [ "${1:-}" = "allow" ]; then
         echo "Denied: ufw default allow not allowed" >&2
         exit 1
       fi
@@ -673,7 +711,8 @@ if [ "${1:-}" = "firewall-cmd" ]; then
   shift
   for arg in "$@"; do
     case "$arg" in
-      --panic-on|--remove-service=ssh|--remove-port=22*|--set-default-zone=trusted)
+      --panic-on|--remove-service=ssh|--remove-port=22*|--set-default-zone=trusted|\
+      --direct|--passthrough*|--*from-file*|--path-*|*modprobe*)
         echo "Denied: firewall-cmd $arg" >&2
         exit 1
         ;;
@@ -688,20 +727,38 @@ fi
 if [ "${1:-}" = "fail2ban-client" ]; then
   shift
   VERB="${1:-}"
+  [ $# -gt 0 ] && shift
   case "$VERB" in
     stop)
       echo "Denied: fail2ban-client stop not allowed" >&2
       exit 1
       ;;
     unban)
-      if [ "${2:-}" = "--all" ]; then
+      if [ "${1:-}" = "--all" ]; then
         echo "Denied: fail2ban-client unban --all not allowed" >&2
         exit 1
       fi
       fail2ban-client "$VERB" "$@"
       exit $?
       ;;
-    status|set|get|reload)
+    set)
+      # Only ban/unban/ignore-list changes. `set <jail> action ... actionban <cmd>`
+      # and friends define commands fail2ban later runs as root.
+      case "${2:-}" in
+        banip|unbanip|addignoreip|delignoreip) ;;
+        *) echo "Denied: fail2ban-client set ${2:-} (only banip/unbanip/addignoreip/delignoreip)" >&2; exit 1 ;;
+      esac
+      if [ $# -ne 3 ] || ! [[ "$3" =~ ^[0-9A-Fa-f:.]+(/[0-9]{1,3})?$ ]] || ! [[ "$1" =~ ^[A-Za-z0-9_-]+$ ]]; then
+        echo "Denied: usage: fail2ban-client set <jail> banip|unbanip|addignoreip|delignoreip <ip>" >&2
+        exit 1
+      fi
+      fail2ban-client set "$@"
+      exit $?
+      ;;
+    status|get|reload)
+      for arg in "$@"; do
+        [[ "$arg" =~ ^[A-Za-z0-9_.:-]+$ ]] || { echo "Denied: invalid argument: $arg" >&2; exit 1; }
+      done
       fail2ban-client "$VERB" "$@"
       exit $?
       ;;
