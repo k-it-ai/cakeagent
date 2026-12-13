@@ -5,6 +5,8 @@ import { resolve } from 'node:path';
 import { isPathInside } from './security.js';
 import type { AgentRunParams, CakeSettings } from './types.js';
 import { log } from './logger.js';
+import { detectProvider, providerEnv, providerModelId } from './provider.js';
+import type { RateLimitInfo } from './usage.js';
 
 const MCP_JSON_PATH = resolve('.mcp.json');
 
@@ -27,6 +29,7 @@ function childEnv(): Record<string, string | undefined> {
       out[key] = value;
     }
   }
+  Object.assign(out, providerEnv(detectProvider()));
   out.CLAUDE_AGENT_SDK_CLIENT_APP = 'cakeagent';
   // Claude Code otherwise preserves `cd` inside the project between Bash
   // calls. Our hooks resolve relative paths against the group directory, so a
@@ -43,6 +46,26 @@ interface AgentDeps {
   // Optional allowlist for constrained maintenance runs. The hook layer also
   // enforces this via RunState.allowedTools.
   allowedTools?: string[];
+  // Usage reporting: the final result's running totals, and subscription
+  // rate-limit updates as Claude Code emits them.
+  onResult?: (r: RunUsage) => void;
+  onRateLimit?: (info: RateLimitInfo) => void;
+  // Aborted by /stop. The run ends with StoppedError.
+  signal?: AbortSignal;
+  // Time spent waiting for the owner's approval does not count against the
+  // run's timeout.
+  heldMs?: () => number;
+}
+
+export class StoppedError extends Error {
+  constructor() { super('Stopped by the owner'); this.name = 'StoppedError'; }
+}
+
+export interface RunUsage {
+  sessionId: string;
+  totalCostUsd: number;
+  inputTokens: number;
+  outputTokens: number;
 }
 
 export async function runAgent(
@@ -83,7 +106,16 @@ export async function runAgent(
   let timedOut = false;
 
   const controller = new AbortController();
-  const timeout = setTimeout(() => { timedOut = true; controller.abort(); }, deps.settings.agentTimeoutMs);
+  const started = Date.now();
+  // Check the deadline periodically instead of a single timer, so time spent
+  // waiting on an approval card can be excluded.
+  const timeout = setInterval(() => {
+    const held = deps.heldMs?.() ?? 0;
+    if (Date.now() - started - held > deps.settings.agentTimeoutMs) { timedOut = true; controller.abort(); }
+  }, 1000);
+  const onStop = () => controller.abort();
+  if (deps.signal?.aborted) throw new StoppedError();
+  deps.signal?.addEventListener('abort', onStop, { once: true });
 
   try {
     for await (const message of query({
@@ -91,7 +123,7 @@ export async function runAgent(
       options: {
         cwd: groupPath,
         resume: params.sessionId || undefined,
-        model: deps.settings.model || undefined,
+        model: deps.settings.model ? providerModelId(deps.settings.model, detectProvider()) : undefined,
         thinking: deps.settings.thinkingLevel === 'off'
           ? { type: 'disabled' as const }
           : { type: 'adaptive' as const },
@@ -133,7 +165,16 @@ export async function runAgent(
       // Fields are verified against sdk.d.ts: SDKSystemMessage, SDKAssistantMessage, SDKResultSuccess/Error.
       const msg = message as { type: string; subtype?: string; session_id?: string;
         message?: { content?: Array<{ type: string; text?: string }> };
-        result?: string; errors?: string[] };
+        result?: string; errors?: string[];
+        total_cost_usd?: number;
+        modelUsage?: Record<string, { inputTokens?: number; outputTokens?: number; cacheReadInputTokens?: number; cacheCreationInputTokens?: number }>;
+        rate_limit_info?: RateLimitInfo };
+
+      if (msg.type === 'rate_limit_event' && msg.rate_limit_info && deps.onRateLimit) {
+        try { deps.onRateLimit(msg.rate_limit_info); } catch (err) {
+          log.warn({ context: 'usage', err: (err as Error).message }, 'Rate-limit handler failed');
+        }
+      }
 
       if (msg.type === 'system' && msg.subtype === 'init') {
         sessionId = msg.session_id ?? sessionId;
@@ -152,6 +193,18 @@ export async function runAgent(
       }
 
       if (msg.type === 'result') {
+        if (deps.onResult && typeof msg.total_cost_usd === 'number') {
+          let inputTokens = 0, outputTokens = 0;
+          for (const u of Object.values(msg.modelUsage ?? {})) {
+            inputTokens += (u.inputTokens ?? 0) + (u.cacheReadInputTokens ?? 0) + (u.cacheCreationInputTokens ?? 0);
+            outputTokens += u.outputTokens ?? 0;
+          }
+          try {
+            deps.onResult({ sessionId: msg.session_id ?? sessionId, totalCostUsd: msg.total_cost_usd, inputTokens, outputTokens });
+          } catch (err) {
+            log.warn({ context: 'usage', err: (err as Error).message }, 'Usage handler failed');
+          }
+        }
         if (msg.subtype === 'success') {
           result = msg.result ?? '';
         } else {
@@ -163,13 +216,17 @@ export async function runAgent(
     // If streaming/delivery failed (or any consumer error escaped), make sure
     // the SDK subprocess is torn down rather than left running unsupervised.
     controller.abort();
+    if (deps.signal?.aborted) throw new StoppedError();
     if (timedOut) {
       throw new Error(`Agent timed out after ${Math.round(deps.settings.agentTimeoutMs / 1000)}s`);
     }
     throw err;
   } finally {
-    clearTimeout(timeout);
+    clearInterval(timeout);
+    deps.signal?.removeEventListener('abort', onStop);
   }
+  // The SDK may end quietly after an abort instead of throwing.
+  if (deps.signal?.aborted) throw new StoppedError();
 
   return { sessionId, result };
 }

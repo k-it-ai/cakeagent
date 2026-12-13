@@ -176,6 +176,9 @@ export function initDb(dir: string): void {
 let ftsAvailable = false;
 export function hasFts(): boolean { return ftsAvailable; }
 
+/** Shared connection for feature modules that own their own tables. */
+export function getDb(): Database.Database { return db; }
+
 // --- Messages ---
 
 export function saveMessage(msg: IncomingMessage, content?: string): void {

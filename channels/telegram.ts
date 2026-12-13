@@ -1,4 +1,4 @@
-import type { Channel, TelegramUpdate, BotCommand, CakeSettings } from '../src/types.js';
+import type { Channel, TelegramUpdate, BotCommand, CakeSettings, Button, SendOptions } from '../src/types.js';
 import { closeSync, constants, fstatSync, openSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { log } from '../src/logger.js';
@@ -164,6 +164,16 @@ function markdownToHtml(text: string): string {
   return out;
 }
 
+function buildButtons(rows: Button[][]): any {
+  return {
+    inline_keyboard: rows.map(row => row.map(b => ({
+      text: b.text.slice(0, 64),
+      // Telegram rejects callback_data over 64 bytes.
+      callback_data: Buffer.byteLength(b.data, 'utf-8') <= 64 ? b.data : b.data.slice(0, 32),
+    }))),
+  };
+}
+
 function buildSettingsKeyboard(settings: CakeSettings): any {
   const btn = (label: string, data: string) => ({ text: label, callback_data: data });
   const mark = (active: boolean, label: string) => active ? `${label} ✓` : label;
@@ -173,9 +183,9 @@ function buildSettingsKeyboard(settings: CakeSettings): any {
   return {
     inline_keyboard: [
       [
-        btn(mark(isModel('haiku'), 'Haiku'), 'model:claude-haiku-4-5-20251001'),
-        btn(mark(isModel('sonnet'), 'Sonnet'), 'model:claude-sonnet-4-6'),
-        btn(mark(isModel('opus'), 'Opus'), 'model:claude-opus-4-6'),
+        btn(mark(isModel('haiku'), 'Haiku'), 'model:claude-haiku-5-5'),
+        btn(mark(isModel('sonnet'), 'Sonnet'), 'model:claude-sonnet-5-5'),
+        btn(mark(isModel('opus'), 'Opus'), 'model:claude-opus-5-5'),
       ],
       [
         btn(mark(isThink('off'), 'Think: Off'), 'thinking:off'),
@@ -287,8 +297,9 @@ export function createTelegramChannel(
       }
     },
 
-    async send(chatId: string, text: string): Promise<void> {
+    async send(chatId: string, text: string, opts?: SendOptions): Promise<void> {
       if (!text) return;
+      const silent = opts?.silent ? { disable_notification: true } : {};
       for (const chunk of chunkText(text)) {
         const html = markdownToHtml(chunk);
         try {
@@ -296,11 +307,12 @@ export function createTelegramChannel(
             chat_id: chatId,
             text: html,
             parse_mode: 'HTML',
+            ...silent,
           });
         } catch (htmlErr) {
           // Fall back to plain text for malformed HTML / unsupported markup.
           try {
-            await tg(token, 'sendMessage', { chat_id: chatId, text: chunk });
+            await tg(token, 'sendMessage', { chat_id: chatId, text: chunk, ...silent });
           } catch (plainErr) {
             log.error({ context: 'telegram', err: (plainErr as Error).message }, 'Send failed');
             throw new Error(`Telegram send failed: ${(plainErr as Error).message}`);
@@ -413,6 +425,43 @@ export function createTelegramChannel(
     async answerCallback(callbackId: string, text?: string): Promise<void> {
       await tg(token, 'answerCallbackQuery', { callback_query_id: callbackId, text })
         .catch(err => log.error({ context: 'telegram', err: err.message }, 'answerCallback failed'));
+    },
+
+    async sendButtons(chatId: string, text: string, buttons: Button[][], opts?: SendOptions): Promise<number> {
+      const body = {
+        chat_id: chatId,
+        text: markdownToHtml(text.slice(0, 3800)),
+        parse_mode: 'HTML',
+        reply_markup: buildButtons(buttons),
+        ...(opts?.silent ? { disable_notification: true } : {}),
+      };
+      try {
+        const result = await tg(token, 'sendMessage', body);
+        return result.message_id;
+      } catch {
+        const result = await tg(token, 'sendMessage', { ...body, text: text.slice(0, 3800), parse_mode: undefined });
+        return result.message_id;
+      }
+    },
+
+    async editMessage(chatId: string, messageId: number, text: string, buttons?: Button[][]): Promise<void> {
+      await tg(token, 'editMessageText', {
+        chat_id: chatId,
+        message_id: messageId,
+        text: markdownToHtml(text.slice(0, 3800)),
+        parse_mode: 'HTML',
+        reply_markup: buttons ? buildButtons(buttons) : { inline_keyboard: [] },
+      }).catch(err => log.warn({ context: 'telegram', err: (err as Error).message }, 'editMessage failed'));
+    },
+
+    async setProfilePhoto(pngPath: string): Promise<void> {
+      // Bot API 9.x: setMyProfilePhoto takes an InputProfilePhoto. Static
+      // photos are uploaded as an attachment referenced by attach://name.
+      const data = readFileSync(pngPath);
+      const form = new FormData();
+      form.set('photo', JSON.stringify({ type: 'static', photo: 'attach://avatar' }));
+      form.set('avatar', new Blob([new Uint8Array(data)], { type: 'image/png' }), 'avatar.png');
+      await tgForm(token, 'setMyProfilePhoto', form);
     },
 
     async setCommands(commands: BotCommand[]): Promise<void> {

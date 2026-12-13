@@ -1,7 +1,14 @@
 import * as store from './store.js';
 import { createTools, isAllowedOutboundFile, cleanupExpiredMcpInstalls } from './tools.js';
 import { createHooks } from './hooks.js';
-import { runAgent } from './agent.js';
+import { runAgent, StoppedError } from './agent.js';
+import type { RunUsage } from './agent.js';
+import { detectProvider } from './provider.js';
+import {
+  recordRun, recordRateLimit, checkBudget, alertText, resetMs, usageReport,
+  getPause, setPause, clearPause,
+} from './usage.js';
+import type { Lane, RateLimitInfo, UsageAlert } from './usage.js';
 import { initVoice, transcribeAudio, synthesizeSpeech, checkVoiceDeps, edgeTtsPath } from './voice.js';
 import { createTelegramChannel, acquireTelegramLock } from '../channels/telegram.js';
 import { log, redactForLog } from './logger.js';
@@ -253,6 +260,10 @@ function refreshBotCommands(force = false) {
 
   const commands = [
     { command: 'status', description: 'Show bot status' },
+    { command: 'usage', description: 'Usage and limits' },
+    { command: 'stop', description: 'Stop what I am doing right now' },
+    { command: 'pause', description: 'Pause background tasks' },
+    { command: 'resume', description: 'Resume background tasks' },
     { command: 'settings', description: 'Open settings menu' },
     { command: 'skills', description: 'Installed skills' },
     { command: 'reset', description: 'Reset conversation session' },
@@ -439,7 +450,9 @@ const startTime = Date.now();
 log.info({ context: "startup", model: settings.model, mainChat: config.telegramChatId }, "CakeAgent started");
 
 const COMMANDS_HELP =
-  '/status — Bot status\n/settings — Settings menu\n/skills — Installed skills\n' +
+  '/status — Bot status\n/usage — Usage and limits\n' +
+  '/stop — Stop what I am doing right now\n/pause — Pause background tasks · /resume — Resume them\n' +
+  '/settings — Settings menu\n/skills — Installed skills\n' +
   '/reset — Reset session\n/update — Pull latest code and restart\n/restart — Restart bot\n' +
   '/help — This message\n\nEverything else goes to the agent.';
 
@@ -623,7 +636,7 @@ async function handleChatCommand(cmd: string, chatId: string): Promise<boolean> 
   // Global/privileged controls are restricted to the owner's main chat. Group
   // members must not be able to change the model, restart/update the service,
   // or manage global integrations through a group conversation.
-  if ((command === 'settings' || command === 'update' || command === 'restart') && groupFolder !== 'main') {
+  if (['settings', 'update', 'restart', 'usage', 'stop', 'pause', 'resume'].includes(command) && groupFolder !== 'main') {
     await telegram.send(chatId, `/${command} is only available in the main chat.`);
     return true;
   }
@@ -661,6 +674,26 @@ async function handleChatCommand(cmd: string, chatId: string): Promise<boolean> 
         `Voice in: ${s.voiceReceive ? 'on' : 'off'} | out: ${s.voiceSend ? 'on' : 'off'}\n` +
         `Messages: ${messagesProcessed}\nUptime: ${uptime} min`
       );
+      return true;
+    }
+    case 'usage': {
+      await telegram.send(chatId, usageReport(detectProvider(), store.loadSettings()));
+      return true;
+    }
+    case 'stop': {
+      const n = stopAllRuns();
+      await telegram.send(chatId, n > 0 ? `Stopped (${n} run${n > 1 ? 's' : ''}).` : 'Nothing is running right now.');
+      return true;
+    }
+    case 'pause': {
+      setPause('paused by you');
+      await telegram.send(chatId, 'Background tasks are paused. Chat still works. /resume when you want them back.');
+      return true;
+    }
+    case 'resume': {
+      clearPause();
+      await telegram.send(chatId, 'Background tasks resumed.');
+      drain();
       return true;
     }
     case 'settings': {
@@ -735,7 +768,77 @@ function formatPrompt(messages: Array<{ rowId?: number; sender_name: string; con
     }).join('\n');
 }
 
-let agentBusy = false;
+// --- Lanes ---
+// Two lanes, each running one agent at a time: chat (people talking to the
+// agent) and background (scheduled tasks, watchers). A long background job
+// never blocks a reply. Scheduled tasks that resume the chat's SDK session
+// run in the chat lane, because two runs must not resume one session at once.
+const busy: Record<Lane, boolean> = { chat: false, background: false };
+const activeRuns = new Map<AbortController, { lane: Lane; label: string }>();
+const inFlightTasks = new Set<number>();
+
+function beginRun(lane: Lane, label: string): AbortController {
+  const c = new AbortController();
+  activeRuns.set(c, { lane, label });
+  return c;
+}
+
+/** /stop: abort every running agent. Queued work stays queued. */
+function stopAllRuns(): number {
+  const n = activeRuns.size;
+  for (const c of activeRuns.keys()) c.abort();
+  return n;
+}
+
+function handleUsageAlert(a: UsageAlert | null): void {
+  if (!a) return;
+  if (a.level === 'pause') setPause(`${a.percent}% of your ${a.what}`, resetMs(a));
+  const buttons = a.level === 'warn'
+    ? [[{ text: '⏸ Pause background tasks', data: 'usage:pause' }]]
+    : [[{ text: '▶ Resume anyway', data: 'usage:resume' }]];
+  telegram.sendButtons(config.telegramChatId, alertText(a), buttons).catch(err =>
+    log.warn({ context: 'usage', err: (err as Error).message }, 'Usage alert failed'));
+}
+
+function usageDeps(lane: Lane, label: string) {
+  return {
+    onResult: (r: RunUsage) => {
+      recordRun({ ...r, lane, label });
+      handleUsageAlert(checkBudget(store.loadSettings()));
+    },
+    onRateLimit: (info: RateLimitInfo) => handleUsageAlert(recordRateLimit(info, store.loadSettings())),
+  };
+}
+
+function taskLane(task: ScheduledTask): Lane {
+  return task.contextMode === 'group' ? 'chat' : 'background';
+}
+
+function enqueueTask(task: ScheduledTask): void {
+  if (inFlightTasks.has(task.id) || taskQueue.some(t => t.id === task.id)) return;
+  taskQueue.push(task);
+}
+
+/** Start a task if its lane is free. Returns false when it has to wait. */
+function tryStartTask(task: ScheduledTask): boolean {
+  if (inFlightTasks.has(task.id)) return true;
+  const lane = taskLane(task);
+  if (busy[lane]) return false;
+  // People first: a waiting chat message beats a chat-lane task.
+  if (lane === 'chat' && (pendingChats.size > 0 || debounceTimers.size > 0)) return false;
+  executeScheduledTask(task).catch(err => log.error({ context: 'scheduler', err: String(err) }, 'Task failed'));
+  return true;
+}
+
+/** Called whenever a run ends or a pause lifts: start whatever can run now. */
+function drain(): void {
+  if (!busy.chat) scheduleNextPendingChat();
+  if (getPause()) return;
+  for (let i = 0; i < taskQueue.length;) {
+    if (tryStartTask(taskQueue[i]!)) taskQueue.splice(i, 1);
+    else i++;
+  }
+}
 
 function scheduleAgentRun(chatId: string, groupFolder: string, lastProcessed: Map<string, number>) {
   const existing = debounceTimers.get(chatId);
@@ -744,7 +847,7 @@ function scheduleAgentRun(chatId: string, groupFolder: string, lastProcessed: Ma
   debounceTimers.set(chatId, setTimeout(async () => {
     debounceTimers.delete(chatId);
 
-    if (agentBusy) {
+    if (busy.chat) {
       pendingChats.set(chatId, { groupFolder, lastProcessed });
       return;
     }
@@ -864,6 +967,7 @@ Instructions:
       {
         picoServer: run.picoServer, hooks: run.hooks, settings: currentSettings, groupsDir,
         allowedTools: memoryTools,
+        ...usageDeps('background', 'memory'),
       },
     );
 
@@ -892,7 +996,8 @@ function savePersistedCursor(chatId: string, rowId: number): void {
 }
 
 async function processChat(chatId: string, groupFolder: string, lastProcessed: Map<string, number>) {
-  agentBusy = true;
+  busy.chat = true;
+  const ctrl = beginRun('chat', groupFolder === 'main' ? 'chat' : `group:${groupFolder}`);
   let run: ReturnType<typeof makeRunContext> | null = null;
   let moreMessagesQueued = false;
 
@@ -930,7 +1035,11 @@ async function processChat(chatId: string, groupFolder: string, lastProcessed: M
 
     const { sessionId: newSessionId, result } = await runAgent(
       { prompt, groupFolder, chatId, sessionId },
-      { picoServer: run.picoServer, hooks: run.hooks, settings: currentSettings, groupsDir },
+      {
+        picoServer: run.picoServer, hooks: run.hooks, settings: currentSettings, groupsDir,
+        signal: ctrl.signal, heldMs: () => run?.state.approvalWaitMs ?? 0,
+        ...usageDeps('chat', groupFolder === 'main' ? 'chat' : `group:${groupFolder}`),
+      },
       async (text) => {
         telegram.stopTyping();
         await telegram.send(chatId, text);
@@ -1008,35 +1117,39 @@ async function processChat(chatId: string, groupFolder: string, lastProcessed: M
       run.state.pendingFiles.splice(0);
       run.state.pendingSchedules.splice(0);
     }
-    const message = redactSecrets((err as Error).message);
-    log.error({ context: 'agent', err: message }, 'Chat run failed');
-    store.logAudit('agent_run_error', message.slice(0, 500));
-    telegram.send(chatId, `Sorry — I hit an error: ${message.slice(0, 300)}`).catch(() => {});
+    if (err instanceof StoppedError) {
+      // /stop already answered. Mark the messages as handled so they do not
+      // re-run on the next message.
+      store.logAudit('agent_stopped', `chat=${chatId}`);
+    } else {
+      const message = redactSecrets((err as Error).message);
+      log.error({ context: 'agent', err: message }, 'Chat run failed');
+      store.logAudit('agent_run_error', message.slice(0, 500));
+      telegram.send(chatId, `Sorry — I hit an error: ${message.slice(0, 300)}`).catch(() => {});
+    }
   } finally {
     telegram.stopTyping();
-    agentBusy = false;
+    activeRuns.delete(ctrl);
+    busy.chat = false;
 
     // Continue draining a large missive before other work.
     if (moreMessagesQueued) scheduleAgentRun(chatId, groupFolder, lastProcessed);
-
-    // Process chats that accumulated messages while we were busy.
-    if (!scheduleNextPendingChat() && taskQueue.length > 0) {
-      // No pending chats — drain one queued scheduled task.
-      const queued = taskQueue.shift()!;
-      log.info({ context: 'scheduler', taskId: queued.id }, 'Executing queued task after agent run');
-      executeScheduledTask(queued).catch(err => log.error({ context: 'scheduler', err: String(err) }, 'Queued task failed'));
-    }
+    drain();
   }
 }
 
 async function executeScheduledTask(task: ScheduledTask): Promise<void> {
   // A queued or startup-recovered task may have been deleted or paused while it
   // waited. Always re-read it before spending an agent run.
-  const currentTask = store.getScheduleById(task.id);
-  if (!currentTask || currentTask.status !== 'active') return;
+  const lane = taskLane(task);
+  busy[lane] = true;
+  inFlightTasks.add(task.id);
+  const label = task.systemKey?.replace(/^system:/, '') ?? `task#${task.id}`;
+  const ctrl = beginRun(lane, label);
   let run: ReturnType<typeof makeRunContext> | null = null;
   try {
-    agentBusy = true;
+    const currentTask = store.getScheduleById(task.id);
+    if (!currentTask || currentTask.status !== 'active') return;
     const prompt = `[SCHEDULED TASK]\n\n${task.task}`;
     const sessionId = task.contextMode === 'group' ? (store.getSession(task.groupFolder) ?? undefined) : undefined;
     const currentSettings = store.loadSettings();
@@ -1051,6 +1164,8 @@ async function executeScheduledTask(task: ScheduledTask): Promise<void> {
       {
         picoServer: run.picoServer, hooks: run.hooks, settings: currentSettings, groupsDir,
         allowedTools: constrainedTools,
+        signal: ctrl.signal, heldMs: () => run?.state.approvalWaitMs ?? 0,
+        ...usageDeps('background', label),
       },
     );
     // Group-context scheduled runs share the chat's SDK session. Persist a
@@ -1076,39 +1191,31 @@ async function executeScheduledTask(task: ScheduledTask): Promise<void> {
       run.state.pendingSchedules.splice(0);
     }
     const errMsg = redactSecrets((err as Error).message);
-    log.error({ context: 'scheduler', taskId: task.id, err: errMsg }, 'Task failed');
-    store.logAudit('scheduled_task_error', `#${task.id} ${errMsg.slice(0, 500)}`);
     advanceScheduledTask(task, errMsg);
-    telegram.send(task.chatId, `Scheduled task #${task.id} failed: ${errMsg.slice(0, 200)}`).catch(() => {});
+    if (err instanceof StoppedError) {
+      store.logAudit('agent_stopped', `task=#${task.id}`);
+    } else {
+      log.error({ context: 'scheduler', taskId: task.id, err: errMsg }, 'Task failed');
+      store.logAudit('scheduled_task_error', `#${task.id} ${errMsg.slice(0, 500)}`);
+      telegram.send(task.chatId, `Scheduled task #${task.id} failed: ${errMsg.slice(0, 200)}`).catch(() => {});
+    }
   } finally {
-    agentBusy = false;
-    // Scheduled runs can also leave user messages parked in pendingChats.
-    scheduleNextPendingChat();
+    activeRuns.delete(ctrl);
+    inFlightTasks.delete(task.id);
+    busy[lane] = false;
+    drain();
   }
 }
 
-const schedulerInterval = setInterval(async () => {
+const schedulerInterval = setInterval(() => {
   try {
-    if (agentBusy) return;
-
-    // Drain one queued task first (missed tasks from startup or busy-skips)
-    if (taskQueue.length > 0) {
-      const queued = taskQueue.shift()!;
-      log.info({ context: 'scheduler', taskId: queued.id }, 'Executing queued task');
-      await executeScheduledTask(queued);
-      return;
-    }
-
-    const now = new Date().toISOString();
-    const due = store.getDueSchedules(now);
-
-    for (const task of due) {
-      if (agentBusy) {
-        // Queue remaining due tasks instead of dropping them
-        taskQueue.push(task);
-        continue;
-      }
-      await executeScheduledTask(task);
+    // A pause (/pause or the usage guard) holds every autonomous run. Due
+    // tasks stay due and run once the pause lifts.
+    if (getPause()) return;
+    // Queued tasks (missed at startup or waiting for a lane) go first.
+    drain();
+    for (const task of store.getDueSchedules(new Date().toISOString())) {
+      if (!tryStartTask(task)) enqueueTask(task);
     }
   } catch (err) {
     log.error({ context: 'scheduler', err: (err as Error).message }, 'Scheduler tick failed');
@@ -1157,6 +1264,14 @@ async function handleUpdate(update: TelegramUpdate, lastProcessed: Map<string, n
     }
     if (callbackGroup !== 'main') {
       await telegram.answerCallback(cq.id, 'Settings are only available in the main chat');
+      return;
+    }
+    if (cq.data === 'usage:pause' || cq.data === 'usage:resume') {
+      if (cq.data === 'usage:pause') setPause('paused by you');
+      else { clearPause(); drain(); }
+      await telegram.answerCallback(cq.id, cq.data === 'usage:pause' ? 'Background tasks paused' : 'Background tasks resumed');
+      await telegram.editMessage(cq.chatId, cq.messageId,
+        cq.data === 'usage:pause' ? 'Background tasks paused. /resume brings them back.' : 'Background tasks resumed.');
       return;
     }
     await telegram.answerCallback(cq.id);

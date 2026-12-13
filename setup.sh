@@ -62,6 +62,26 @@ SUDOERS
   fi
 }
 
+# Vault key for secrets the agent learns later (addresses, logins). Encrypted
+# with the machine's credential key when systemd-creds is available, and
+# handed to the service only through $CREDENTIALS_DIRECTORY.
+ensure_vault() {
+  local enc="/etc/credstore.encrypted/cakeagent-vault" plain="/etc/credstore/cakeagent-vault" line=""
+  if [ ! -e "$enc" ] && [ ! -e "$plain" ]; then
+    if command -v systemd-creds &>/dev/null && mkdir -p /etc/credstore.encrypted && \
+       head -c 32 /dev/urandom | systemd-creds encrypt --name=cakeagent-vault - "$enc" 2>/dev/null; then
+      chmod 600 "$enc"
+    else
+      mkdir -p /etc/credstore && chmod 700 /etc/credstore
+      ( umask 077; head -c 32 /dev/urandom > "$plain" )
+    fi
+  fi
+  if [ -e "$enc" ]; then line="LoadCredentialEncrypted=cakeagent-vault:$enc"
+  else line="LoadCredential=cakeagent-vault:$plain"; fi
+  mkdir -p "/etc/systemd/system/${SERVICE_NAME}.service.d"
+  printf '[Service]\n%s\n' "$line" > "/etc/systemd/system/${SERVICE_NAME}.service.d/vault.conf"
+}
+
 # Install the root-owned helper copy. The repository itself is owned by the
 # service user, so pointing sudoers at /opt/cakeagent/setup.sh would let a
 # compromised agent edit the helper and then execute it as root.
@@ -392,6 +412,7 @@ if [ "${1:-}" = "update" ]; then
         -e "/\[Service\]/a Environment=PATH=${NODE_DIR}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
         "$INSTALL_DIR/cakeagent.service" > "/etc/systemd/system/${SERVICE_NAME}.service"
     write_sudoers || exit 1
+    ensure_vault
     systemctl daemon-reload
   fi
   if [ "$BEFORE" != "$AFTER" ]; then
@@ -898,64 +919,189 @@ if ! [[ "$CHAT_ID" =~ ^-?[0-9]+$ ]]; then
 fi
 
 echo ""
-echo "7️⃣  Claude authentication:"
+echo "7️⃣  Claude access:"
 echo ""
-echo "   [1] Subscription token (recommended — uses your Claude Pro/Team/Enterprise plan)"
-echo "       Requires Claude Code CLI: npm install -g @anthropic-ai/claude-code"
-echo "       Then run in another terminal: claude setup-token"
-echo "       It will display a token starting with sk-ant-oat... (valid 1 year)"
+echo "   [1] Claude subscription (Pro/Max) — recommended for personal use"
+echo "       Uses your plan's limits. Needs: npm install -g @anthropic-ai/claude-code"
+echo "       then 'claude setup-token' in another terminal (token starts sk-ant-oat…)."
+echo "       Anthropic allows this for ordinary, individual use. Max/Ultra plans also"
+echo "       include monthly API credits if you ever want option 2."
 echo ""
-echo "   [2] API key (pay-per-use billing)"
-echo "       Create one at: https://console.anthropic.com/settings/keys"
-echo "       Starts with sk-ant-api..."
+echo "   [2] Anthropic API key — pay per use (console.anthropic.com/settings/keys)"
 echo ""
-read -rp "   Choose [1/2]: " AUTH_CHOICE
+echo "   [3] OpenRouter key — pay per use, one key for many providers (openrouter.ai/keys)"
+echo ""
+read -rp "   Choose [1/2/3]: " AUTH_CHOICE
 
-AUTH_KEY=""
-AUTH_VAR=""
-if [ "$AUTH_CHOICE" = "2" ]; then
-  echo ""
-  echo "   → https://console.anthropic.com/settings/keys"
-  echo "   → Click 'Create Key', copy the sk-ant-api... value"
-  echo ""
-  read -rsp "   API key: " AUTH_KEY
+# Values are written double-quoted into a root-owned EnvironmentFile. Refuse
+# characters that would end the quoting or be expanded.
+env_safe() { [[ "$1" =~ ^[^[:cntrl:]\"\\\$\`]*$ ]]; }
+
+AUTH_LINES=()
+case "$AUTH_CHOICE" in
+  2)
+    read -rsp "   API key: " AUTH_KEY; echo ""
+    if ! [[ "$AUTH_KEY" =~ ^sk-ant-[A-Za-z0-9_-]+$ ]]; then echo "   ❌ Expected a key starting with sk-ant-"; exit 1; fi
+    echo "   Validating..."
+    if curl -sf -o /dev/null -H "x-api-key: ${AUTH_KEY}" -H "anthropic-version: 2023-06-01" https://api.anthropic.com/v1/models; then
+      echo "   ✅ Key works"
+    else
+      echo "   ❌ Anthropic rejected the key"; exit 1
+    fi
+    AUTH_LINES+=("ANTHROPIC_API_KEY=${AUTH_KEY}")
+    ;;
+  3)
+    read -rsp "   OpenRouter key: " AUTH_KEY; echo ""
+    if ! [[ "$AUTH_KEY" =~ ^sk-or-[A-Za-z0-9_-]+$ ]]; then echo "   ❌ Expected a key starting with sk-or-"; exit 1; fi
+    echo "   Validating..."
+    if curl -sf -o /dev/null -H "Authorization: Bearer ${AUTH_KEY}" https://openrouter.ai/api/v1/key; then
+      echo "   ✅ Key works"
+    else
+      echo "   ❌ OpenRouter rejected the key"; exit 1
+    fi
+    # Claude Code speaks the Anthropic protocol; OpenRouter serves it at /api.
+    AUTH_LINES+=("ANTHROPIC_BASE_URL=https://openrouter.ai/api" "ANTHROPIC_AUTH_TOKEN=${AUTH_KEY}" "ANTHROPIC_API_KEY=")
+    ;;
+  *)
+    read -rsp "   Subscription token: " AUTH_KEY; echo ""
+    if [ -z "$AUTH_KEY" ]; then
+      echo "   ⚠️  No token given. Add CLAUDE_CODE_OAUTH_TOKEN to $INSTALL_DIR/.env before starting."
+    elif ! [[ "$AUTH_KEY" =~ ^sk-ant-oat[A-Za-z0-9_-]+$ ]]; then
+      echo "   ❌ Expected a token starting with sk-ant-oat"; exit 1
+    else
+      AUTH_LINES+=("CLAUDE_CODE_OAUTH_TOKEN=${AUTH_KEY}")
+      echo "   ✅ Saved (checked on first message)"
+    fi
+    ;;
+esac
+
+ask_yes() { local a; read -rp "   $1 [y/N]: " a; [[ "$a" =~ ^[Yy] ]]; }
+EXTRA_LINES=()
+
 echo ""
-  AUTH_VAR="ANTHROPIC_API_KEY"
-else
-  echo ""
-  echo "   In another terminal, run:"
-  echo ""
-  echo "     npm install -g @anthropic-ai/claude-code"
-  echo "     claude setup-token"
-  echo ""
-  echo "   Copy the sk-ant-oat... token it displays and paste below."
-  echo ""
-  read -rsp "   Subscription token: " AUTH_KEY
+echo "8️⃣  Optional features (each can be added later by asking me):"
 echo ""
-  AUTH_VAR="CLAUDE_CODE_OAUTH_TOKEN"
+
+# --- Mail + calendar ---------------------------------------------------------
+if ask_yes "Connect your email (read, sort, draft; send only after you approve)?"; then
+  read -rp "   Email address: " MAIL_ADDRESS
+  DOMAIN="${MAIL_ADDRESS##*@}"
+  case "$DOMAIN" in
+    gmail.com|googlemail.com) IMAP=imap.gmail.com; SMTP=smtp.gmail.com
+      echo "   Gmail: create an app password at myaccount.google.com/apppasswords (needs 2-step verification)." ;;
+    icloud.com|me.com|mac.com) IMAP=imap.mail.me.com; SMTP=smtp.mail.me.com
+      echo "   iCloud: create an app-specific password at account.apple.com → Sign-In and Security." ;;
+    outlook.com|hotmail.com|live.com)
+      IMAP=""; SMTP=""
+      echo "   Outlook.com no longer allows passwords for IMAP (OAuth only). Skipping;"
+      echo "   ask me later to connect Outlook through its MCP integration." ;;
+    *) read -rp "   IMAP server (e.g. imap.fastmail.com): " IMAP
+       read -rp "   SMTP server (e.g. smtp.fastmail.com): " SMTP ;;
+  esac
+  if [ -n "$IMAP" ]; then
+    read -rsp "   App password: " MAIL_PASSWORD; echo ""
+    MAIL_PASSWORD="${MAIL_PASSWORD// /}"
+    if env_safe "$MAIL_ADDRESS$IMAP$SMTP$MAIL_PASSWORD" && [[ "$IMAP" =~ ^[A-Za-z0-9.-]+$ ]] && [[ "$SMTP" =~ ^[A-Za-z0-9.-]+$ ]]; then
+      EXTRA_LINES+=("MAIL_ADDRESS=${MAIL_ADDRESS}" "MAIL_IMAP_HOST=${IMAP}" "MAIL_SMTP_HOST=${SMTP}" "MAIL_PASSWORD=${MAIL_PASSWORD}")
+      echo "   ✅ Mail saved (tested on start)"
+      case "$DOMAIN" in
+        icloud.com|me.com|mac.com)
+          if ask_yes "Also connect iCloud Calendar with the same app password?"; then
+            EXTRA_LINES+=("CALDAV_URL=https://caldav.icloud.com" "CALDAV_USERNAME=${MAIL_ADDRESS}" "CALDAV_PASSWORD=${MAIL_PASSWORD}")
+          fi ;;
+        gmail.com|googlemail.com)
+          echo "   Google Calendar/Drive: ask me later to 'connect Google Calendar' (uses Google's MCP)." ;;
+        *)
+          if ask_yes "Connect a CalDAV calendar too?"; then
+            read -rp "   CalDAV URL: " CALDAV_URL
+            if [[ "$CALDAV_URL" =~ ^https://[A-Za-z0-9./_-]+$ ]]; then
+              EXTRA_LINES+=("CALDAV_URL=${CALDAV_URL}" "CALDAV_USERNAME=${MAIL_ADDRESS}" "CALDAV_PASSWORD=${MAIL_PASSWORD}")
+            else echo "   ⚠️  Not an https URL — skipped"; fi
+          fi ;;
+      esac
+    else
+      echo "   ⚠️  Unsupported characters — skipped. Add MAIL_* to .env by hand."
+    fi
+  fi
 fi
 
-if [ -z "$AUTH_KEY" ]; then
-  echo "   ⚠️  No auth provided. Add it to $INSTALL_DIR/.env before starting."
-elif ! [[ "$AUTH_KEY" =~ ^[A-Za-z0-9_.:-]+$ ]]; then
-  echo "   ❌ Invalid auth key format"
-  exit 1
-else
-  if [ ${#AUTH_KEY} -gt 14 ]; then
-    MASKED="${AUTH_KEY:0:10}$(printf '*%.0s' $(seq 1 $((${#AUTH_KEY} - 14))))${AUTH_KEY: -4}"
+# --- Files + backup (rclone / restic) ---------------------------------------
+echo ""
+if ask_yes "Connect a cloud drive (Google Drive, iCloud Drive, Dropbox, OneDrive…) for files and backups?"; then
+  sudo apt-get install -y -q rclone restic >/dev/null 2>&1 || echo "   ⚠️  Could not install rclone/restic via apt"
+  sudo -u "$SERVICE_USER" mkdir -p "$INSTALL_DIR/data/rclone"
+  echo "   Starting rclone's setup. Name the remote 'cloud'."
+  echo "   (iCloud Drive: choose 'iclouddrive'; it asks for your Apple ID and a 2FA code.)"
+  sudo -u "$SERVICE_USER" env RCLONE_CONFIG="$INSTALL_DIR/data/rclone/rclone.conf" rclone config || true
+  if sudo -u "$SERVICE_USER" env RCLONE_CONFIG="$INSTALL_DIR/data/rclone/rclone.conf" rclone listremotes 2>/dev/null | grep -q '^cloud:$'; then
+    EXTRA_LINES+=("RCLONE_REMOTE=cloud")
+    echo "   ✅ Drive connected"
+    echo ""
+    if ask_yes "Back up my memory, settings and files to that drive every night?"; then
+      echo ""
+      echo "   Backups are always encrypted — they contain your memory and messages."
+      echo "   [1] Generate a strong password for me   [2] I'll type my own"
+      read -rp "   Choose [1/2]: " BK
+      if [ "$BK" = "2" ]; then
+        read -rsp "   Backup password (16+ characters): " RESTIC_PASSWORD; echo ""
+        if [ ${#RESTIC_PASSWORD} -lt 16 ] || ! env_safe "$RESTIC_PASSWORD"; then echo "   ❌ Too short or unsupported characters"; exit 1; fi
+      else
+        RESTIC_PASSWORD="$(head -c 24 /dev/urandom | base64 | tr -d '/+=' | head -c 32)"
+        echo ""
+        echo "   ┌──────────────────────────────────────────────────────────┐"
+        echo "   │  Backup password: ${RESTIC_PASSWORD}       │"
+        echo "   └──────────────────────────────────────────────────────────┘"
+      fi
+      echo ""
+      echo "   ⚠️  STORE THIS PASSWORD NOW in your password manager."
+      echo "      This server keeps a copy so nightly backups can run, but if the"
+      echo "      server is lost, only your copy can unlock the backup."
+      read -rp "   Type 'stored' once you have saved it: " STORED
+      [ "$STORED" = "stored" ] || { echo "   ❌ Backup not set up (password not confirmed)"; RESTIC_PASSWORD=""; }
+      if [ -n "$RESTIC_PASSWORD" ]; then
+        EXTRA_LINES+=("BACKUP_REPO=rclone:cloud:cakeagent-backup" "RESTIC_PASSWORD=${RESTIC_PASSWORD}")
+        echo "   ✅ Nightly backup enabled (03:30)"
+      fi
+    fi
   else
-    MASKED="${AUTH_KEY:0:4}****"
+    echo "   ⚠️  No remote named 'cloud' — skipped. Run setup again or ask me later."
   fi
-  echo "   ✅ $MASKED"
+fi
+
+# --- Phone calls (Vapi) -----------------------------------------------------
+echo ""
+if ask_yes "Should I be able to make phone calls for you (book appointments, ask opening hours)?"; then
+  echo ""
+  echo "   Calls go through Vapi (vapi.ai). You need:"
+  echo "    1. A Vapi account → Dashboard → API Keys → copy the PRIVATE key"
+  echo "    2. A phone number that can call out. Vapi's free numbers are US-only and"
+  echo "       inbound-only, so import a Twilio/Telnyx/Vonage number in Vapi → Phone Numbers."
+  echo "   I always ask you before each call and send you the summary afterwards."
+  read -rsp "   Vapi private key: " VAPI_KEY; echo ""
+  if [[ "$VAPI_KEY" =~ ^[A-Za-z0-9-]+$ ]]; then
+    NUMS=$(curl -sf -H "Authorization: Bearer ${VAPI_KEY}" https://api.vapi.ai/phone-number || echo "")
+    if [ -z "$NUMS" ]; then
+      echo "   ❌ Vapi rejected the key — skipped"
+    else
+      echo "   Numbers on your account:"
+      echo "$NUMS" | grep -o '"id":"[^"]*"\|"number":"[^"]*"\|"provider":"[^"]*"' | paste - - - 2>/dev/null | sed 's/^/     /' || true
+      read -rp "   Phone number ID to call from (blank = decide later): " VAPI_NUM
+      EXTRA_LINES+=("VAPI_API_KEY=${VAPI_KEY}")
+      if [[ "$VAPI_NUM" =~ ^[A-Za-z0-9-]+$ ]]; then EXTRA_LINES+=("VAPI_PHONE_NUMBER_ID=${VAPI_NUM}"); fi
+      echo "   ✅ Calls enabled"
+    fi
+  else
+    echo "   ❌ Invalid key format — skipped"
+  fi
 fi
 
 ENV_FILE="$INSTALL_DIR/.env"
 {
   echo "TELEGRAM_BOT_TOKEN=${BOT_TOKEN}"
   echo "TELEGRAM_CHAT_ID=${CHAT_ID}"
-  if [ -n "$AUTH_KEY" ]; then
-    echo "${AUTH_VAR}=${AUTH_KEY}"
-  fi
+  for line in "${AUTH_LINES[@]}" "${EXTRA_LINES[@]}"; do
+    printf '%s="%s"\n' "${line%%=*}" "${line#*=}"
+  done
 } | sudo tee "$ENV_FILE" > /dev/null
 
 sudo chown root:root "$ENV_FILE"
@@ -963,8 +1109,10 @@ sudo chmod 600 "$ENV_FILE"
 echo ""
 echo "   ✅ Configuration saved"
 
+ensure_vault
+
 echo ""
-echo "8️⃣  Starting service..."
+echo "9️⃣  Starting service..."
 
 NODE_PATH_DIR=$(dirname "$(command -v node)")
 NODE_BIN=$(command -v node)

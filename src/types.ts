@@ -1,4 +1,7 @@
 import * as z from 'zod';
+import { DEFAULT_MODEL, VALID_MODELS, LEGACY_MODEL_MAP, isValidModel } from './provider.js';
+
+export { VALID_MODELS };
 
 // === Messages ===
 
@@ -30,7 +33,10 @@ export interface OutgoingMessage {
 export interface Channel {
   name: string;
   poll(signal: AbortSignal): AsyncGenerator<TelegramUpdate>;
-  send(chatId: string, text: string): Promise<void>;
+  send(chatId: string, text: string, opts?: SendOptions): Promise<void>;
+  sendButtons(chatId: string, text: string, buttons: Button[][], opts?: SendOptions): Promise<number>;
+  editMessage(chatId: string, messageId: number, text: string, buttons?: Button[][]): Promise<void>;
+  setProfilePhoto(pngPath: string): Promise<void>;
   sendFile(chatId: string, filePath: string, caption?: string): Promise<void>;
   sendVoice(chatId: string, audio: Buffer): Promise<void>;
   startTyping(chatId: string): void;
@@ -40,6 +46,17 @@ export interface Channel {
   updateSettingsKeyboard(chatId: string, messageId: number, settings: CakeSettings): Promise<void>;
   answerCallback(callbackId: string, text?: string): Promise<void>;
   setCommands(commands: BotCommand[]): Promise<void>;
+}
+
+export interface SendOptions {
+  /** Deliver without a notification sound (non-urgent updates). */
+  silent?: boolean;
+}
+
+export interface Button {
+  text: string;
+  /** callback_data, at most 64 bytes. */
+  data: string;
 }
 
 export interface BotCommand {
@@ -118,12 +135,19 @@ export interface CakeSettings {
   dreamCron: string;
   memoryExtractionEnabled: boolean;
   memoryExtractionInterval: number;
+  // Usage guard: warn at usageWarnPercent of a subscription window or of the
+  // daily budget, pause background work at usagePausePercent. A daily budget
+  // of 0 means no budget (API key / OpenRouter only; subscriptions use the
+  // plan's own windows).
+  usageWarnPercent: number;
+  usagePausePercent: number;
+  dailyBudgetUsd: number;
 }
 
 export const DEFAULT_SETTINGS: CakeSettings = {
   assistantName: 'CakeAgent',
   triggerPattern: '@CakeAgent',
-  model: 'claude-sonnet-4-6',
+  model: DEFAULT_MODEL,
   thinkingLevel: 'low',
   voiceReceive: false,
   voiceSend: false,
@@ -137,6 +161,9 @@ export const DEFAULT_SETTINGS: CakeSettings = {
   dreamCron: '23 3 * * *',
   memoryExtractionEnabled: true,
   memoryExtractionInterval: 5,
+  usageWarnPercent: 80,
+  usagePausePercent: 90,
+  dailyBudgetUsd: 0,
 };
 
 export const INJECTION_PATTERNS = [
@@ -183,7 +210,6 @@ export function redactSecrets(s: string): string {
     .replace(KV_SECRET_RE, (_m, k, sep) => `${k}${sep}[REDACTED]`);
 }
 
-export const VALID_MODELS = new Set(['claude-haiku-4-5-20251001', 'claude-sonnet-4-6', 'claude-opus-4-6']);
 export const VALID_THINKING_LEVELS = new Set(['off', 'low', 'medium', 'high']);
 export const VALID_TTS_VOICE_RE = /^[a-z]{2,3}-[A-Z]{2,4}-\w+Neural$/;
 export const VALID_STT_MODEL_RE = /^[a-z0-9-]{1,32}$/;
@@ -197,7 +223,7 @@ export const MAX_SCHEDULE_INTERVAL_MS = 365 * 24 * 60 * 60_000;
 export const CakeSettingsSchema = z.object({
   assistantName: z.string().trim().min(1).max(100).regex(/^[^\r\n]+$/, 'must be a single line'),
   triggerPattern: z.string().max(100).regex(/^[^\r\n]*$/, 'must be a single line'),
-  model: z.string().refine(v => VALID_MODELS.has(v), 'unsupported model'),
+  model: z.string().refine(isValidModel, 'unsupported model'),
   thinkingLevel: z.string().refine(v => VALID_THINKING_LEVELS.has(v), 'unsupported thinking level'),
   voiceReceive: z.boolean(),
   voiceSend: z.boolean(),
@@ -211,6 +237,9 @@ export const CakeSettingsSchema = z.object({
   dreamCron: z.string().max(100),
   memoryExtractionEnabled: z.boolean(),
   memoryExtractionInterval: z.number().int().min(1).max(1000),
+  usageWarnPercent: z.number().int().min(10).max(100),
+  usagePausePercent: z.number().int().min(10).max(100),
+  dailyBudgetUsd: z.number().min(0).max(10_000),
 });
 
 export function normalizeSettings(raw: unknown): { settings: CakeSettings; issues: string[] } {
@@ -224,6 +253,9 @@ export function normalizeSettings(raw: unknown): { settings: CakeSettings; issue
     source.voiceReceive = source.voice;
     source.voiceSend = source.voice;
     delete source.voice;
+  }
+  if (typeof source.model === 'string' && LEGACY_MODEL_MAP[source.model]) {
+    source.model = LEGACY_MODEL_MAP[source.model];
   }
 
   const settings = { ...DEFAULT_SETTINGS, allowedSenders: [...DEFAULT_SETTINGS.allowedSenders] } as CakeSettings;
@@ -267,10 +299,19 @@ export interface RunState {
   // Signalled by the PreCompact hook so the main loop can extract facts from
   // messages about to be lost. Processed once and cleared.
   pendingMemoryExtraction?: { groupFolder: string; chatId: string };
+  // Total time this run spent waiting for the owner's approval; excluded
+  // from the run's timeout.
+  approvalWaitMs: number;
+  // Set once the run has read content from outside (web pages, mail,
+  // downloaded files, browser). After that, shell commands and outbound
+  // actions need approval: injected text must not be able to act alone.
+  tainted?: string;
+  // Lane the run belongs to, for approval cards ("background task wants…").
+  label?: string;
 }
 
 export function createRunState(): RunState {
-  return { pendingMessages: [], pendingFiles: [], pendingSchedules: [] };
+  return { pendingMessages: [], pendingFiles: [], pendingSchedules: [], approvalWaitMs: 0 };
 }
 
 // Keep the newest UTF-8 content without splitting a multi-byte character.
