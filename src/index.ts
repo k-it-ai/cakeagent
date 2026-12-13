@@ -13,7 +13,8 @@ import { safeUpdate, savePendingUpdate, takePendingUpdate, writeHealthMarker } f
 import { jobTools, jobsAvailable, pendingJob, startJob, watchPendingJob } from './jobs.js';
 import { connectionTools } from './connectors/setup.js';
 import { driveSetupTools } from './connectors/drivesetup.js';
-import { backupConfigured, backupDue, backupReport, backupRunning, lastBackup, runBackup } from './backup.js';
+import { backupConfigured, backupDue, backupReport, backupRunning, checkDue, lastBackup, lastCheck, runBackup, runBackupCheck } from './backup.js';
+import { backupTools, cleanupPreRestore, takeRestoreNote } from './restore.js';
 import { initApprovals, resolveApproval, rejectAllApprovals, approvalTools } from './approvals.js';
 import { browserTools, stopBrowser } from './browser.js';
 import { personaTools } from './persona.js';
@@ -472,7 +473,7 @@ log.info({ context: "startup", model: settings.model, mainChat: config.telegramC
 const COMMANDS_HELP =
   '/status — Bot status\n/usage — Usage and limits\n' +
   '/stop — Stop what I am doing right now\n/pause — Pause background tasks · /resume — Resume them\n' +
-  '/backup — Backup status · /backup now — Run one now\n' +
+  '/backup — Backup status · /backup now — Run one now · /backup check — Test-read it\n' +
   '/settings — Settings menu\n/skills — Installed skills\n' +
   '/reset — Reset session\n/update — Pull latest code and restart\n/restart — Restart bot\n' +
   '/help — This message\n\nEverything else goes to the agent.';
@@ -735,6 +736,12 @@ async function handleChatCommand(cmd: string, chatId: string): Promise<boolean> 
         runBackup(process.cwd(), config.dataDir)
           .then(r => telegram.send(chatId, r.ok ? `Backup done (snapshot ${r.snapshot ?? '?'}, ${r.seconds}s).` : `Backup failed: ${r.error}`))
           .catch(err => log.error({ context: 'backup', err: (err as Error).message }, 'Backup crashed'));
+      } else if (/\bcheck\b/i.test(cmd) && backupConfigured()) {
+        if (backupRunning()) { await telegram.send(chatId, 'A backup is already running.'); return true; }
+        await telegram.send(chatId, 'Test-reading the backup…');
+        runBackupCheck(process.cwd(), config.dataDir)
+          .then(r => telegram.send(chatId, r.ok ? `Backup check passed (part ${r.subset} of the data read back, ${r.seconds}s).` : `Backup check FAILED: ${r.error}`))
+          .catch(err => log.error({ context: 'backup', err: (err as Error).message }, 'Backup check crashed'));
       } else {
         await telegram.send(chatId, backupReport());
       }
@@ -946,6 +953,7 @@ function featureTools(state: RunState) {
     ...jobTools(state, config.telegramChatId, (chatId, t) => telegram.send(chatId, t)),
     ...connectionTools(state, () => restartWatchers()),
     ...driveSetupTools(state, config.dataDir),
+    ...backupTools(state, process.cwd(), config.dataDir, config.telegramChatId, (chatId, t) => telegram.send(chatId, t)),
     ...personaTools(state, config.dataDir, {
       setName: (name) => telegram.setName(name),
       setPhoto: (png) => telegram.setProfilePhoto(png),
@@ -1316,6 +1324,7 @@ const heartbeatInterval = setInterval(() => {
     store.pruneOldData();
     cleanupExpiredMcpInstalls();
     maybeBackup();
+    cleanupPreRestore(config.dataDir);
   } catch (err) {
     log.error({ context: 'heartbeat', err: (err as Error).message }, 'Maintenance failed');
   }
@@ -1324,7 +1333,11 @@ const heartbeatInterval = setInterval(() => {
 // Nightly backup. Runs outside the agent; a failure is reported once per day
 // so a broken remote does not become a nag.
 function maybeBackup(): void {
-  if (!backupConfigured() || backupRunning() || !backupDue(new Date(), lastBackup())) return;
+  if (!backupConfigured() || backupRunning()) return;
+  if (!backupDue(new Date(), lastBackup())) {
+    maybeBackupCheck();
+    return;
+  }
   const before = lastBackup();
   runBackup(process.cwd(), config.dataDir).then(r => {
     if (r.ok) return;
@@ -1333,6 +1346,14 @@ function maybeBackup(): void {
       telegram.send(config.telegramChatId, `⚠️ Tonight's backup failed: ${r.error}\n/backup now to retry.`).catch(() => {});
     }
   }).catch(err => log.error({ context: 'backup', err: (err as Error).message }, 'Backup crashed'));
+}
+
+// Monthly test read of the backup. A failure is reported (once a day at most).
+function maybeBackupCheck(): void {
+  if (!checkDue(new Date(), lastCheck(), lastBackup())) return;
+  runBackupCheck(process.cwd(), config.dataDir).then(r => {
+    if (!r.ok) telegram.send(config.telegramChatId, `⚠️ The monthly test read of the backup failed: ${r.error}\n/backup check to retry.`).catch(() => {});
+  }).catch(err => log.error({ context: 'backup', err: (err as Error).message }, 'Backup check crashed'));
 }
 
 // --- Watchers ---
@@ -1484,6 +1505,8 @@ async function main() {
   }, 20_000).unref();
   // A root job (update, privsep) may have restarted us: report it when done.
   if (pendingJob()) watchPendingJob((c, t) => telegram.send(c, t));
+  const restored = takeRestoreNote();
+  if (restored) telegram.send(config.telegramChatId, restored).catch(() => {});
 
   for await (const update of telegram.poll(abortController.signal)) {
     try {

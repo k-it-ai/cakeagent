@@ -62,13 +62,27 @@ The setup script:
 5. Asks for your **Telegram bot token** — [get one from @BotFather](https://t.me/BotFather)
 6. Asks for your **Telegram user ID** — [get it from @userinfobot](https://t.me/userinfobot)
 7. Asks for **Claude authentication** (see below)
-8. Offers the optional features — each is a yes/no question you can skip:
+8. Offers the optional features — each is a yes/no question you can skip, and each can also be set up later in the chat:
    - **Mail and calendar** — IMAP/SMTP and CalDAV with an app password (Gmail, iCloud, Fastmail, any provider)
-   - **Cloud files** — rclone (Google Drive, iCloud Drive, Dropbox, OneDrive, WebDAV, S3 …)
-   - **Encrypted backup** — restic to your cloud files, nightly
-   - **Phone calls** — Vapi
+   - **Cloud drive and encrypted backup** — installs rclone and restic; the agent connects the drive with you in the chat
+   - **Phone calls** — Vapi, set up in the chat
    - **Browser** — isolated Chromium in Podman
 9. Installs and starts the systemd service
+
+### After the install: everything in the chat
+
+You do not need SSH again. Tell the agent what you want and it walks you through it, one step at a time:
+
+| Say | What happens |
+|-----|--------------|
+| "Connect my mail" | It fills in the server settings for common providers, asks for the app password with a secure prompt (your message is deleted at once), tests the login and shows you a card to confirm. Calendar works the same way. |
+| "Connect my Google Drive" (or Dropbox, OneDrive, iCloud Drive/Photos, Nextcloud) | It sends you the sign-in link. After you sign in, the browser lands on a page that does not load — copy that address and send it back. iCloud asks for your Apple ID password and a 2FA code instead. |
+| "Turn on the backup" | Needs the drive. You make up a backup password in your password manager and send it once; the first backup starts right away. |
+| "Restore the backup" | Lists the snapshots; you pick one and confirm with a button. |
+| "Set up the browser" / "Turn on the privilege split" | Runs the installer step as root on the server after you tap ✅. |
+| `/update` | Installs the newest release, including installer changes. |
+
+Admin steps that need root run as short-lived systemd jobs (`cakeagent-job@<name>`) from a fixed list — `update`, `browser`, `privsep`, `cloudtools`. The agent can only ask for one; you confirm each with a button, and the result appears in the chat, also after a restart.
 
 ### Claude authentication
 
@@ -77,6 +91,8 @@ The setup script:
 | **Subscription token** (recommended) | Install [Claude Code CLI](https://www.npmjs.com/package/@anthropic-ai/claude-code), run `claude setup-token`, copy the `sk-ant-oat...` token (valid 1 year) | `CLAUDE_CODE_OAUTH_TOKEN` in `.env` |
 | **API key** | [console.anthropic.com/settings/keys](https://console.anthropic.com/settings/keys), copy the `sk-ant-api...` key | `ANTHROPIC_API_KEY` in `.env` |
 | **OpenRouter** | [openrouter.ai/keys](https://openrouter.ai/keys), copy the `sk-or-...` key | `ANTHROPIC_AUTH_TOKEN` + `ANTHROPIC_BASE_URL` in `.env` |
+
+**Web search on OpenRouter** works as is: OpenRouter's Anthropic-compatible endpoint runs Claude's built-in web search for Claude models (tested December 2026: one search, billed by OpenRouter). Claude Code only runs Claude models there, so nothing extra is needed. OpenRouter's own search engines (Parallel, Exa, Perplexity) cost about as much or more per search, so CakeAgent does not add them.
 
 `/usage` shows what you have used. With a subscription it shows the limit windows Claude reports; with a key, spend per day. At 80% you get a warning, at 90% background tasks pause (chat keeps working). Both thresholds and an optional daily budget are in `settings.json`.
 
@@ -163,6 +179,8 @@ Urgent mail arrives right away, important mail as a silent message, the rest goe
 
 It can search and read mail, save attachments, draft replies and send from your own address — **sending always shows you the full mail first and waits for your OK.** Calendar (CalDAV) gives it your events and lets it add new ones. Cloud files go through rclone; uploads ask first.
 
+Connect them in the chat ("connect my mail"). Built-in settings: Gmail, iCloud, GMX, WEB.DE, Yahoo and Fastmail; any other provider works with its server names. Outlook.com and Hotmail need OAuth and are not supported yet. The login is tested before anything is saved; settings go to the database, passwords to the encrypted vault. Settings in `.env` still work and take precedence.
+
 ### Receipts and documents
 
 Send a photo or PDF of a receipt, invoice or letter. It is filed as `data/receipts/2026/03/2026-03-14_ikea_89.90EUR.pdf`, checked for duplicates, copied to your cloud folder (`Receipts/` by default), and you get one line back: `🧾 IKEA — 89.90 EUR · shopping · 14 Mar 2026`. "What did I spend on food in March?" and "export last quarter as CSV" work out of the box.
@@ -194,7 +212,7 @@ There is no free option for outgoing calls: every provider that connects to the 
 
 ### Browser
 
-For sites without an API, the agent drives a real Chromium ([agent-browser](https://github.com/vercel-labs/agent-browser)) inside a rootless Podman container: read-only root, no capabilities, memory and process limits, no access to the host's loopback, destroyed after 10 idle minutes. Page text is marked as untrusted. It refuses to type card numbers. Set up with `sudo bash /opt/cakeagent/setup.sh browser`.
+For sites without an API, the agent drives a real Chromium ([agent-browser](https://github.com/vercel-labs/agent-browser)) inside a rootless Podman container: read-only root, no capabilities, memory and process limits, no access to the host's loopback, destroyed after 10 idle minutes. Page text is marked as untrusted. It refuses to type card numbers. Ask the agent to set it up (a root job you confirm), or run `sudo bash /opt/cakeagent/setup.sh browser`.
 
 ### Keys and passwords
 
@@ -284,7 +302,7 @@ CakeAgent gives Claude real system access — it installs packages, manages serv
 | **Taint rule** | Once a task has read outside content (web, mail, calendar, browser, external tools), every shell command beyond simple reads needs your OK. A web page cannot quietly make the agent run `curl … | sh`. |
 | **Untrusted fences** | Outside content reaches the model wrapped in `[UNTRUSTED …]` markers; markers inside the content are defused so it cannot close its own fence. |
 | **Secrets** | Mail/backup/Vapi credentials stay in the orchestrator; the agent sees names and tools, never values. Keys sent in Telegram are deleted at once and never logged; browser output is scrubbed of stored passwords; a site password is only typed on its own site. Everything is encrypted at rest. |
-| **Privilege split (opt-in)** | `sudo bash setup.sh privsep` runs Claude Code and its shell as a second user, `cakeagent-agent`. It cannot read the orchestrator's environment or `data/`, only `data/tmp` and `data/downloads`. |
+| **Privilege split (opt-in)** | Ask the agent, or `sudo bash setup.sh privsep`: runs Claude Code and its shell as a second user, `cakeagent-agent`. It cannot read the orchestrator's environment or `data/`, only `data/tmp` and `data/downloads`. |
 
 Additional hooks: **SubagentStart** logs all subagent launches to audit. **PreCompact** archives conversations on context compaction.
 
@@ -306,9 +324,9 @@ Every tool call is logged to the SQLite `audit_log` table. Injection attempts ar
 | `/usage` | Usage, limits and spend |
 | `/stop` | Stop whatever is running right now |
 | `/pause` / `/resume` | Hold or release background tasks |
-| `/backup` | Backup status; `/backup now` runs one |
+| `/backup` | Backup status; `/backup now` runs one; `/backup check` test-reads it |
 | `/reset` | Clear conversation session (keeps memory and settings) |
-| `/update` | Update, run the tests, restart; rolls back on failure |
+| `/update` | Update (incl. installer changes), run the tests, restart; rolls back on failure |
 | `/restart` | Restart without updating |
 | `/help` | List commands |
 
@@ -322,7 +340,7 @@ sudo systemctl status cakeagent             # Service status
 
 ### Updates
 
-`/update` and `setup.sh update` fetch, build and run the test suite before restarting. If the build or tests fail, the previous version is restored. `setup.sh update` also waits for the new version to report healthy and rolls back if it does not within 90 seconds. `/update` from the chat updates the bot's code only; when a release changes the installer itself (the root helper, service file or system packages), run `setup.sh update` over SSH once — the bot tells you when.
+`/update` and `setup.sh update` fetch, build and run the test suite before restarting. If the build or tests fail, the previous version is restored. The new version must also report healthy within 90 seconds, or it is rolled back. `/update` runs `setup.sh update` as a root job, so installer changes (root helper, service file, system packages) are applied too, and the result is reported in the chat after the restart. Servers installed before root jobs existed need `sudo bash /opt/cakeagent/setup.sh update` over SSH once; until then `/update` updates the bot's code only and says so.
 
 **Signed releases (optional).** Put your SSH public key in a root-owned file and the server installs only release tags you signed:
 
@@ -340,18 +358,18 @@ Without that file the server follows the `main` branch.
 
 ### Backup and restore
 
-Backups are encrypted with restic (the repository password is required; there is no unencrypted mode). Every night after 03:00 the agent snapshots the database, memory, receipts, settings, group folders and the key for saved details to `cakeagent-backup` on your cloud remote. It keeps 7 daily, 4 weekly and 6 monthly snapshots.
+Backups are encrypted with restic (the password is required; there is no unencrypted mode). Every night after 03:00 the agent snapshots the database, memory, receipts, settings, group folders and the key for saved details to `cakeagent-backup` on your cloud drive. It keeps 7 daily, 4 weekly and 6 monthly snapshots. Set it up in the chat ("turn on the backup").
 
-**Store the backup password somewhere safe outside the server** (a password manager). Without it the backup cannot be read — by anyone, including you.
+**Keep the backup password in your password manager.** Without it the backup cannot be read — by anyone, including you.
 
-Restore on a new server:
+**Monthly test read.** Once a month the agent checks the backup and reads back one twelfth of the stored data, a different twelfth each month, so a year covers all of it. You only hear about it if something is wrong; `/backup` shows the last result and `/backup check` runs one now.
 
-1. Install CakeAgent with `setup.sh` and set up the same cloud remote. Then stop the service: `sudo systemctl stop cakeagent`
-2. `cd /opt/cakeagent && sudo -u cakeagent RESTIC_PASSWORD='…' RCLONE_CONFIG=data/rclone/rclone.conf restic -r rclone:cloud:cakeagent-backup restore latest --target /tmp/restore`
-3. Copy the data back: `sudo cp -a /tmp/restore/data/. data/ && sudo cp -a /tmp/restore/groups/. groups/`
-4. Put the database in place: `sudo rm -f data/store.db-wal data/store.db-shm && sudo cp data/backup/store.db data/store.db`
-5. Restore the key for saved details: `sudo cp data/backup/vault.key /etc/credstore/cakeagent-vault && sudo chmod 600 /etc/credstore/cakeagent-vault && sudo rm -f /etc/credstore.encrypted/cakeagent-vault`, then `sudo bash setup.sh update` to rewrite the service drop-in
-6. `sudo chown -R cakeagent:cakeagent data groups && sudo systemctl start cakeagent && sudo rm -rf /tmp/restore`
+**Restore** (same server or a new one):
+
+1. On a new server: install CakeAgent and say yes to the cloud drive. In the chat, connect the same drive, then say "turn on the backup" and give the **old** backup password. The agent finds the existing backup.
+2. Say "restore the backup", pick a snapshot (usually the newest) and confirm with the button.
+
+The agent downloads the snapshot, checks the database and re-encrypts saved details to the new server's key, then swaps the files in and restarts. It keeps this server's drive login, backup settings and each group's `CLAUDE.md` (those ship with the code). The replaced files stay in `data/.pre-restore` for 7 days. With the privilege split on, run it once more afterwards ("turn on the privilege split") so restored folders get the right permissions. The restore needs free disk space for one extra copy of the data while it runs.
 
 ---
 

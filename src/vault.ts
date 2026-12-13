@@ -140,3 +140,32 @@ export function validateAddress(a: PostalAddress): string | null {
   if (a.phone && !/^\+?[0-9 ()-]{6,20}$/.test(a.phone)) return 'Phone number looks invalid.';
   return null;
 }
+
+/**
+ * Restore onto another server: re-encrypt every vault row of a restored
+ * database from the backup's key to this server's key. Throws (and changes
+ * nothing) if any row does not decrypt with oldKey.
+ */
+export function reencryptVault(db: import('better-sqlite3').Database, oldKey: Buffer): number {
+  if (oldKey.length !== 32) throw new Error('The backup\'s vault key is damaged.');
+  const has = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'vault'").get();
+  if (!has) return 0;
+  const rows = db.prepare('SELECT name, kind, iv, tag, data FROM vault').all() as
+    Array<{ name: string; kind: VaultKind; iv: Buffer; tag: Buffer; data: Buffer }>;
+  const out = rows.map(r => {
+    const aad = Buffer.from(`${r.name}\0${r.kind}`);
+    const d = createDecipheriv('aes-256-gcm', oldKey, r.iv);
+    d.setAAD(aad);
+    d.setAuthTag(r.tag);
+    const plain = Buffer.concat([d.update(r.data), d.final()]);
+    const iv = randomBytes(12);
+    const c = createCipheriv('aes-256-gcm', need(), iv);
+    c.setAAD(aad);
+    const data = Buffer.concat([c.update(plain), c.final()]);
+    plain.fill(0);
+    return { name: r.name, iv, tag: c.getAuthTag(), data };
+  });
+  const upd = db.prepare('UPDATE vault SET iv = ?, tag = ?, data = ? WHERE name = ?');
+  db.transaction(() => { for (const r of out) upd.run(r.iv, r.tag, r.data, r.name); })();
+  return out.length;
+}

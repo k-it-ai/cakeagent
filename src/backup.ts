@@ -43,22 +43,23 @@ export function backupExcludes(rootDir: string, dataDir: string): string[] {
   return [
     `${d}/store.db`, `${d}/store.db-wal`, `${d}/store.db-shm`,
     `${d}/tmp`, `${d}/models`, `${d}/.restic-cache`, `${d}/browser`,
+    `${d}/.restore`, `${d}/.pre-restore`,
   ];
 }
 
-function resticEnv(dataDir: string): NodeJS.ProcessEnv {
+function resticEnv(dataDir: string, repo?: string): NodeJS.ProcessEnv {
   return {
     PATH: process.env.PATH, HOME: process.env.HOME,
-    RESTIC_REPOSITORY: configValue('BACKUP_REPO') ?? undefined,
+    RESTIC_REPOSITORY: repo ?? configValue('BACKUP_REPO') ?? undefined,
     RESTIC_PASSWORD: configValue('RESTIC_PASSWORD') ?? undefined,
     RESTIC_CACHE_DIR: join(dataDir, '.restic-cache'),
     RCLONE_CONFIG: join(dataDir, 'rclone', 'rclone.conf'),
   };
 }
 
-function restic(dataDir: string, cwd: string, args: string[], timeoutMs = 3600_000): Promise<string> {
+export function restic(dataDir: string, cwd: string, args: string[], timeoutMs = 3600_000, repo?: string): Promise<string> {
   return new Promise((resolve, reject) => {
-    execFile('restic', args, { cwd, timeout: timeoutMs, maxBuffer: 8 * 1024 * 1024, env: resticEnv(dataDir) },
+    execFile('restic', args, { cwd, timeout: timeoutMs, maxBuffer: 8 * 1024 * 1024, env: resticEnv(dataDir, repo) },
       (err, stdout, stderr) => {
         if (err) reject(new Error((stderr || err.message).trim().slice(-400)));
         else resolve(stdout);
@@ -73,11 +74,14 @@ function vaultKeyPath(dataDir: string): string | null {
   return existsSync(dev) ? dev : null;
 }
 
+// One restic operation at a time (backup, check, restore).
 let running = false;
 export function backupRunning(): boolean { return running; }
+export function claimBackupLock(): boolean { if (running) return false; running = true; return true; }
+export function releaseBackupLock(): void { running = false; }
 
 export async function runBackup(rootDir: string, dataDir: string): Promise<BackupStatus> {
-  if (!backupConfigured()) return { at: new Date().toISOString(), ok: false, error: 'Backup is not set up (run setup.sh again and enable it).' };
+  if (!backupConfigured()) return { at: new Date().toISOString(), ok: false, error: 'Backup is not set up yet. Ask me in the chat to set it up.' };
   if (running) return { at: new Date().toISOString(), ok: false, error: 'A backup is already running.' };
   running = true;
   const started = Date.now();
@@ -131,14 +135,65 @@ export async function runBackup(rootDir: string, dataDir: string): Promise<Backu
   return status;
 }
 
+// --- Monthly test read --------------------------------------------------------
+// A backup nobody has read back is a hope, not a backup. Once a month restic
+// verifies the repository structure and reads one twelfth of the stored data
+// (a different twelfth each month, so a year covers everything).
+
+export interface CheckStatus { at: string; ok: boolean; subset: string; error?: string; seconds?: number }
+const CHECK_KEY = 'backup:last_check';
+
+export function lastCheck(): CheckStatus | null {
+  const raw = getKv(CHECK_KEY);
+  if (!raw) return null;
+  try { return JSON.parse(raw) as CheckStatus; } catch { return null; }
+}
+
+/** Month 1..12 → "1/12".."12/12". */
+export function checkSubset(now: Date): string {
+  return `${now.getMonth() + 1}/12`;
+}
+
+/** After a successful backup exists: every 30 days, an hour after the backup window; a failure is retried after a day. */
+export function checkDue(now: Date, last: CheckStatus | null, backup: BackupStatus | null): boolean {
+  if (!backup?.ok) return false;
+  if (now.getHours() < BACKUP_HOUR + 1) return false;
+  if (!last) return true;
+  const since = now.getTime() - Date.parse(last.at);
+  return last.ok ? since > 30 * 86400_000 : since > 86400_000;
+}
+
+export async function runBackupCheck(rootDir: string, dataDir: string, now = new Date()): Promise<CheckStatus> {
+  const subset = checkSubset(now);
+  if (!backupConfigured()) return { at: now.toISOString(), ok: false, subset, error: 'Backup is not set up yet.' };
+  if (!claimBackupLock()) return { at: now.toISOString(), ok: false, subset, error: 'A backup is already running.' };
+  const started = Date.now();
+  let status: CheckStatus;
+  try {
+    await restic(dataDir, rootDir, ['check', `--read-data-subset=${subset}`], 6 * 3600_000);
+    status = { at: new Date().toISOString(), ok: true, subset, seconds: Math.round((Date.now() - started) / 1000) };
+    log.info({ context: 'backup', subset, seconds: status.seconds }, 'Backup check passed');
+  } catch (err) {
+    status = { at: new Date().toISOString(), ok: false, subset, error: (err as Error).message };
+    log.error({ context: 'backup', err: status.error }, 'Backup check failed');
+  } finally {
+    releaseBackupLock();
+  }
+  setKv(CHECK_KEY, JSON.stringify(status));
+  return status;
+}
+
 export function backupReport(): string {
-  if (!backupConfigured()) return 'Backup is off. Run `sudo bash setup.sh` again and answer yes to the backup question to turn it on.';
+  if (!backupConfigured()) return 'Backup is off. Ask me to set it up (it needs a connected cloud drive).';
   const last = lastBackup();
   const lines = ['Backup: encrypted (restic), nightly after 03:00.'];
   if (running) lines.push('A backup is running right now.');
   if (!last) lines.push('No backup has run yet.');
   else if (last.ok) lines.push(`Last backup: ${last.at.slice(0, 16).replace('T', ' ')} UTC, snapshot ${last.snapshot ?? '?'} (${last.seconds ?? '?'}s).`);
   else lines.push(`Last attempt failed at ${last.at.slice(0, 16).replace('T', ' ')} UTC: ${last.error}`);
-  lines.push('`/backup now` runs one right away.');
+  const check = lastCheck();
+  if (check?.ok) lines.push(`Last test read (monthly): ${check.at.slice(0, 10)}, part ${check.subset} of the data, no errors.`);
+  else if (check) lines.push(`Last test read FAILED on ${check.at.slice(0, 10)}: ${check.error}`);
+  lines.push('`/backup now` runs one right away, `/backup check` test-reads it.');
   return lines.join('\n');
 }
