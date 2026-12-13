@@ -6,6 +6,7 @@ import type { MessageStructureObject } from 'imapflow';
 import nodemailer from 'nodemailer';
 import MailComposer from 'nodemailer/lib/mail-composer/index.js';
 import { htmlToText } from '../tools.js';
+import { configValue } from '../secrets.js';
 
 export interface MailSummary {
   uid: number;
@@ -25,24 +26,26 @@ export interface MailMessage extends MailSummary {
 }
 
 export function mailConfigured(env = process.env): boolean {
-  return !!(env.MAIL_ADDRESS && env.MAIL_IMAP_HOST && env.MAIL_PASSWORD);
+  return !!(configValue('MAIL_ADDRESS', env) && configValue('MAIL_IMAP_HOST', env) && configValue('MAIL_PASSWORD', env));
 }
 
-function cfg() {
-  const address = process.env.MAIL_ADDRESS ?? '';
+export interface MailConfig { address: string; user: string; pass: string; imapHost: string; imapPort: number; smtpHost: string; smtpPort: number }
+
+function cfg(): MailConfig {
+  const v = (k: string) => configValue(k) ?? '';
+  const address = v('MAIL_ADDRESS');
   return {
     address,
-    user: process.env.MAIL_USERNAME || address,
-    pass: process.env.MAIL_PASSWORD ?? '',
-    imapHost: process.env.MAIL_IMAP_HOST ?? '',
-    imapPort: Number(process.env.MAIL_IMAP_PORT || 993),
-    smtpHost: process.env.MAIL_SMTP_HOST ?? '',
-    smtpPort: Number(process.env.MAIL_SMTP_PORT || 465),
+    user: v('MAIL_USERNAME') || address,
+    pass: v('MAIL_PASSWORD'),
+    imapHost: v('MAIL_IMAP_HOST'),
+    imapPort: Number(v('MAIL_IMAP_PORT') || 993),
+    smtpHost: v('MAIL_SMTP_HOST'),
+    smtpPort: Number(v('MAIL_SMTP_PORT') || 465),
   };
 }
 
-export function newImapClient(): ImapFlow {
-  const c = cfg();
+export function newImapClient(c: MailConfig = cfg()): ImapFlow {
   return new ImapFlow({
     host: c.imapHost, port: c.imapPort, secure: true,
     auth: { user: c.user, pass: c.pass },
@@ -261,14 +264,34 @@ export async function saveDraft(m: OutgoingMail): Promise<string> {
   });
 }
 
-export async function sendMail(m: OutgoingMail): Promise<string> {
-  const c = cfg();
-  if (!c.smtpHost) throw new Error('No SMTP server configured');
-  const transport = nodemailer.createTransport({
+function smtpTransport(c: MailConfig) {
+  return nodemailer.createTransport({
     host: c.smtpHost, port: c.smtpPort, secure: c.smtpPort === 465,
     requireTLS: c.smtpPort !== 465,
     auth: { user: c.user, pass: c.pass },
+    connectionTimeout: 20_000,
   });
+}
+
+/** Log in to IMAP and SMTP once with the given settings (chat setup). */
+export async function testMailLogin(c: MailConfig): Promise<void> {
+  const client = newImapClient(c);
+  try {
+    await client.connect();
+  } catch (err) {
+    throw new Error(`IMAP login failed: ${(err as Error).message}`);
+  } finally {
+    await client.logout().catch(() => client.close());
+  }
+  if (c.smtpHost) {
+    try { await smtpTransport(c).verify(); } catch (err) { throw new Error(`SMTP login failed: ${(err as Error).message}`); }
+  }
+}
+
+export async function sendMail(m: OutgoingMail): Promise<string> {
+  const c = cfg();
+  if (!c.smtpHost) throw new Error('No SMTP server configured');
+  const transport = smtpTransport(c);
   const info = await transport.sendMail(mailOptions(m));
   return info.messageId;
 }

@@ -4,6 +4,7 @@
 import { DAVClient } from 'tsdav';
 import type { DAVCalendar } from 'tsdav';
 import { randomUUID } from 'node:crypto';
+import { configValue } from '../secrets.js';
 
 export interface CalendarEvent {
   calendar: string;
@@ -16,16 +17,26 @@ export interface CalendarEvent {
 }
 
 export function calendarConfigured(env = process.env): boolean {
-  return !!(env.CALDAV_URL && env.CALDAV_USERNAME && env.CALDAV_PASSWORD);
+  return !!(configValue('CALDAV_URL', env) && configValue('CALDAV_USERNAME', env) && configValue('CALDAV_PASSWORD', env));
 }
+
+/** Log in once to check URL and password (used by the chat setup). */
+export async function testCalendarLogin(url: string, username: string, password: string): Promise<number> {
+  const c = new DAVClient({ serverUrl: url, credentials: { username, password }, authMethod: 'Basic', defaultAccountType: 'caldav' });
+  await c.login();
+  return (await c.fetchCalendars()).filter(isEventCalendar).length;
+}
+
+/** Drop the cached client after the settings change. */
+export function resetCalendarClient(): void { cached = null; }
 
 let cached: { client: DAVClient; at: number } | null = null;
 
 async function client(): Promise<DAVClient> {
   if (cached && Date.now() - cached.at < 30 * 60_000) return cached.client;
   const c = new DAVClient({
-    serverUrl: process.env.CALDAV_URL!,
-    credentials: { username: process.env.CALDAV_USERNAME!, password: process.env.CALDAV_PASSWORD! },
+    serverUrl: configValue('CALDAV_URL') ?? '',
+    credentials: { username: configValue('CALDAV_USERNAME') ?? '', password: configValue('CALDAV_PASSWORD') ?? '' },
     authMethod: 'Basic',
     defaultAccountType: 'caldav',
   });

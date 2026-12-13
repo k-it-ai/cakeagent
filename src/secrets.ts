@@ -19,7 +19,7 @@ import { tool } from '@anthropic-ai/claude-agent-sdk';
 import type { SdkMcpToolDefinition } from '@anthropic-ai/claude-agent-sdk';
 import * as z from 'zod';
 import { vaultDelete, vaultGet, vaultList, vaultSet } from './vault.js';
-import { logAudit } from './store.js';
+import { getKv, logAudit, setKv } from './store.js';
 import type { RunState } from './types.js';
 
 export const SECRET_NAME_RE = /^[a-z][a-z0-9_]{1,40}$/;
@@ -39,11 +39,26 @@ export function setSecret(name: string, value: string): void {
   vaultSet(SECRET_PREFIX + name, 'secret', value);
 }
 
-/** A setting that may come from .env (setup.sh) or from the vault (chat). */
+/**
+ * A setting that may come from .env (setup.sh) or from the chat setup:
+ * plain values (addresses, hosts) in the KV store, passwords and keys in the
+ * vault under the lowercased name (MAIL_PASSWORD → secret "mail_password").
+ */
 export function configValue(envName: string, env = process.env): string | null {
   const fromEnv = env[envName]?.trim();
   if (fromEnv) return fromEnv;
+  let plain: string | null = null;
+  try { plain = getKv(CONFIG_PREFIX + envName); } catch { /* store not ready */ }
+  if (plain) return plain;
   return getSecret(envName.toLowerCase());
+}
+
+const CONFIG_PREFIX = 'config:';
+
+/** Store a non-secret setting from the chat setup ('' clears it). */
+export function setConfig(envName: string, value: string): void {
+  if (!/^[A-Z][A-Z0-9_]{1,40}$/.test(envName)) throw new Error('Invalid setting name');
+  setKv(CONFIG_PREFIX + envName, value);
 }
 
 export function listSecretNames(): string[] {

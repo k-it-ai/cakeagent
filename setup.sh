@@ -1311,6 +1311,8 @@ if ask_yes "Connect your email (read, sort, draft; send only after you approve)?
     MAIL_PASSWORD="${MAIL_PASSWORD// /}"
     if env_safe "$MAIL_ADDRESS$IMAP$SMTP$MAIL_PASSWORD" && [[ "$IMAP" =~ ^[A-Za-z0-9.-]+$ ]] && [[ "$SMTP" =~ ^[A-Za-z0-9.-]+$ ]]; then
       EXTRA_LINES+=("MAIL_ADDRESS=${MAIL_ADDRESS}" "MAIL_IMAP_HOST=${IMAP}" "MAIL_SMTP_HOST=${SMTP}" "MAIL_PASSWORD=${MAIL_PASSWORD}")
+      # iCloud accepts SMTP only on 587 (STARTTLS); the default is 465.
+      [ "$SMTP" = "smtp.mail.me.com" ] && EXTRA_LINES+=("MAIL_SMTP_PORT=587")
       echo "   ✅ Mail saved (tested on start)"
       case "$DOMAIN" in
         icloud.com|me.com|mac.com)

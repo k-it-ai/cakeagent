@@ -1,0 +1,154 @@
+// Connecting mail and calendar from the chat. The password is collected with
+// ask_secret (never typed into the normal chat); the owner confirms the exact
+// servers on a card before the password is sent anywhere, so an injected
+// instruction cannot point it at a lookalike server. A real login test runs
+// before anything is saved.
+
+import { tool } from '@anthropic-ai/claude-agent-sdk';
+import type { SdkMcpToolDefinition } from '@anthropic-ai/claude-agent-sdk';
+import * as z from 'zod';
+import { configValue, getSecret, setConfig, setSecret } from '../secrets.js';
+import { requestApproval } from '../approvals.js';
+import { logAudit } from '../store.js';
+import { testMailLogin } from './mail.js';
+import type { MailConfig } from './mail.js';
+import { resetCalendarClient, testCalendarLogin } from './calendar.js';
+import type { RunState } from '../types.js';
+
+export interface MailPreset { imap: string; smtp: string; smtpPort: number; note: string; caldav?: string }
+
+// Hosts and ports from the providers' own help pages (Gmail and Fastmail are
+// the long-standing documented values). The login test catches any drift.
+export const MAIL_PRESETS: Record<string, MailPreset> = {
+  'gmail.com': { imap: 'imap.gmail.com', smtp: 'smtp.gmail.com', smtpPort: 465, note: 'Needs an app password: myaccount.google.com/apppasswords (2-step verification must be on).' },
+  'icloud.com': { imap: 'imap.mail.me.com', smtp: 'smtp.mail.me.com', smtpPort: 587, note: 'Needs an app-specific password: account.apple.com → Sign-In and Security → App-Specific Passwords.', caldav: 'https://caldav.icloud.com' },
+  'gmx.net': { imap: 'imap.gmx.net', smtp: 'mail.gmx.net', smtpPort: 587, note: 'Turn on "POP3/IMAP access" in the GMX settings first.' },
+  'web.de': { imap: 'imap.web.de', smtp: 'smtp.web.de', smtpPort: 587, note: 'Turn on "POP3/IMAP access" in the WEB.DE settings first.' },
+  'yahoo.com': { imap: 'imap.mail.yahoo.com', smtp: 'smtp.mail.yahoo.com', smtpPort: 465, note: 'Needs an app password: Yahoo account security → Generate app password.' },
+  'fastmail.com': { imap: 'imap.fastmail.com', smtp: 'smtp.fastmail.com', smtpPort: 465, note: 'Needs an app password (Settings → Privacy & Security). Not available on the Basic plan.', caldav: 'https://caldav.fastmail.com/' },
+};
+const ALIASES: Record<string, string> = {
+  'googlemail.com': 'gmail.com', 'me.com': 'icloud.com', 'mac.com': 'icloud.com',
+  'gmx.de': 'gmx.net', 'gmx.at': 'gmx.net', 'gmx.ch': 'gmx.net', 'yahoo.de': 'yahoo.com', 'fastmail.fm': 'fastmail.com',
+};
+const OAUTH_ONLY = new Set(['outlook.com', 'hotmail.com', 'live.com', 'msn.com', 'outlook.de', 'hotmail.de']);
+
+export function mailPreset(address: string): MailPreset | 'oauth' | null {
+  const domain = address.split('@')[1]?.toLowerCase() ?? '';
+  if (OAUTH_ONLY.has(domain)) return 'oauth';
+  return MAIL_PRESETS[ALIASES[domain] ?? domain] ?? null;
+}
+
+const HOST_RE = /^(?=.{4,253}$)[a-z0-9-]+(\.[a-z0-9-]+)+$/i;
+const PRIVATE_HOST = /^(localhost|.*\.local|.*\.internal|\d+\.\d+\.\d+\.\d+)$/i;
+
+/** Mail server names only: no IPs or local names (the password goes there). */
+export function validHost(h: string): boolean {
+  return HOST_RE.test(h) && !PRIVATE_HOST.test(h);
+}
+
+export function validCaldavUrl(u: string): boolean {
+  try {
+    const url = new URL(u);
+    return url.protocol === 'https:' && validHost(url.hostname) && !url.username && !url.password;
+  } catch { return false; }
+}
+
+export function connectionTools(state: RunState, onChanged: () => void): Array<SdkMcpToolDefinition<any>> { // eslint-disable-line @typescript-eslint/no-explicit-any
+  const text = (t: string) => ({ content: [{ type: 'text' as const, text: t }] });
+  const mainOnly = () => state.currentGroupFolder === 'main' ? null : text('Only available in the main chat.');
+  return [
+    tool(
+      'connect_mail',
+      'Connect the owner\'s mailbox (IMAP/SMTP) from the chat. First call with just the address: it returns the provider\'s settings and what the owner must prepare ' +
+      '(usually an app password). Then ask_secret name "mail_password", then call again with confirm=true. Hosts are needed only for providers without a preset ' +
+      '(look them up on the provider\'s help page). Outlook/Hotmail need OAuth: offer their MCP integration instead.',
+      {
+        address: z.string().regex(/^[^\s@]+@[^\s@]+\.[^\s@]+$/).max(200),
+        imap_host: z.string().max(253).optional(),
+        smtp_host: z.string().max(253).optional(),
+        smtp_port: z.union([z.literal(465), z.literal(587)]).optional(),
+        username: z.string().max(200).optional().describe('Only if the login name differs from the address'),
+        confirm: z.boolean().optional().describe('true once the password was collected with ask_secret'),
+      },
+      async (a) => {
+        const blocked = mainOnly(); if (blocked) return blocked;
+        const preset = mailPreset(a.address);
+        if (preset === 'oauth') return text('Outlook/Hotmail accounts only allow OAuth sign-in for mail apps, not passwords. Offer the Outlook MCP integration (search_mcp_registry) instead.');
+        const imap = (a.imap_host ?? preset?.imap ?? '').toLowerCase();
+        const smtp = (a.smtp_host ?? preset?.smtp ?? '').toLowerCase();
+        const smtpPort = a.smtp_port ?? preset?.smtpPort ?? 465;
+        if (!imap || !smtp) return text('No preset for this provider: find its IMAP and SMTP server names on its help page and call again with imap_host and smtp_host.');
+        if (!validHost(imap) || !validHost(smtp)) return text('Those server names do not look valid.');
+        if (!a.confirm) {
+          return text(`Settings: IMAP ${imap}:993, SMTP ${smtp}:${smtpPort}. ${preset?.note ?? 'Most providers need an app password for mail apps.'}\n` +
+            'Next: explain this to the owner in one or two lines, then ask_secret name "mail_password", then call connect_mail again with confirm=true.');
+        }
+        const pass = getSecret('mail_password');
+        if (!pass) return text('No password yet: ask_secret name "mail_password" first.');
+        const ok = await requestApproval({
+          title: `📬 Connect mail ${a.address}`,
+          detail: `Servers: ${imap} (IMAP) · ${smtp}:${smtpPort} (SMTP)\nYour password is sent only to these servers.`,
+          reason: 'I will read and sort your mail; sending always asks you first.',
+        }, state);
+        if (ok !== 'approved') return text('Not approved. Nothing saved.');
+        const cfg: MailConfig = { address: a.address, user: a.username || a.address, pass, imapHost: imap, imapPort: 993, smtpHost: smtp, smtpPort };
+        try {
+          await testMailLogin(cfg);
+        } catch (err) {
+          return text(`${(err as Error).message.slice(0, 300)}\nCommon causes: normal password instead of an app password, IMAP access switched off, wrong server. Nothing was saved; the password stays stored for the next try (or ask_secret again).`);
+        }
+        setConfig('MAIL_ADDRESS', a.address);
+        setConfig('MAIL_USERNAME', a.username && a.username !== a.address ? a.username : '');
+        setConfig('MAIL_IMAP_HOST', imap);
+        setConfig('MAIL_IMAP_PORT', '993');
+        setConfig('MAIL_SMTP_HOST', smtp);
+        setConfig('MAIL_SMTP_PORT', String(smtpPort));
+        logAudit('connect_mail', `${a.address} via ${imap}/${smtp}`);
+        onChanged();
+        const cal = preset && preset.caldav ? ` This provider also has a calendar: offer connect_calendar (same app password, same_as_mail=true).` : '';
+        return text(`Mail connected and tested. I now watch the inbox for important mail.${cal}`);
+      },
+    ),
+    tool(
+      'connect_calendar',
+      'Connect a CalDAV calendar (iCloud, Fastmail, Nextcloud, mailbox.org …). For iCloud/Fastmail the URL is known; otherwise find the CalDAV URL on the provider\'s help page. ' +
+      'Password: same_as_mail=true reuses the mail app password, else ask_secret name "caldav_password" first. Google Calendar needs OAuth: offer its MCP integration.',
+      {
+        url: z.string().max(500).optional(),
+        username: z.string().max(200).optional().describe('Defaults to the connected mail address'),
+        same_as_mail: z.boolean().optional(),
+      },
+      async (a) => {
+        const blocked = mainOnly(); if (blocked) return blocked;
+        const mailAddress = configValue('MAIL_ADDRESS') ?? undefined;
+        const username = a.username ?? mailAddress;
+        const presetUrl = mailAddress ? (() => { const p = mailPreset(mailAddress); return p && p !== 'oauth' ? p.caldav : undefined; })() : undefined;
+        const url = a.url ?? presetUrl;
+        if (!url || !username) return text('Need the CalDAV URL and the username (usually the email address).');
+        if (!validCaldavUrl(url)) return text('The calendar URL must be an https address of a public server.');
+        const pass = a.same_as_mail ? getSecret('mail_password') : getSecret('caldav_password');
+        if (!pass) return text(a.same_as_mail ? 'No mail password stored.' : 'No password yet: ask_secret name "caldav_password" first.');
+        const ok = await requestApproval({
+          title: `📅 Connect calendar ${username}`,
+          detail: `Server: ${new URL(url).hostname}\nYour password is sent only to this server.`,
+          reason: 'I will read your events and add new ones you ask for.',
+        }, state);
+        if (ok !== 'approved') return text('Not approved. Nothing saved.');
+        let count = 0;
+        try {
+          count = await testCalendarLogin(url, username, pass);
+        } catch (err) {
+          return text(`Calendar login failed: ${(err as Error).message.slice(0, 300)}. Nothing was saved.`);
+        }
+        if (a.same_as_mail) setSecret('caldav_password', pass);
+        setConfig('CALDAV_URL', url);
+        setConfig('CALDAV_USERNAME', username);
+        resetCalendarClient();
+        logAudit('connect_calendar', `${username} via ${new URL(url).hostname}`);
+        onChanged();
+        return text(`Calendar connected (${count} calendar${count === 1 ? '' : 's'} found). I will remind the owner of upcoming events.`);
+      },
+    ),
+  ];
+}

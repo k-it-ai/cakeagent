@@ -11,6 +11,7 @@ import {
 import type { Lane, RateLimitInfo, UsageAlert } from './usage.js';
 import { safeUpdate, savePendingUpdate, takePendingUpdate, writeHealthMarker } from './update.js';
 import { jobTools, jobsAvailable, pendingJob, startJob, watchPendingJob } from './jobs.js';
+import { connectionTools } from './connectors/setup.js';
 import { backupConfigured, backupDue, backupReport, backupRunning, lastBackup, runBackup } from './backup.js';
 import { initApprovals, resolveApproval, rejectAllApprovals, approvalTools } from './approvals.js';
 import { browserTools, stopBrowser } from './browser.js';
@@ -941,6 +942,7 @@ function featureTools(state: RunState) {
     ...approvalTools(state),
     ...secretTools(state, config.telegramChatId),
     ...jobTools(state, config.telegramChatId, (chatId, t) => telegram.send(chatId, t)),
+    ...connectionTools(state, () => restartWatchers()),
     ...personaTools(state, config.dataDir, {
       setName: (name) => telegram.setName(name),
       setPhoto: (png) => telegram.setProfilePhoto(png),
@@ -1435,14 +1437,22 @@ async function handleInvoiceChoice(data: string): Promise<string> {
   return m[2] === 'a' ? 'Filing this one, and future invoices automatically.' : 'Filing this one.';
 }
 
-const watchers = startWatchers({
-  send: (text, opts) => telegram.send(config.telegramChatId, text, opts),
-  sendButtons: (text, buttons, opts) => telegram.sendButtons(config.telegramChatId, text, buttons, opts),
+const watcherDeps = {
+  send: (text: string, opts?: { silent?: boolean }) => telegram.send(config.telegramChatId, text, opts),
+  sendButtons: (text: string, buttons: Array<Array<{ text: string; data: string }>>, opts?: { silent?: boolean }) =>
+    telegram.sendButtons(config.telegramChatId, text, buttons, opts),
   triage: triageMail,
   isPaused: () => !!getPause(),
   settings: () => store.loadSettings(),
   onInvoice: onInvoiceMail,
-});
+};
+let watchers = startWatchers(watcherDeps);
+
+/** Mail or calendar were connected from the chat: watch them right away. */
+function restartWatchers(): void {
+  const old = watchers;
+  old.stop().catch(() => {}).finally(() => { if (watchers === old) watchers = startWatchers(watcherDeps); });
+}
 
 const abortController = new AbortController();
 const lastProcessed = new Map<string, number>();

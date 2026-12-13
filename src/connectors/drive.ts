@@ -4,9 +4,10 @@
 
 import { execFile } from 'node:child_process';
 import { join } from 'node:path';
+import { configValue } from '../secrets.js';
 
 export function driveConfigured(env = process.env): boolean {
-  return !!env.RCLONE_REMOTE;
+  return !!configValue('RCLONE_REMOTE', env);
 }
 
 /** Remote-relative path: no traversal, no option injection, no control chars. */
@@ -32,7 +33,7 @@ export function rclone(dataDir: string, args: string[], timeoutMs = 120_000): Pr
 }
 
 export function remote(path: string): string {
-  return `${process.env.RCLONE_REMOTE}:${path}`;
+  return `${configValue('RCLONE_REMOTE')}:${path}`;
 }
 
 export async function driveList(dataDir: string, path: string): Promise<Array<{ path: string; size: number; isDir: boolean; modified: string }>> {

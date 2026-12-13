@@ -10,6 +10,7 @@ import { copyFileSync, chmodSync, existsSync, mkdirSync, rmSync } from 'node:fs'
 import { join, relative } from 'node:path';
 import { getDb, getKv, setKv } from './store.js';
 import { log } from './logger.js';
+import { configValue } from './secrets.js';
 
 export interface BackupStatus { at: string; ok: boolean; snapshot?: string; error?: string; seconds?: number }
 
@@ -18,7 +19,7 @@ const PRUNE_KEY = 'backup:last_prune';
 const BACKUP_HOUR = 3;
 
 export function backupConfigured(env = process.env): boolean {
-  return !!(env.BACKUP_REPO && env.RESTIC_PASSWORD);
+  return !!(configValue('BACKUP_REPO', env) && configValue('RESTIC_PASSWORD', env));
 }
 
 export function lastBackup(): BackupStatus | null {
@@ -48,8 +49,8 @@ export function backupExcludes(rootDir: string, dataDir: string): string[] {
 function resticEnv(dataDir: string): NodeJS.ProcessEnv {
   return {
     PATH: process.env.PATH, HOME: process.env.HOME,
-    RESTIC_REPOSITORY: process.env.BACKUP_REPO,
-    RESTIC_PASSWORD: process.env.RESTIC_PASSWORD,
+    RESTIC_REPOSITORY: configValue('BACKUP_REPO') ?? undefined,
+    RESTIC_PASSWORD: configValue('RESTIC_PASSWORD') ?? undefined,
     RESTIC_CACHE_DIR: join(dataDir, '.restic-cache'),
     RCLONE_CONFIG: join(dataDir, 'rclone', 'rclone.conf'),
   };
