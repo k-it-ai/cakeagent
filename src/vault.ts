@@ -8,7 +8,7 @@
 // `secret` (passwords) are never returned to the agent.
 
 import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { closeSync, constants, fstatSync, openSync, readSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { getDb } from './store.js';
 import { log } from './logger.js';
@@ -18,15 +18,41 @@ export type VaultKind = 'address' | 'personal' | 'secret';
 
 let key: Buffer | null = null;
 
+/** First 32 bytes of a regular file, opened without following symlinks; null if absent. */
+function readKeyFile(path: string): Buffer | null {
+  let fd: number;
+  try {
+    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    throw err;
+  }
+  try {
+    if (!fstatSync(fd).isFile()) return null;
+    const buf = Buffer.alloc(32);
+    return buf.subarray(0, readSync(fd, buf, 0, 32, 0));
+  } finally {
+    closeSync(fd);
+  }
+}
+
 export function initVault(dataDir: string): boolean {
   const credDir = process.env.CREDENTIALS_DIRECTORY;
   try {
-    if (credDir && existsSync(join(credDir, 'cakeagent-vault'))) {
-      key = readFileSync(join(credDir, 'cakeagent-vault')).subarray(0, 32);
+    // Read directly instead of checking first, so the file cannot change
+    // between the check and the read.
+    const fromCred = credDir ? readKeyFile(join(credDir, 'cakeagent-vault')) : null;
+    if (fromCred) {
+      key = fromCred;
     } else {
       const devKey = join(dataDir, 'vault.key');
-      if (!existsSync(devKey)) writeFileSync(devKey, randomBytes(32), { mode: 0o600, flag: 'wx' });
-      key = readFileSync(devKey);
+      try {
+        writeFileSync(devKey, randomBytes(32), { mode: 0o600, flag: 'wx' });
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+      }
+      key = readKeyFile(devKey);
+      if (!key) throw new Error('data/vault.key is not a regular file');
       log.warn({ context: 'vault' }, 'No systemd credential; using data/vault.key (development mode)');
     }
     if (key.length !== 32) throw new Error('vault key must be 32 bytes');

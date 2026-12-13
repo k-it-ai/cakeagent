@@ -71,7 +71,7 @@ function unescapeText(v: string): string {
 }
 
 function escapeText(v: string): string {
-  return v.replace(/\\/g, '\\\\').replace(/;/g, '\;').replace(/,/g, '\\,').replace(/\r?\n/g, '\\n');
+  return v.replace(/\\/g, '\\\\').replace(/;/g, '\\;').replace(/,/g, '\\,').replace(/\r?\n/g, '\\n');
 }
 
 /** ICS date → ISO string. Floating/TZID times are reported as local wall time. */

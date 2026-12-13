@@ -57,6 +57,10 @@ test('calendar: built events escape text and cannot inject properties', () => {
   assert.doesNotMatch(ics, /\r\nATTENDEE/);
   assert.match(ics, /SUMMARY:Lunch\\nATTENDEE:mailto:x@evil\.example/);
   assert.match(ics, /DTSTART:20261214T120000Z/);
+  const semi = buildEventIcs({ summary: 'Dentist; bring card, 10€', start: new Date('2026-12-14T12:00:00Z'), end: new Date('2026-12-14T13:00:00Z') });
+  assert.match(semi, /SUMMARY:Dentist\\; bring card\\, 10€/);
+  const back = parseIcsEvents(semi)[0];
+  assert.equal(back.SUMMARY.value, 'Dentist; bring card, 10€');
 });
 
 test('drive: remote paths cannot traverse or inject options', () => {
