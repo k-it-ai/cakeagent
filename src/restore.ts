@@ -10,7 +10,7 @@
 // (those ship with the code).
 
 import { execFile } from 'node:child_process';
-import { cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, chmodSync } from 'node:fs';
+import { closeSync, constants, cpSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readSync, renameSync, rmSync, statSync, chmodSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import Database from 'better-sqlite3';
 import { tool, type SdkMcpToolDefinition } from '@anthropic-ai/claude-agent-sdk';
@@ -72,12 +72,15 @@ function move(src: string, dst: string): void {
   }
 }
 
+/** First 32 bytes of a regular file, opened without following symlinks (no check-then-read race). */
 function readKey(path: string): Buffer | null {
+  let fd: number;
+  try { fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW); } catch { return null; }
   try {
-    if (!lstatSync(path).isFile()) return null;
-    const b = readFileSync(path);
-    return b.length >= 32 ? b.subarray(0, 32) : null;
-  } catch { return null; }
+    if (!fstatSync(fd).isFile()) return null;
+    const buf = Buffer.alloc(32);
+    return readSync(fd, buf, 0, 32, 0) === 32 ? buf : null;
+  } catch { return null; } finally { closeSync(fd); }
 }
 
 /**
