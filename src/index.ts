@@ -27,6 +27,9 @@ import { buildIndex, migrateLegacyMemory } from './memory.js';
 import { initVault } from './vault.js';
 import { connectorTools } from './connectors/tools.js';
 import { receiptTools } from './receipts.js';
+import { startWatchers, watchTools, handleFeedback, triagePrompt, parseTriage } from './watchers.js';
+import type { MailCandidate } from './watchers.js';
+import { FAST_MODEL } from './provider.js';
 
 // Match the systemd unit's UMask even when running under `npm run dev`.
 // Temporary audio, generated files, and SQLite sidecars stay private.
@@ -282,14 +285,20 @@ initApprovals({
 
 const SYSTEM_TASKS: Array<{
   key: string;
-  settingsField: 'morningCheckinCron' | 'dreamCron';
+  settingsField: 'morningCheckinCron' | 'dreamCron' | 'eveningNoteCron';
   task: string;
   contextMode: 'group' | 'isolated';
 }> = [
   {
     key: 'system:morning-checkin',
     settingsField: 'morningCheckinCron',
-    task: 'Review your memory and any pending scheduled tasks. Send a brief morning summary to the user including: today\'s scheduled tasks, any recent items of note, and any action items. Be concise.',
+    task: 'Morning brief. Check watch_digest (sinceHours 14), today\'s calendar (calendar_list, if available) and list_schedules. Send one short, friendly message with: today\'s appointments and tasks, mail that needs attention, and any deadlines. Skip empty sections. Be concise.',
+    contextMode: 'isolated',
+  },
+  {
+    key: 'system:evening-note',
+    settingsField: 'eveningNoteCron',
+    task: 'Evening note. Be humble, warm and brief — a thoughtful friend, not a report. Open with a natural greeting such as "Good evening" and vary it from day to day. Look at watch_digest (sinceHours 12), tomorrow\'s calendar (calendar_list, if available), list_schedules and upcoming due dates (list_receipts). Mention only what is useful for tonight or tomorrow morning, at most one gentle suggestion. If there is nothing worth saying, send a short kind good-night line. Use send_message exactly once.',
     contextMode: 'isolated',
   },
   {
@@ -304,7 +313,10 @@ const SYSTEM_TASKS: Array<{
 // to the tools their prompts actually need so a malicious memory entry cannot
 // turn the nightly maintenance run into an unrestricted shell session.
 const SYSTEM_TASK_ALLOWED_TOOLS: Record<string, string[]> = {
-  'system:morning-checkin': ['mcp__cakeagent__send_message', 'mcp__cakeagent__list_schedules', 'mcp__cakeagent__read_memory'],
+  'system:morning-checkin': ['mcp__cakeagent__send_message', 'mcp__cakeagent__list_schedules', 'mcp__cakeagent__read_memory',
+    'mcp__cakeagent__watch_digest', 'mcp__cakeagent__calendar_list'],
+  'system:evening-note': ['mcp__cakeagent__send_message', 'mcp__cakeagent__list_schedules', 'mcp__cakeagent__read_memory',
+    'mcp__cakeagent__watch_digest', 'mcp__cakeagent__calendar_list', 'mcp__cakeagent__list_receipts'],
   'system:dream': ['mcp__cakeagent__update_memory', 'mcp__cakeagent__read_memory', 'mcp__cakeagent__rewrite_memory', 'mcp__cakeagent__send_message'],
 };
 
@@ -480,6 +492,9 @@ async function handleSettingsCallback(data: string, settings: CakeSettings, chat
     settings.thinkingLevel = val;
   } else if (key === 'morningCheckin') {
     settings.morningCheckinCron = settings.morningCheckinCron ? '' : DEFAULT_SETTINGS.morningCheckinCron;
+    systemTasksChanged = true;
+  } else if (key === 'eveningNote') {
+    settings.eveningNoteCron = settings.eveningNoteCron ? '' : DEFAULT_SETTINGS.eveningNoteCron;
     systemTasksChanged = true;
   } else if (key === 'voiceReceive' || key === 'voiceSend') {
     const wasOn = settings[key];
@@ -869,6 +884,7 @@ function featureTools(state: RunState) {
   return [
     ...connectorTools({ state, dataDir: config.dataDir, groupsDir, isAllowedOutboundFile: outbound }),
     ...receiptTools({ state, dataDir: config.dataDir, isAllowedOutboundFile: outbound }),
+    ...watchTools(state),
   ];
 }
 
@@ -1150,7 +1166,8 @@ async function executeScheduledTask(task: ScheduledTask): Promise<void> {
   try {
     const currentTask = store.getScheduleById(task.id);
     if (!currentTask || currentTask.status !== 'active') return;
-    const prompt = `[SCHEDULED TASK]\n\n${task.task}`;
+    const lang = store.loadSettings().language;
+    const prompt = `[SCHEDULED TASK]\n\n${task.task}${task.system && lang !== 'en' ? `\n\nWrite in the owner's language: ${lang}.` : ''}`;
     const sessionId = task.contextMode === 'group' ? (store.getSession(task.groupFolder) ?? undefined) : undefined;
     const currentSettings = store.loadSettings();
     run = makeRunContext(task.groupFolder, task.chatId);
@@ -1235,6 +1252,42 @@ const heartbeatInterval = setInterval(() => {
   }
 }, 5 * 60_000);
 
+// --- Watchers ---
+// Mail triage is a tool-less run on the fast model: the email text can only
+// influence a label, never an action.
+async function triageMail(items: MailCandidate[], s: CakeSettings) {
+  const run = makeRunContext('main', config.telegramChatId);
+  run.state.allowedTools = [];
+  run.state.label = 'mail triage';
+  const ctrl = beginRun('background', 'mail triage');
+  try {
+    let profile = '';
+    try { profile = buildIndex(config.dataDir).split('## Topics')[0]!.slice(0, 1200); } catch { /* none */ }
+    const { result } = await runAgent(
+      { prompt: triagePrompt(items, profile), groupFolder: 'main', chatId: config.telegramChatId },
+      {
+        picoServer: run.picoServer, hooks: run.hooks, groupsDir, allowedTools: [],
+        settings: { ...s, model: FAST_MODEL, thinkingLevel: 'off', agentTimeoutMs: 120_000 },
+        signal: ctrl.signal, ...usageDeps('background', 'mail triage'),
+      },
+    );
+    return parseTriage(result, items.map(i => i.uid));
+  } catch (err) {
+    log.warn({ context: 'watch-mail', err: (err as Error).message }, 'Triage run failed');
+    return [];
+  } finally {
+    activeRuns.delete(ctrl);
+  }
+}
+
+const watchers = startWatchers({
+  send: (text, opts) => telegram.send(config.telegramChatId, text, opts),
+  sendButtons: (text, buttons, opts) => telegram.sendButtons(config.telegramChatId, text, buttons, opts),
+  triage: triageMail,
+  isPaused: () => !!getPause(),
+  settings: () => store.loadSettings(),
+});
+
 const abortController = new AbortController();
 
 async function main() {
@@ -1265,6 +1318,11 @@ async function handleUpdate(update: TelegramUpdate, lastProcessed: Map<string, n
     }
     if (callbackGroup !== 'main') {
       await telegram.answerCallback(cq.id, 'Settings are only available in the main chat');
+      return;
+    }
+    if (cq.data.startsWith('fb:')) {
+      const answer = await handleFeedback(cq.data);
+      await telegram.answerCallback(cq.id, answer.slice(0, 190));
       return;
     }
     if (cq.data.startsWith('ap:')) {
@@ -1432,6 +1490,7 @@ async function shutdown() {
   clearInterval(schedulerInterval);
   clearInterval(heartbeatInterval);
   rejectAllApprovals();
+  await watchers.stop().catch(() => {});
   abortController.abort();
   await new Promise(r => setTimeout(r, 5000));
   store.closeDb();

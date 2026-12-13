@@ -199,6 +199,7 @@ function buildSettingsKeyboard(settings: CakeSettings): any {
       ],
       [
         btn(mark(!!settings.morningCheckinCron, 'Morning Brief'), 'morningCheckin:toggle'),
+        btn(mark(!!settings.eveningNoteCron, 'Evening Note'), 'eveningNote:toggle'),
       ],
     ],
   };
