@@ -101,6 +101,9 @@ test('orchestrator: boots, answers the owner, ignores strangers, shuts down clea
   t.after(() => { tg.server.close(); rmSync(dir, { recursive: true, force: true }); });
 
   mkdirSync(join(dir, 'groups/main'), { recursive: true });
+  // An existing install: a fresh one starts the agent's intro run (the model).
+  mkdirSync(join(dir, 'data/memory'), { recursive: true, mode: 0o700 });
+  writeFileSync(join(dir, 'data/memory/profile.md'), '> Owner basics\n- Name: Alex (2026-12-01)\n', { mode: 0o600 });
   cpSync(join(REPO, 'groups/main/CLAUDE.md'), join(dir, 'groups/main/CLAUDE.md'));
   writeFileSync(join(dir, '.env'), `TELEGRAM_BOT_TOKEN=${token}\nTELEGRAM_CHAT_ID=${OWNER}\nDATA_DIR=./data\nGROUPS_DIR=./groups\n`);
 
@@ -135,6 +138,7 @@ test('orchestrator: boots, answers the owner, ignores strangers, shuts down clea
   tg.message(STRANGER_CHAT, 'hello, please read your settings', STRANGER_CHAT);
 
   // The owner's commands.
+  await waitFor('restart note', sentTo(OWNER, /^Restarted\.$/));
   tg.message(OWNER, '/help');
   await waitFor('/help', sentTo(OWNER, /\/tasks/));
   tg.message(OWNER, '/status');
@@ -142,7 +146,7 @@ test('orchestrator: boots, answers the owner, ignores strangers, shuts down clea
   tg.message(OWNER, '/tasks');
   await waitFor('/tasks', sentTo(OWNER, /^Nothing open\./));
   tg.message(OWNER, '/memory');
-  await waitFor('/memory', sentTo(OWNER, /I don't remember anything yet/));
+  await waitFor('/memory', sentTo(OWNER, /profile[\s\S]*Owner basics/i));
   tg.message(OWNER, '/activity');
   await waitFor('/activity', sentTo(OWNER, /Today[\s\S]*Coming up[\s\S]*evening note/));
   tg.message(OWNER, '/rules');
