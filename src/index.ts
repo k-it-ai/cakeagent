@@ -42,6 +42,7 @@ import { receiptTools } from './receipts.js';
 import { taskTools, tasksView, handleTaskButton } from './tasks.js';
 import { routineTools, routinesFor, routinePrompt, ROUTINE_MARK } from './routines.js';
 import { moneyTools, PRICE_MARK, PRICE_WATCH_TOOLS } from './money.js';
+import { memoryView, handleMemoryButton, activityText } from './activity.js';
 import { startWatchers, watchTools, handleFeedback, triagePrompt, parseTriage } from './watchers.js';
 import type { MailCandidate } from './watchers.js';
 import { FAST_MODEL, DEFAULT_MODEL } from './provider.js';
@@ -271,6 +272,8 @@ function refreshBotCommands(force = false) {
     { command: 'resume', description: 'Resume background tasks' },
     { command: 'backup', description: 'Backup status (or /backup now)' },
     { command: 'tasks', description: 'Your to-dos and open loops' },
+    { command: 'activity', description: 'What I did today, what is coming up' },
+    { command: 'memory', description: 'What I remember about you' },
     { command: 'rules', description: 'Your approval rules' },
     { command: 'settings', description: 'Open settings menu' },
     { command: 'skills', description: 'Installed skills' },
@@ -480,7 +483,7 @@ const startTime = Date.now();
 log.info({ context: "startup", model: settings.model, mainChat: config.telegramChatId }, "CakeAgent started");
 
 const COMMANDS_HELP =
-  '/status — Bot status\n/usage — Usage and limits\n/tasks — Your to-dos and open loops\n/rules — Your approval rules\n' +
+  '/status — Bot status\n/usage — Usage and limits\n/tasks — Your to-dos and open loops\n/activity — What I did today · /memory — What I remember\n/rules — Your approval rules\n' +
   '/stop — Stop what I am doing right now\n/pause — Pause background tasks · /resume — Resume them\n' +
   '/backup — Backup status · /backup now — Run one now · /backup check — Test-read it\n' +
   '/settings — Settings menu\n/skills — Installed skills\n' +
@@ -697,7 +700,7 @@ async function handleChatCommand(cmd: string, chatId: string): Promise<boolean> 
   // Global/privileged controls are restricted to the owner's main chat. Group
   // members must not be able to change the model, restart/update the service,
   // or manage global integrations through a group conversation.
-  if (['settings', 'update', 'restart', 'usage', 'stop', 'pause', 'resume', 'backup', 'rules', 'tasks'].includes(command) && groupFolder !== 'main') {
+  if (['settings', 'update', 'restart', 'usage', 'stop', 'pause', 'resume', 'backup', 'rules', 'tasks', 'memory', 'activity'].includes(command) && groupFolder !== 'main') {
     await telegram.send(chatId, `/${command} is only available in the main chat.`);
     return true;
   }
@@ -743,6 +746,16 @@ async function handleChatCommand(cmd: string, chatId: string): Promise<boolean> 
     }
     case 'rules': {
       await sendRules(chatId);
+      return true;
+    }
+    case 'memory': {
+      const v = memoryView(config.dataDir);
+      if (v.buttons.length) await telegram.sendButtons(chatId, v.text, v.buttons);
+      else await telegram.send(chatId, v.text);
+      return true;
+    }
+    case 'activity': {
+      await telegram.send(chatId, activityText());
       return true;
     }
     case 'tasks': {
@@ -1688,6 +1701,12 @@ async function handleUpdate(update: TelegramUpdate, lastProcessed: Map<string, n
       const ok = handleStopButton(cq.data);
       await telegram.answerCallback(cq.id, ok ? 'Stopped' : 'Already finished');
       await telegram.editMessage(cq.chatId, cq.messageId, ok ? '⏹ Stopped.' : 'Already finished.');
+      return;
+    }
+    if (cq.data.startsWith('mm:')) {
+      const v = handleMemoryButton(config.dataDir, cq.data);
+      await telegram.answerCallback(cq.id);
+      await telegram.editMessage(cq.chatId, cq.messageId, v.text, v.buttons.length ? v.buttons : undefined);
       return;
     }
     if (cq.data.startsWith('tk:')) {
