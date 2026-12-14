@@ -147,7 +147,7 @@ function renderMarkdownText(text: string): string {
     .replace(/~~(.+?)~~/g, '<s>$1</s>');
 }
 
-function markdownToHtml(text: string): string {
+export function markdownToHtml(text: string): string {
   // Tokenise fenced/inline code first, then apply markdown only to the
   // surrounding prose. This prevents ** or _ inside code from becoming HTML.
   const token = /```[^\n`]*\n?([\s\S]*?)```|`([^`\n]+)`/g;

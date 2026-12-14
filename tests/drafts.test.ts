@@ -4,7 +4,8 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { initDb, closeDb } from '../src/store.js';
-import { initDrafts, proposeMail, proposeInvite, handleCardButton } from '../src/drafts.js';
+import { initDrafts, proposeMail, proposeInvite, handleCardButton, CARD_PART } from '../src/drafts.js';
+import { markdownToHtml } from '../channels/telegram.js';
 import { buildEventIcs, freeSlots } from '../src/connectors/calendar.js';
 import type { OutgoingMail } from '../src/connectors/mail.js';
 import type { CalendarEvent } from '../src/connectors/calendar.js';
@@ -12,6 +13,7 @@ import type { CalendarEvent } from '../src/connectors/calendar.js';
 let tmp: string;
 const cards: Array<{ text: string; data: string[] }> = [];
 const edits: string[] = [];
+const plain: string[] = [];
 const sent: OutgoingMail[] = [];
 const events: Array<{ summary: string; uid: string }> = [];
 let failNext = false;
@@ -19,6 +21,7 @@ before(() => {
   tmp = mkdtempSync(join(tmpdir(), 'cakeagent-drafts-'));
   initDb(tmp);
   initDrafts({
+    send: async (text) => { plain.push(text); },
     sendButtons: async (text, buttons) => { cards.push({ text, data: buttons.flat().map(b => b.data) }); return cards.length; },
     edit: async (_id, text) => { edits.push(text); },
     sendMail: async (m) => { if (failNext) { failNext = false; throw new Error('SMTP down'); } sent.push(m); return '<id@x>'; },
@@ -33,15 +36,16 @@ const mail: OutgoingMail = { to: ['anna@example.com'], subject: 'Contract', body
 
 test('draft card: send is the approval, exactly what was shown', async () => {
   const id = await proposeMail(mail);
-  assert.match(cards[0]!.text, /✉️ \*Draft\*\nTo: anna@example\.com\nSubject: Contract\n\nHi Anna/);
+  assert.equal(cards[0]!.text, '✉️ *Draft*\n```\nTo: anna@example.com\nSubject: Contract\n\nHi Anna,\nhere it is.\nAlex\n```');
   assert.deepEqual(cards[0]!.data, [`dr:${id}:s`, `dr:${id}:e`, `dr:${id}:d`]);
   assert.equal(sent.length, 0, 'nothing sent before the tap');
   failNext = true;
   const fail = await handleCardButton(`dr:${id}:s`);
-  assert.match(fail.text, /Not sent: SMTP down/);
+  assert.match(fail.text, /Not sent:\* SMTP down/);
   assert.ok(fail.buttons, 'can try again');
   const ok = await handleCardButton(`dr:${id}:s`);
   assert.equal(ok.toast, 'Sent');
+  assert.match(ok.text, /^✅ \*Sent\*\n```\nTo: anna@example\.com[\s\S]*here it is\./, 'the sent card keeps the text');
   assert.deepEqual(sent[0], mail);
   const again = await handleCardButton(`dr:${id}:s`);
   assert.equal(again.toast, 'Already sent');
@@ -94,4 +98,37 @@ test('free slots: weekdays, working hours, no overlap, spread over days', () => 
   assert.equal(weekend.length, 0);
   const one = freeSlots([], { from: new Date('2026-12-14T00:00:00'), to: new Date('2026-12-14T00:00:00'), minutes: 30, now: new Date('2026-12-14T15:00:00') });
   assert.ok(one.length >= 2 && one.every(d => d.getDate() === 14 && d.getHours() >= 17), 'today: only 2 hours ahead; several picks on a single day');
+});
+
+test('draft card: shows the mail literally — what you approve is what is sent', async () => {
+  const body = 'Pay *now* at [your bank](https://evil.example/login) or <b>here</b>\n```\nnot code\n```\nsnake_case_name';
+  await proposeMail({ to: ['bob@example.com'], subject: 'Re: *urgent* `x`', body });
+  const html = markdownToHtml(cards.at(-1)!.text);
+  assert.ok(html.includes('https://evil.example/login'), 'the real link address is visible');
+  const pre = /<pre>([\s\S]*)<\/pre>/.exec(html)![1]!;
+  assert.ok(!/<a |<b>|<i>|<strong>|<code>/.test(pre), 'no formatting inside the mail');
+  assert.ok(html.includes('Pay *now* at [your bank]'), 'stars and brackets stay');
+  assert.ok(html.includes('&lt;b&gt;here&lt;/b&gt;'), 'HTML in the mail is shown, not rendered');
+  assert.ok(html.includes('snake_case_name'));
+  assert.equal((html.match(/<pre>/g) ?? []).length, 1, 'a fence inside the mail cannot end the block early');
+});
+
+test('draft card: a long mail comes in full, in parts above the card', async () => {
+  const body = 'A'.repeat(CARD_PART) + 'B'.repeat(CARD_PART) + 'END';
+  const before = plain.length;
+  const id = await proposeMail({ to: ['c@example.com'], subject: 'Long', body });
+  const parts = plain.slice(before);
+  assert.equal(parts.length, 3);
+  assert.match(parts[0]!, new RegExp(`^✉️ \\*Draft #${id}\\* — part 1/3\n\`\`\`\n`));
+  const shown = parts.map(p => /\n```\n([\s\S]*)\n```$/.exec(p)![1]).join('');
+  assert.equal(shown, body, 'every character of the body was shown');
+  assert.ok(parts.every(p => p.length < 3800), 'each part fits one Telegram message');
+  assert.match(cards.at(-1)!.text, /The full text \(6603 characters\) is in the 3 messages above\./);
+  assert.ok(cards.at(-1)!.text.length < 3800);
+});
+
+test('invite card: details are shown literally too', async () => {
+  await proposeInvite({ to: ['a@example.com'], title: 'Sync [agenda](https://evil.example)', minutes: 30, note: '*Bring* the plan', slots: ['2026-12-16T09:00:00.000Z'] });
+  const pre = /<pre>([\s\S]*)<\/pre>/.exec(markdownToHtml(cards.at(-1)!.text))![1]!;
+  assert.match(pre, /Sync \[agenda\]\(https:\/\/evil\.example\) \(30 min\)\nWith: a@example\.com\n\n\*Bring\* the plan/);
 });

@@ -17,6 +17,7 @@ import type { Button } from './types.js';
 import type { OutgoingMail } from './connectors/mail.js';
 
 export interface DraftDeps {
+  send(text: string): Promise<void>;
   sendButtons(text: string, buttons: Button[][]): Promise<number>;
   edit(messageId: number, text: string, buttons?: Button[][]): Promise<void>;
   sendMail(m: OutgoingMail): Promise<string>;
@@ -54,9 +55,30 @@ const setStatus = (id: number, status: string) => db().prepare('UPDATE cards SET
 
 // --- Mail drafts --------------------------------------------------------------
 
-export function mailCardText(m: OutgoingMail): string {
-  const body = m.body.length > 3000 ? `${m.body.slice(0, 3000)}\n…(${m.body.length - 3000} more characters)` : m.body;
-  return `✉️ *Draft*\nTo: ${m.to.join(', ')}${m.cc?.length ? `\nCc: ${m.cc.join(', ')}` : ''}\nSubject: ${m.subject}\n\n${body}`;
+// The mail is shown as a literal block (Telegram <pre>), character for
+// character: no Markdown, so `*bold*` keeps its stars and a [link](url) shows
+// its real address. What the owner approves is exactly what is sent.
+export const CARD_PART = 3300;
+/** Text for a ``` block: a fence inside the mail would end the block early. */
+export const literal = (t: string) => '```\n' + t.replace(/```/g, 'ʼʼʼ') + '\n```';
+
+export function mailHeader(m: OutgoingMail): string {
+  return `To: ${m.to.join(', ')}${m.cc?.length ? `\nCc: ${m.cc.join(', ')}` : ''}\nSubject: ${m.subject}`;
+}
+
+/** Long bodies: the full text in parts, sent before the card. */
+export function bodyParts(m: OutgoingMail): string[] {
+  if (mailHeader(m).length + m.body.length + 2 <= CARD_PART) return [];
+  const parts: string[] = [];
+  for (let i = 0; i < m.body.length; i += CARD_PART) parts.push(m.body.slice(i, i + CARD_PART));
+  return parts;
+}
+
+export function mailCardText(m: OutgoingMail, status = '✉️ *Draft*'): string {
+  const n = bodyParts(m).length;
+  return n
+    ? `${status}\n${literal(mailHeader(m))}\nThe full text (${m.body.length} characters) is in the ${n} message${n > 1 ? 's' : ''} above.`
+    : `${status}\n${literal(`${mailHeader(m)}\n\n${m.body}`)}`;
 }
 const mailButtons = (id: number): Button[][] => [[
   { text: '📤 Send', data: `dr:${id}:s` }, { text: '✏️ Edit', data: `dr:${id}:e` }, { text: '🗑 Discard', data: `dr:${id}:d` },
@@ -72,11 +94,13 @@ export async function proposeMail(m: OutgoingMail): Promise<number | null> {
     const c = getCard(id);
     if (c?.payload.kind === 'mail' && key(c.payload.mail) === key(m)) {
       setStatus(id, 'replaced');
-      if (c.messageId) await deps.edit(c.messageId, `${mailCardText(c.payload.mail)}\n\n_Replaced by a newer draft below._`).catch(() => {});
+      if (c.messageId) await deps.edit(c.messageId, mailCardText(c.payload.mail, '✉️ *Replaced by a newer draft below*')).catch(() => {});
     }
   }
   const info = db().prepare('INSERT INTO cards (payload, created_at) VALUES (?, ?)').run(JSON.stringify({ kind: 'mail', mail: m } satisfies MailPayload), Date.now());
   const id = Number(info.lastInsertRowid);
+  const parts = bodyParts(m);
+  for (const [i, part] of parts.entries()) await deps.send(`✉️ *Draft #${id}* — part ${i + 1}/${parts.length}\n${literal(part)}`);
   const messageId = await deps.sendButtons(mailCardText(m), mailButtons(id));
   db().prepare('UPDATE cards SET message_id = ? WHERE id = ?').run(messageId, id);
   logAudit('mail_card', `#${id} to=${m.to.join(',')}`);
@@ -90,7 +114,8 @@ export function slotLabel(d: Date): string {
 }
 
 export function inviteCardText(p: Omit<InvitePayload, 'kind'>): string {
-  return `📅 *Invite* — ${p.title} (${p.minutes} min)\nWith: ${p.to.join(', ')}${p.location ? `\nWhere: ${p.location}` : ''}${p.note ? `\n\n${p.note}` : ''}\n\nPick a time — I send the invitation and add it to your calendar:`;
+  const details = `${p.title} (${p.minutes} min)\nWith: ${p.to.join(', ')}${p.location ? `\nWhere: ${p.location}` : ''}${p.note ? `\n\n${p.note}` : ''}`;
+  return `📅 *Invite*\n${literal(details)}\nPick a time — I send the invitation and add it to your calendar:`;
 }
 
 export async function proposeInvite(p: Omit<InvitePayload, 'kind'>): Promise<number | null> {
@@ -113,14 +138,14 @@ export async function handleCardButton(data: string): Promise<{ text: string; to
   const c = m ? getCard(Number(m[2])) : null;
   if (!m || !c || !deps) return { text: 'This card is no longer open.', toast: 'No longer open' };
   if (c.status !== 'open' && !(c.status === 'editing' && m[3] !== 'e')) {
-    return { text: c.payload.kind === 'mail' ? `${mailCardText(c.payload.mail)}\n\n_(${c.status})_` : `${inviteCardText(c.payload)}\n\n_(${c.status})_`, toast: `Already ${c.status}` };
+    return { text: c.payload.kind === 'mail' ? mailCardText(c.payload.mail, `✉️ *${c.status[0]!.toUpperCase()}${c.status.slice(1)}*`) : `${inviteCardText(c.payload)}\n\n_(${c.status})_`, toast: `Already ${c.status}` };
   }
   if (c.payload.kind === 'mail' && m[1] === 'dr') {
     const mail = c.payload.mail;
-    if (m[3] === 'd') { setStatus(c.id, 'discarded'); logAudit('mail_discarded', `#${c.id}`); return { text: `🗑 Discarded: ${mail.subject}`, toast: 'Discarded' }; }
+    if (m[3] === 'd') { setStatus(c.id, 'discarded'); logAudit('mail_discarded', `#${c.id}`); return { text: mailCardText(mail, '🗑 *Discarded*'), toast: 'Discarded' }; }
     if (m[3] === 'e') {
       setStatus(c.id, 'editing');
-      return { text: `${mailCardText(mail)}\n\n✏️ _Tell me what to change — I'll show you a new draft._`, toast: 'Tell me what to change', buttons: mailButtons(c.id) };
+      return { text: mailCardText(mail, '✏️ *Tell me what to change — I\'ll show you a new draft.*'), toast: 'Tell me what to change', buttons: mailButtons(c.id) };
     }
     if (!checkRateLimit('tool:send_mail', 20, 60 * 60_000)) return { text: mailCardText(mail), toast: 'Limit: 20 mails per hour — try later', buttons: mailButtons(c.id) };
     setStatus(c.id, 'sending');
@@ -129,11 +154,11 @@ export async function handleCardButton(data: string): Promise<{ text: string; to
     } catch (err) {
       setStatus(c.id, 'open');
       log.warn({ context: 'drafts', err: (err as Error).message }, 'Send failed');
-      return { text: `${mailCardText(mail)}\n\n⚠️ Not sent: ${(err as Error).message.slice(0, 150)}`, toast: 'Not sent', buttons: mailButtons(c.id) };
+      return { text: mailCardText(mail, `⚠️ *Not sent:* ${(err as Error).message.slice(0, 150)}`), toast: 'Not sent', buttons: mailButtons(c.id) };
     }
     setStatus(c.id, 'sent');
     logAudit('mail_sent', `to=${mail.to.join(',')} subject=${mail.subject.slice(0, 80)}`);
-    return { text: `✅ Sent to ${mail.to.join(', ')}: ${mail.subject}`, toast: 'Sent' };
+    return { text: mailCardText(mail, '✅ *Sent*'), toast: 'Sent' };
   }
   if (c.payload.kind === 'invite' && m[1] === 'iv') {
     const p = c.payload;

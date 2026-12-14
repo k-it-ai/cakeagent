@@ -315,6 +315,7 @@ initIdeas((text, buttons) => telegram.sendButtons(config.telegramChatId, text, b
 
 // Draft and invite cards: the owner's tap sends (no run waits for it).
 initDrafts({
+  send: (text) => telegram.send(config.telegramChatId, text),
   sendButtons: (text, buttons) => telegram.sendButtons(config.telegramChatId, text, buttons),
   edit: (messageId, text, buttons) => telegram.editMessage(config.telegramChatId, messageId, text, buttons),
   sendMail, addEvent, ownerAddress, buildIcs: buildEventIcs,
