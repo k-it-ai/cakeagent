@@ -44,6 +44,9 @@ import { routineTools, routinesFor, routinePrompt, ROUTINE_MARK } from './routin
 import { moneyTools, PRICE_MARK, PRICE_WATCH_TOOLS } from './money.js';
 import { memoryView, handleMemoryButton, activityText } from './activity.js';
 import { documentTools } from './documents.js';
+import { initDrafts, handleCardButton } from './drafts.js';
+import { sendMail, ownerAddress } from './connectors/mail.js';
+import { addEvent, buildEventIcs } from './connectors/calendar.js';
 import { startWatchers, watchTools, handleFeedback, triagePrompt, parseTriage } from './watchers.js';
 import type { MailCandidate } from './watchers.js';
 import { FAST_MODEL, DEFAULT_MODEL } from './provider.js';
@@ -306,6 +309,13 @@ refreshBotCommands(true);
 initApprovals({
   send: (text, buttons) => telegram.sendButtons(config.telegramChatId, text, buttons),
   edit: (messageId, text) => telegram.editMessage(config.telegramChatId, messageId, text),
+});
+
+// Draft and invite cards: the owner's tap sends (no run waits for it).
+initDrafts({
+  sendButtons: (text, buttons) => telegram.sendButtons(config.telegramChatId, text, buttons),
+  edit: (messageId, text, buttons) => telegram.editMessage(config.telegramChatId, messageId, text, buttons),
+  sendMail, addEvent, ownerAddress, buildIcs: buildEventIcs,
 });
 
 initSecretCapture({
@@ -1703,6 +1713,12 @@ async function handleUpdate(update: TelegramUpdate, lastProcessed: Map<string, n
       const ok = handleStopButton(cq.data);
       await telegram.answerCallback(cq.id, ok ? 'Stopped' : 'Already finished');
       await telegram.editMessage(cq.chatId, cq.messageId, ok ? '⏹ Stopped.' : 'Already finished.');
+      return;
+    }
+    if (cq.data.startsWith('dr:') || cq.data.startsWith('iv:')) {
+      const r = await handleCardButton(cq.data);
+      await telegram.answerCallback(cq.id, r.toast.slice(0, 190));
+      await telegram.editMessage(cq.chatId, cq.messageId, r.text, r.buttons);
       return;
     }
     if (cq.data.startsWith('mm:')) {

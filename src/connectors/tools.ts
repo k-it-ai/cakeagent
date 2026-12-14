@@ -17,6 +17,7 @@ import type { PostalAddress } from '../vault.js';
 import * as mail from './mail.js';
 import * as cal from './calendar.js';
 import * as drive from './drive.js';
+import { draftsReady, proposeMail, proposeInvite } from '../drafts.js';
 
 type Out = { content: Array<{ type: 'text'; text: string }> };
 const text = (t: string): Out => ({ content: [{ type: 'text' as const, text: t }] });
@@ -205,19 +206,27 @@ export function connectorTools(ctx: ConnectorContext) {
       ),
       tool(
         'send_mail',
-        'Send an email from the owner\'s address. The owner sees the full email and must approve it first.',
+        'Send an email from the owner\'s address. The owner gets the full mail as a draft card (📤 Send / ✏️ Edit / 🗑 Discard); ' +
+        'it goes out only when they tap Send. This returns right away — do not call it again for the same mail. ' +
+        'If they tap Edit they tell you what to change: then call send_mail again with the new version (it replaces the old card).',
         outgoing,
         async (a): Promise<Out> => {
           const deny = mainOnly(); if (deny) return deny;
-          if (!store.checkRateLimit('tool:send_mail', 20, 60 * 60_000)) return text('Rate limit: at most 20 emails per hour.');
-          const detail = `To: ${a.to.join(', ')}${a.cc?.length ? `\nCc: ${a.cc.join(', ')}` : ''}\nSubject: ${a.subject}\n\n${a.body}`;
-          const decision = await requestApproval({ title: `Send email to ${a.to.join(', ')}`, detail }, state);
-          if (decision !== 'approved') return text(decision === 'timeout' ? 'Not sent: no answer to the approval request. Offer to save it as a draft.' : 'Not sent: the owner rejected it.');
+          const thread = await threadOf(a.replyToUid).catch(() => ({}));
+          const m = { to: a.to, cc: a.cc, subject: a.subject, body: a.body, ...thread };
+          if (!draftsReady()) {
+            // No chat wired up (tests, CLI): the classic blocking approval.
+            const detail = `To: ${a.to.join(', ')}${a.cc?.length ? `\nCc: ${a.cc.join(', ')}` : ''}\nSubject: ${a.subject}\n\n${a.body}`;
+            const decision = await requestApproval({ title: `Send email to ${a.to.join(', ')}`, detail }, state);
+            if (decision !== 'approved') return text('Not sent: not approved.');
+            if (!store.checkRateLimit('tool:send_mail', 20, 60 * 60_000)) return text('Rate limit: at most 20 emails per hour.');
+            try { await mail.sendMail(m); store.logAudit('mail_sent', `to=${a.to.join(',')} subject=${a.subject.slice(0, 80)}`); return text('Sent.'); }
+            catch (err) { return fail('Sending', err); }
+          }
           try {
-            await mail.sendMail({ to: a.to, cc: a.cc, subject: a.subject, body: a.body, ...(await threadOf(a.replyToUid)) });
-            store.logAudit('mail_sent', `to=${a.to.join(',')} subject=${a.subject.slice(0, 80)}`);
-            return text('Sent.');
-          } catch (err) { return fail('Sending', err); }
+            await proposeMail(m);
+            return text('Shown to the owner as a draft card. It is sent when they tap 📤 Send — nothing more to do now.');
+          } catch (err) { return fail('Showing the draft', err); }
         },
       ),
       tool(
@@ -279,6 +288,36 @@ export function connectorTools(ctx: ConnectorContext) {
             store.logAudit('calendar_added', `${a.title.slice(0, 80)} @ ${a.start}`);
             return text(`Added to ${where}.`);
           } catch (err) { return fail('Adding the event', err); }
+        },
+      ),
+    );
+    if (mail.mailConfigured()) tools.push(
+      tool(
+        'propose_meeting',
+        'Invite people to a meeting at a time that is free in the owner\'s calendar. Finds up to 3 free slots (weekdays 9–18) in the range ' +
+        'and shows the owner an invite card; their tap sends a real calendar invitation and adds the event to their calendar. Returns right away.',
+        {
+          to: z.array(z.string().regex(mail.EMAIL_RE)).min(1).max(10),
+          title: z.string().min(1).max(150),
+          minutes: z.number().int().min(15).max(240),
+          from: z.string().describe('First day to consider, YYYY-MM-DD'),
+          until: z.string().describe('Last day to consider, YYYY-MM-DD (max 21 days after from)'),
+          location: z.string().max(200).optional().describe('Place, or a video link'),
+          note: z.string().max(1000).optional().describe('Short message for the guests'),
+        },
+        async (a): Promise<Out> => {
+          const deny = mainOnly(); if (deny) return deny;
+          if (!draftsReady()) return text('Invites need the Telegram chat.');
+          const from = new Date(`${a.from}T00:00:00`), until = new Date(`${a.until}T00:00:00`);
+          if (Number.isNaN(from.getTime()) || Number.isNaN(until.getTime()) || until < from) return text('Give from/until as YYYY-MM-DD.');
+          if (until.getTime() - from.getTime() > 21 * 86_400_000) return text('Range too long (max 21 days).');
+          try {
+            const events = await cal.listEvents(from.toISOString(), new Date(until.getTime() + 86_400_000).toISOString());
+            const slots = cal.freeSlots(events, { from, to: until, minutes: a.minutes });
+            if (!slots.length) return text('No free slot in that range (weekdays 9–18). Ask the owner for another range.');
+            await proposeInvite({ to: a.to, title: a.title, minutes: a.minutes, location: a.location, note: a.note, slots: slots.map(d => d.toISOString()) });
+            return text(`Invite card shown with ${slots.length} time${slots.length > 1 ? 's' : ''}. The owner picks one; nothing more to do now.`);
+          } catch (err) { return fail('Finding free times', err); }
         },
       ),
     );

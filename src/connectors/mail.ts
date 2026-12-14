@@ -238,6 +238,8 @@ export interface OutgoingMail {
   body: string;
   inReplyTo?: string;
   references?: string;
+  /** iCalendar text with METHOD:REQUEST: sent as a real invitation (iMIP). */
+  icalEvent?: string;
 }
 
 export const EMAIL_RE = /^[^\s@<>(),;:"]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$/;
@@ -251,8 +253,12 @@ function mailOptions(m: OutgoingMail) {
     text: m.body,
     inReplyTo: m.inReplyTo,
     references: m.references ? `${m.references} ${m.inReplyTo ?? ''}`.trim() : m.inReplyTo,
+    ...(m.icalEvent ? { icalEvent: { method: 'REQUEST', filename: 'invite.ics', content: m.icalEvent } } : {}),
   };
 }
+
+/** The owner's own mail address (organizer of invitations). */
+export function ownerAddress(): string { return cfg().address; }
 
 export async function saveDraft(m: OutgoingMail): Promise<string> {
   const raw = await new MailComposer(mailOptions(m)).compile().build();
