@@ -4,7 +4,7 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
-Type=notify
+Type=exec
 User=cakeagent
 Group=cakeagent
 WorkingDirectory=/opt/cakeagent
@@ -12,10 +12,8 @@ ExecStart=/usr/bin/node dist/src/index.js
 Restart=always
 RestartSec=10
 TimeoutStopSec=30
-# Watchdog: if the process doesn't send a keep-alive ping within 60s,
-# systemd will restart it. The agent sends READY=1 at startup and
-# WATCHDOG=1 periodically via sd_notify.
-WatchdogSec=60
+# Hangs: an in-process watchdog (src/watchdog.ts) kills the process when its
+# main loop stalls for 60s; Restart=always brings it back.
 
 EnvironmentFile=/opt/cakeagent/.env
 # Rootless Podman (browser container) needs the service user's runtime dir.

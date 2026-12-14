@@ -16,6 +16,7 @@ Minimal, secure personal AI assistant built on the Claude Agent SDK. Connects to
 
 ## Directory Layout
 ```
+src/watchdog.ts     — Hang detection: worker thread kills the process if the main loop stalls 60s
 src/index.ts        — Orchestrator: poll loop, routing, debounce, cron scheduler, memory extraction, .env loading, system tasks, shutdown
 src/agent.ts        — Agent SDK wrapper: query(), session resume, streaming
 src/tools.ts        — In-process MCP server: core tools (schedule/skills/MCP/memory/search/audit/web_fetch) + feature tools via extraTools
@@ -95,7 +96,7 @@ npm test             # Run test suite (tsx)
 ## Security
 - Dedicated `cakeagent` system user with nologin shell
 - systemd: `ProtectSystem=strict`, `ProtectHome=true`, `PrivateTmp=true`, `ProtectKernelTunables`, `ProtectKernelModules`, `ProtectControlGroups`, `ProtectClock`, `ProtectHostname`, `ProtectProc=invisible`, `LockPersonality`, `RestrictRealtime`, `RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK`, `PrivateDevices`, `UMask=0077` (no `NoNewPrivileges`/capability bounding: the scoped sudo helper needs setuid)
-- **Watchdog**: `Type=notify` with `WatchdogSec=60` — agent sends `READY=1` at startup and `WATCHDOG=1` every 30s via `sd_notify`; systemd restarts if ping missed
+- **Watchdog**: `src/watchdog.ts` — a worker thread kills the process when the main event loop stalls for 60s; `Restart=always` restarts it (`Type=exec`; Node cannot write to systemd's notify socket without a native module)
 - **Structured logging**: JSON lines to stdout/stderr via `src/logger.ts` (`log.info/warn/error({fields}, 'message')`); set `LOG_LEVEL=debug|info|warn|error` (default: info); secrets auto-redacted
 - **Design tradeoff**: `ReadWritePaths=/opt/cakeagent /usr /var /etc` is broad (defeats `ProtectSystem=strict` partially) to allow `install-config` to write systemd/nginx/etc configs. Narrowing would break the helper's purpose. Documented residual risk: a compromised main agent could write to any of these trees via `sudo install-config`. Mitigated by: helper validates target paths, rejects critical files, and sources restricted to `data/tmp/`.
 - Sudoers whitelist (for `cakeagent` and, with privsep, `cakeagent-agent`): `apt-get`, `apt`, `systemctl`, `nft`, `iptables`, `ip6tables`, `ufw`, `firewall-cmd`, `fail2ban-client`, `netfilter-persistent`, and helper subcommands `install-config`, `remove-config`, `certbot`, `harden-sshd`
@@ -125,7 +126,7 @@ npm test             # Run test suite (tsx)
 - Rate limiting persisted in SQLite; all tool calls logged to audit_log (secrets redacted)
 - Chat ID + sender allowlist — only configured Telegram chats and senders processed
 - Concurrency guard per lane (`busy.chat` / `busy.background`)
-- `.env` permission check on startup (warns if not 600; root-owned file read by systemd, agent falls back to process.env)
+- `.env` permission check on startup (refuses to start if not 600; root-owned file read by systemd, agent falls back to process.env)
 - `unhandledRejection` handler with audit logging (secrets redacted)
 - Message cursors stored in SQLite `message_seq` (AUTOINCREMENT) and KV (`chat_cursor:<chatId>`); `rowid` backfill on upgrade; survives pruning
 - Group isolation: groups cannot read/write other groups' folders, cannot list groups, cannot change global settings/install tools/skills/register groups, cannot Bash, cannot subagent

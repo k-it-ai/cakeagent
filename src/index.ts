@@ -26,7 +26,8 @@ import { initVoice, transcribeAudio, synthesizeSpeech, checkVoiceDeps, edgeTtsPa
 import { createTelegramChannel, acquireTelegramLock } from '../channels/telegram.js';
 import { log } from './logger.js';
 import { untrustedBlock } from './security.js';
-import { existsSync, writeFileSync, readFileSync, mkdirSync, statSync, chmodSync, lstatSync, openSync, closeSync, constants } from 'node:fs';
+import { startWatchdog } from './watchdog.js';
+import { existsSync, writeFileSync, readFileSync, mkdirSync, statSync, chmodSync, lstatSync } from 'node:fs';
 import { execFile } from 'node:child_process';
 import { join, resolve } from 'node:path';
 import type { RunState, TelegramUpdate, CakeSettings, IncomingMessage, ScheduledTask, Config } from './types.js';
@@ -60,30 +61,6 @@ import { callTools, callSetupTools, callsConfigured, initCalls, formatOutcome } 
 // Match the systemd unit's UMask even when running under `npm run dev`.
 // Temporary audio, generated files, and SQLite sidecars stay private.
 process.umask(0o077);
-
-/** Send a notification to systemd via the NOTIFY_SOCKET (Type=notify).
- * No-op if NOTIFY_SOCKET is not set (e.g., running under npm run dev). */
-function sdNotify(state: string): void {
-  const socket = process.env.NOTIFY_SOCKET;
-  if (!socket) return;
-  try {
-    const fd = openSync(socket, constants.O_WRONLY);
-    writeFileSync(fd, state, 'utf-8');
-    closeSync(fd);
-  } catch { /* ignore — best effort */ }
-}
-
-// Signal readiness at startup and periodically for the watchdog.
-let watchdogInterval: ReturnType<typeof setInterval> | null = null;
-function startWatchdog(): void {
-  sdNotify('READY=1');
-  // Ping at half the WatchdogSec interval (30s for 60s watchdog).
-  watchdogInterval = setInterval(() => sdNotify('WATCHDOG=1'), 30_000);
-}
-function stopWatchdog(): void {
-  if (watchdogInterval) clearInterval(watchdogInterval);
-  sdNotify('STOPPING=1');
-}
 
 function loadConfig(): Config {
   const envPath = resolve('.env');
@@ -1642,8 +1619,10 @@ initCalls((outcome) => {
   scheduleAgentRun(config.telegramChatId, 'main', lastProcessed);
 });
 
+let stopWatchdog: () => void = () => {};
+
 async function main() {
-  startWatchdog();
+  stopWatchdog = startWatchdog();
   // Healthy = still running 20s after start. `setup.sh update` waits for this
   // marker and rolls back if it never appears.
   setTimeout(() => {

@@ -28,7 +28,7 @@ CakeAgent does little itself and lets the ecosystem do the rest. The entire code
 | **Open ports** | 0 | WebSocket, HTTP API |
 | **Telegram** | ~400 LOC raw `fetch()` | Framework + adapter |
 | **Integrations** | MCP + skills.sh | Custom plugin marketplace |
-| **Security** | 9 hook groups + systemd watchdog + structured logging, ~125 deny patterns, every tool call audited | Varies — some have critical RCEs |
+| **Security** | 9 hook groups + hang watchdog + structured logging, ~125 deny patterns, every tool call audited | Varies — some have critical RCEs |
 | **CVEs** | 0 | Multiple critical RCEs |
 
 ---
@@ -318,7 +318,7 @@ CakeAgent gives Claude real system access — it installs packages, manages serv
 
 | Layer | What it does |
 |-------|-------------|
-| **OS sandbox** | Dedicated `cakeagent` user (nologin shell), systemd `ProtectSystem=strict`, `ProtectHome=true`, `PrivateTmp=true`, `WatchdogSec=60` (Type=notify) |
+| **OS sandbox** | Dedicated `cakeagent` user (nologin shell), systemd `ProtectSystem=strict`, `ProtectHome=true`, `PrivateTmp=true`, hang watchdog (restart after a 60 s stall) |
 | **Sudoers** | Passwordless sudo limited to `apt-get`, `apt`, `systemctl`, `nft`, `iptables`, `ip6tables`, `ufw`, `firewall-cmd`, `fail2ban-client`, `netfilter-persistent`, and `setup.sh` only — destructive verbs still blocked by the bash hook |
 | **PreToolUse hooks** | 9 hook groups validate every Bash, Read, Grep, Glob, Write, Edit, MultiEdit, NotebookEdit, and WebFetch call. ~125 Bash deny patterns cover shell injection, reverse shells, inline execution, destructive ops, secret access, critical system files, firewall mutations, source code writes, Unicode whitespace injection, control characters, IFS manipulation, process substitution, and zsh dangerous builtins. Commands are normalized (quotes/backslashes stripped, newlines folded) before pattern matching. |
 | **Agent controls** | `acceptEdits` permission mode, `maxTurns: 25`, sender allowlist, rate limiting |
