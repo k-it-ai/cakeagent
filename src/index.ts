@@ -39,6 +39,7 @@ import { buildIndex, migrateLegacyMemory } from './memory.js';
 import { initVault } from './vault.js';
 import { connectorTools } from './connectors/tools.js';
 import { receiptTools } from './receipts.js';
+import { taskTools, tasksView, handleTaskButton } from './tasks.js';
 import { startWatchers, watchTools, handleFeedback, triagePrompt, parseTriage } from './watchers.js';
 import type { MailCandidate } from './watchers.js';
 import { FAST_MODEL, DEFAULT_MODEL } from './provider.js';
@@ -267,6 +268,7 @@ function refreshBotCommands(force = false) {
     { command: 'pause', description: 'Pause background tasks' },
     { command: 'resume', description: 'Resume background tasks' },
     { command: 'backup', description: 'Backup status (or /backup now)' },
+    { command: 'tasks', description: 'Your to-dos and open loops' },
     { command: 'rules', description: 'Your approval rules' },
     { command: 'settings', description: 'Open settings menu' },
     { command: 'skills', description: 'Installed skills' },
@@ -316,13 +318,13 @@ const SYSTEM_TASKS: Array<{
   {
     key: 'system:morning-checkin',
     settingsField: 'morningCheckinCron',
-    task: 'Morning brief. Check watch_digest (sinceHours 14), today\'s calendar (calendar_list, if available) and list_schedules. Send one short, friendly message with: today\'s appointments and tasks, mail that needs attention, and any deadlines. Skip empty sections. Be concise.',
+    task: 'Morning brief. Check watch_digest (sinceHours 14), today\'s calendar (calendar_list, if available), list_schedules and task_list. Send one short, friendly message with: today\'s appointments, tasks due today or overdue, things the owner is waiting on that have gone quiet (offer to send a polite nudge), mail that needs attention, and any deadlines. Skip empty sections. Be concise.',
     contextMode: 'isolated',
   },
   {
     key: 'system:evening-note',
     settingsField: 'eveningNoteCron',
-    task: 'Evening note. Be humble, warm and brief — a thoughtful friend, not a report. Open with a natural greeting such as "Good evening" and vary it from day to day. Look at watch_digest (sinceHours 12), tomorrow\'s calendar (calendar_list, if available), list_schedules and upcoming due dates (list_receipts). Mention only what is useful for tonight or tomorrow morning, at most one gentle suggestion. If there is nothing worth saying, send a short kind good-night line. Use send_message exactly once.',
+    task: 'Evening note. Be humble, warm and brief — a thoughtful friend, not a report. Open with a natural greeting such as "Good evening" and vary it from day to day. Look at watch_digest (sinceHours 12), tomorrow\'s calendar (calendar_list, if available), list_schedules, open tasks (task_list) and upcoming due dates (list_receipts). Mention only what is useful for tonight or tomorrow morning, at most one gentle suggestion. If there is nothing worth saying, send a short kind good-night line. Use send_message exactly once.',
     contextMode: 'isolated',
   },
   {
@@ -338,9 +340,9 @@ const SYSTEM_TASKS: Array<{
 // turn the nightly maintenance run into an unrestricted shell session.
 const SYSTEM_TASK_ALLOWED_TOOLS: Record<string, string[]> = {
   'system:morning-checkin': ['mcp__cakeagent__send_message', 'mcp__cakeagent__list_schedules', 'mcp__cakeagent__read_memory', 'mcp__cakeagent__search_memory',
-    'mcp__cakeagent__watch_digest', 'mcp__cakeagent__calendar_list'],
+    'mcp__cakeagent__watch_digest', 'mcp__cakeagent__calendar_list', 'mcp__cakeagent__task_list'],
   'system:evening-note': ['mcp__cakeagent__send_message', 'mcp__cakeagent__list_schedules', 'mcp__cakeagent__read_memory', 'mcp__cakeagent__search_memory',
-    'mcp__cakeagent__watch_digest', 'mcp__cakeagent__calendar_list', 'mcp__cakeagent__list_receipts'],
+    'mcp__cakeagent__watch_digest', 'mcp__cakeagent__calendar_list', 'mcp__cakeagent__list_receipts', 'mcp__cakeagent__task_list'],
   'system:dream': ['mcp__cakeagent__update_memory', 'mcp__cakeagent__read_memory', 'mcp__cakeagent__search_memory', 'mcp__cakeagent__rewrite_memory', 'mcp__cakeagent__send_message'],
 };
 
@@ -475,7 +477,7 @@ const startTime = Date.now();
 log.info({ context: "startup", model: settings.model, mainChat: config.telegramChatId }, "CakeAgent started");
 
 const COMMANDS_HELP =
-  '/status — Bot status\n/usage — Usage and limits\n/rules — Your approval rules\n' +
+  '/status — Bot status\n/usage — Usage and limits\n/tasks — Your to-dos and open loops\n/rules — Your approval rules\n' +
   '/stop — Stop what I am doing right now\n/pause — Pause background tasks · /resume — Resume them\n' +
   '/backup — Backup status · /backup now — Run one now · /backup check — Test-read it\n' +
   '/settings — Settings menu\n/skills — Installed skills\n' +
@@ -692,7 +694,7 @@ async function handleChatCommand(cmd: string, chatId: string): Promise<boolean> 
   // Global/privileged controls are restricted to the owner's main chat. Group
   // members must not be able to change the model, restart/update the service,
   // or manage global integrations through a group conversation.
-  if (['settings', 'update', 'restart', 'usage', 'stop', 'pause', 'resume', 'backup', 'rules'].includes(command) && groupFolder !== 'main') {
+  if (['settings', 'update', 'restart', 'usage', 'stop', 'pause', 'resume', 'backup', 'rules', 'tasks'].includes(command) && groupFolder !== 'main') {
     await telegram.send(chatId, `/${command} is only available in the main chat.`);
     return true;
   }
@@ -738,6 +740,12 @@ async function handleChatCommand(cmd: string, chatId: string): Promise<boolean> 
     }
     case 'rules': {
       await sendRules(chatId);
+      return true;
+    }
+    case 'tasks': {
+      const v = tasksView();
+      if (v.buttons.length) await telegram.sendButtons(chatId, v.text, v.buttons);
+      else await telegram.send(chatId, v.text);
       return true;
     }
     case 'stop': {
@@ -1021,6 +1029,7 @@ function featureTools(state: RunState) {
     ...browserTools(state, config.dataDir),
     ...approvalTools(state),
     ...ruleTools(state),
+    ...taskTools(state),
     ...secretTools(state, config.telegramChatId),
     ...jobTools(state, config.telegramChatId, (chatId, t) => telegram.send(chatId, t)),
     ...connectionTools(state, () => restartWatchers()),
@@ -1653,6 +1662,13 @@ async function handleUpdate(update: TelegramUpdate, lastProcessed: Map<string, n
       const ok = handleStopButton(cq.data);
       await telegram.answerCallback(cq.id, ok ? 'Stopped' : 'Already finished');
       await telegram.editMessage(cq.chatId, cq.messageId, ok ? '⏹ Stopped.' : 'Already finished.');
+      return;
+    }
+    if (cq.data.startsWith('tk:')) {
+      const answer = handleTaskButton(cq.data);
+      await telegram.answerCallback(cq.id, answer.slice(0, 190));
+      const v = tasksView();
+      await telegram.editMessage(cq.chatId, cq.messageId, v.text, v.buttons.length ? v.buttons : undefined);
       return;
     }
     if (cq.data.startsWith('rl:')) {

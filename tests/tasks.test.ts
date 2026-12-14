@@ -1,0 +1,94 @@
+import { test, before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { initDb, closeDb } from '../src/store.js';
+import { addTask, listTasks, completeTask, updateTask, snoozeTask, needsNudge, tasksView, handleTaskButton, taskLine, validDay, taskTools } from '../src/tasks.js';
+import { fileReceipt, handleReceiptButton, cardButtons } from '../src/receipts.js';
+import type { RunState } from '../src/types.js';
+
+let tmp: string;
+before(() => { tmp = mkdtempSync(join(tmpdir(), 'cakeagent-tasks-')); initDb(tmp); });
+after(() => { closeDb(); rmSync(tmp, { recursive: true, force: true }); });
+
+const day = (d: Date) => d.toISOString().slice(0, 10);
+
+test('tasks: add validates, cleans and de-duplicates', () => {
+  assert.equal(addTask({ kind: 'todo', title: '   ' }), 'A task needs a title.');
+  assert.equal(addTask({ kind: 'todo', title: 'x', due: '2026-02-30' }), 'due must be YYYY-MM-DD.');
+  assert.ok(validDay('2028-02-29') && !validDay('2027-02-29') && !validDay('29.02.2028'));
+  const t = addTask({ kind: 'todo', title: 'Call\nthe landlord\u0007', due: '2026-12-18' });
+  assert.ok(typeof t !== 'string');
+  assert.equal(t.title, 'Call the landlord');
+  const again = addTask({ kind: 'todo', title: 'call the LANDLORD' });
+  assert.ok(typeof again !== 'string' && again.id === t.id, 'same open task is one task');
+  const w = addTask({ kind: 'waiting', title: 'Offer for the kitchen', who: 'Bob' });
+  assert.ok(typeof w !== 'string' && w.id !== t.id);
+});
+
+test('tasks: list order, done, update, snooze', () => {
+  const open = listTasks();
+  assert.equal(open[0].title, 'Call the landlord', 'dated tasks first');
+  const id = open[0].id;
+  assert.equal(updateTask(id, { due: '13.12.' }), 'due must be YYYY-MM-DD.');
+  const u = updateTask(id, { title: 'Call the landlord about the heating', due: null });
+  assert.ok(typeof u !== 'string' && u.due === null && u.title.endsWith('heating'));
+  const s = snoozeTask(id, 3, new Date('2026-12-14T10:00:00'));
+  assert.equal(s?.due, '2026-12-17');
+  assert.ok(completeTask(id));
+  assert.equal(completeTask(id), null, 'closing twice is a no-op');
+  assert.equal(listTasks('done')[0].id, id);
+  assert.equal(updateTask(id, { title: 'nope' }), 'No open task with that id.');
+});
+
+test('tasks: nudges are due/overdue tasks and quiet waiting loops', () => {
+  const now = new Date();
+  const overdue = addTask({ kind: 'promised', title: 'Send Anna the contract', who: 'Anna', due: day(new Date(now.getTime() - 2 * 86400_000)) });
+  const later = addTask({ kind: 'todo', title: 'Renew passport', due: day(new Date(now.getTime() + 20 * 86400_000)) });
+  const quiet = addTask({ kind: 'waiting', title: 'Refund from the airline', who: 'Airline' }, now.getTime() - 5 * 86400_000);
+  assert.ok(typeof overdue !== 'string' && typeof later !== 'string' && typeof quiet !== 'string');
+  const ids = needsNudge(now).map(t => t.id);
+  assert.ok(ids.includes(overdue.id) && ids.includes(quiet.id));
+  assert.ok(!ids.includes(later.id));
+  assert.match(taskLine(overdue, now), /🤝 #\d+ Send Anna the contract \(to Anna\) · ⚠️ overdue/);
+  assert.match(taskLine(quiet, now), /quiet for 5 days/);
+});
+
+test('tasks: /tasks view and buttons', () => {
+  const v = tasksView();
+  assert.match(v.text, /\*To do\*/);
+  assert.match(v.text, /\*Waiting on others\*/);
+  const first = v.buttons[0];
+  assert.match(first[0].data, /^tk:\d+:d$/);
+  assert.match(first[1].data, /^tk:\d+:s$/);
+  const id = Number(first[0].data.split(':')[1]);
+  assert.match(handleTaskButton(`tk:${id}:s`), /moved to \d{4}-\d{2}-\d{2}/);
+  assert.equal(handleTaskButton(`tk:${id}:d`), `Done: #${id}.`);
+  assert.equal(handleTaskButton(`tk:${id}:d`), 'Already closed.');
+  assert.equal(handleTaskButton('tk:1:x'), 'Unknown action.');
+  assert.equal(handleTaskButton('tk:abc:d'), 'Unknown action.');
+});
+
+test('tasks: tools are main-chat only', async () => {
+  const group: RunState = { currentGroupFolder: 'family' } as RunState;
+  const add = taskTools(group).find(t => t.name === 'task_add')!;
+  const r = await add.handler({ kind: 'todo', title: 'Buy milk' }, {});
+  assert.match(r.content[0].text, /only available in the main chat/);
+  const main = taskTools({ currentGroupFolder: 'main' } as RunState).find(t => t.name === 'task_add')!;
+  const ok = await main.handler({ kind: 'todo', title: 'Buy milk' }, {});
+  assert.match(ok.content[0].text, /^Tracked: ✅ #\d+ Buy milk/);
+});
+
+test('tasks: invoice card has a ✅ Task button', () => {
+  const src = join(tmp, 'inv.pdf');
+  writeFileSync(src, 'pdf');
+  const r = fileReceipt(tmp, { kind: 'invoice', sourcePath: src, vendor: 'Stadtwerke', date: '2026-12-10', total: 120, currency: 'EUR', category: 'utilities', dueDate: '2026-12-28' });
+  const btn = cardButtons(r)[0].find(b => b.text === '✅ Task');
+  assert.equal(btn?.data, `rc:${r.id}:t`);
+  const res = handleReceiptButton(btn!.data);
+  assert.match(res.text, /On your list as #\d+/);
+  const t = listTasks().find(x => x.source === `receipt #${r.id}`);
+  assert.equal(t?.title, 'Pay Stadtwerke (120.00 EUR)');
+  assert.equal(t?.due, '2026-12-28');
+});

@@ -15,6 +15,7 @@ import { copyFileSync, existsSync, mkdirSync, unlinkSync, writeFileSync } from '
 import { extname, join } from 'node:path';
 import { getDb, getKv, setKv, logAudit, loadSettings } from './store.js';
 import type { RunState } from './types.js';
+import { addTask } from './tasks.js';
 import { driveWritable, driveUpload, safeRemotePath } from './connectors/drive.js';
 import { log } from './logger.js';
 import type { ScanOutcome } from './scan.js';
@@ -229,9 +230,11 @@ export function cardButtons(r: Receipt): Array<Array<{ text: string; data: strin
   const row: Array<{ text: string; data: string }> = [];
   if (r.dueDate && !r.paidAt) row.push({ text: r.remind ? '📅 Reminder on' : '📅 Remind me', data: `rc:${r.id}:r` });
   if (r.kind === 'invoice' && !r.paidAt) row.push({ text: '💶 Paid', data: `rc:${r.id}:p` });
+  if (r.kind === 'invoice' && !r.paidAt) row.push({ text: '✅ Task', data: `rc:${r.id}:t` });
   if (r.kind === 'receipt' && !r.warrantyUntil) row.push({ text: '🛡 Warranty', data: `rc:${r.id}:w` });
-  row.push({ text: '↩️ Undo', data: `rc:${r.id}:u` });
-  return [row];
+  const undo = { text: '↩️ Undo', data: `rc:${r.id}:u` };
+  // Four buttons squeeze their labels on a phone: Undo gets its own row then.
+  return row.length >= 3 ? [row, [undo]] : [[...row, undo]];
 }
 
 export function cardText(r: Receipt): string {
@@ -253,7 +256,7 @@ export function sendCard(r: Receipt, note = ''): boolean {
 
 /** A card button. Returns the new card (text + buttons) or a short answer. */
 export function handleReceiptButton(data: string): { text: string; buttons?: Array<Array<{ text: string; data: string }>> } {
-  const m = /^rc:(\d{1,9}):([rpwu])$/.exec(data);
+  const m = /^rc:(\d{1,9}):([rpwut])$/.exec(data);
   const r = m ? getReceipt(Number(m[1])) : null;
   if (!m || !r) return { text: 'This receipt is no longer in the archive.' };
   const d = db();
@@ -261,6 +264,10 @@ export function handleReceiptButton(data: string): { text: string; buttons?: Arr
     case 'r': d.prepare('UPDATE receipts SET remind = 1 - remind, reminded_at = NULL WHERE id = ?').run(r.id); break;
     case 'p': d.prepare('UPDATE receipts SET paid_at = ? WHERE id = ?').run(Date.now(), r.id); break;
     case 'w': d.prepare('UPDATE receipts SET warranty_until = ? WHERE id = ?').run(addMonths(r.date, WARRANTY_MONTHS), r.id); break;
+    case 't': {
+      const t = addTask({ kind: 'todo', title: `Pay ${r.vendor}${r.total !== null ? ` (${r.total.toFixed(2)}${r.currency ? ` ${r.currency}` : ''})` : ''}`, due: r.dueDate ?? undefined, source: `receipt #${r.id}` });
+      return { text: `${cardText(r)}\n${typeof t === 'string' ? t : `✅ On your list as #${t.id} — /tasks`}`, buttons: cardButtons(r) };
+    }
     case 'u': {
       deleteReceipt(r.id);
       logAudit('receipt_undone', `#${r.id}`);

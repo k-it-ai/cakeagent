@@ -59,7 +59,7 @@ test('receipts: delete removes the row and the local file', () => {
   assert.equal(deleteReceipt(r.id), null);
 });
 
-test('receipts: card buttons — remind, paid, warranty, undo', async () => {
+test('receipts: card buttons — remind, paid, task, warranty, undo', async () => {
   const { fileChecked, initReceiptCards, handleReceiptButton, addMonths, getReceipt } = await import('../src/receipts.js');
   const cards: Array<{ text: string; data: string[] }> = [];
   initReceiptCards(async (text, buttons) => { cards.push({ text, data: buttons.flat().map(b => b.data) }); });
@@ -69,7 +69,7 @@ test('receipts: card buttons — remind, paid, warranty, undo', async () => {
     assert.ok(inv.ok && inv.carded);
     assert.match(inv.ok ? inv.message : '', /already got a card/);
     const id = inv.ok ? inv.receipt.id : 0;
-    assert.deepEqual(cards[0]!.data, [`rc:${id}:r`, `rc:${id}:p`, `rc:${id}:u`]);
+    assert.deepEqual(cards[0]!.data, [`rc:${id}:r`, `rc:${id}:p`, `rc:${id}:t`, `rc:${id}:u`]);
     const r1 = handleReceiptButton(`rc:${id}:r`);
     assert.match(r1.text, /reminder the day before 2026-12-20/);
     const r2 = handleReceiptButton(`rc:${id}:p`);
