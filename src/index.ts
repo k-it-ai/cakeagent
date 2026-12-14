@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from 'node:crypto';
 import * as store from './store.js';
-import { createTools, isAllowedOutboundFile, cleanupExpiredMcpInstalls } from './tools.js';
+import { createTools, isAllowedOutboundFile } from './tools.js';
 import { createHooks } from './hooks.js';
 import { runAgent, StoppedError } from './agent.js';
 import type { RunUsage } from './agent.js';
@@ -1450,7 +1450,6 @@ const heartbeatInterval = setInterval(() => {
   try {
     log.info({ context: 'heartbeat', uptime, messagesProcessed, activeSchedules: store.countActiveSchedules() }, 'Heartbeat');
     store.pruneOldData();
-    cleanupExpiredMcpInstalls();
     maybeBackup();
     cleanupPreRestore(config.dataDir);
     const driveNote = driveReminder();

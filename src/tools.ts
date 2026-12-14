@@ -4,7 +4,6 @@ import * as z from 'zod';
 import { readFileSync, existsSync, mkdirSync, unlinkSync, statSync, lstatSync, chmodSync } from 'node:fs';
 import { lookup } from 'node:dns/promises';
 import { isIP, type LookupFunction } from 'node:net';
-import { randomBytes } from 'node:crypto';
 import { join, resolve } from 'node:path';
 import * as store from './store.js';
 import * as memory from './memory.js';
@@ -17,6 +16,7 @@ import {
 import { parseCronExpression, computeNextCronRun, cronToHuman } from './cron.js';
 import { isPathInside, canonicalPath, isSafeOutboundUrl, isPublicIpAddress, untrustedBlock } from './security.js';
 import { log } from './logger.js';
+import { requestApproval } from './approvals.js';
 
 export { isSafeOutboundUrl } from './security.js';
 
@@ -53,29 +53,6 @@ export function isSafeMcpEnvEntry(key: string, value: string): boolean {
 }
 const MAX_FETCH_BYTES = 2 * 1024 * 1024;
 const RESERVED_MCP_NAMES = new Set(['cakeagent', '__proto__', 'prototype', 'constructor']);
-
-// 2-step confirmation for install_tool: first call proposes, returns a token;
-// second call with the token confirms and installs. Tokens expire after 5 min.
-interface PendingMcpInstall {
-  name: string;
-  command: string;
-  args: string[];
-  env?: Record<string, string>;
-  expiresAt: number;
-}
-const pendingMcpInstalls = new Map<string, PendingMcpInstall>();
-const MCP_INSTALL_TTL_MS = 5 * 60 * 1000;
-
-export function cleanupExpiredMcpInstalls(): void {
-  const now = Date.now();
-  for (const [token, inst] of pendingMcpInstalls.entries()) {
-    if (inst.expiresAt < now) pendingMcpInstalls.delete(token);
-  }
-}
-
-function generateMcpInstallToken(): string {
-  return randomBytes(16).toString('hex');
-}
 
 interface ToolDeps {
   onSettingsChanged?: () => void;
@@ -572,13 +549,12 @@ export function createTools(
 
       tool(
         'install_tool',
-        'Install an MCP server by adding it to .mcp.json. Only install servers found via search_mcp_registry. Always confirm with the user first.',
+        'Install an MCP server by adding it to .mcp.json. Only install servers found via search_mcp_registry. The owner approves it on a card (it runs third-party code).',
         {
           name: z.string().describe('Server name (key in .mcp.json)'),
           command: z.string().describe('Command to run the server (npx, node, python, python3, uvx, docker)'),
           args: z.array(z.string()).describe('Command arguments'),
           env: z.record(z.string(), z.string()).optional().describe('Environment variables for the server'),
-          confirm: z.string().optional().describe('Confirmation token from a previous proposal (omit to propose, provide to confirm)'),
         },
         async (toolArgs) => {
           const denied = mainOnly('Installing MCP servers');
@@ -613,66 +589,37 @@ export function createTools(
             return { content: [{ type: 'text' as const, text: `Denied: arguments match a dangerous pattern.` }] };
           }
 
-          // 2-step confirmation flow
-          cleanupExpiredMcpInstalls();
+          const envNames = Object.keys(toolArgs.env ?? {});
+          const decision = await requestApproval({
+            title: `Install integration "${toolArgs.name}"`,
+            detail: `${[toolArgs.command, ...toolArgs.args].join(' ')}${envNames.length ? `\nSettings: ${envNames.join(', ')}` : ''}`,
+            reason: 'Runs third-party code on your server.',
+          }, state);
+          if (decision !== 'approved') return { content: [{ type: 'text' as const, text: 'Not installed: the owner did not approve.' }] };
+          if (mcpConfigIsSymlink()) return { content: [{ type: 'text' as const, text: 'Denied: .mcp.json is a symlink.' }] };
 
-          // If confirm token provided, verify and install
-          if (toolArgs.confirm) {
-            const pending = pendingMcpInstalls.get(toolArgs.confirm);
-            if (!pending) {
-              return { content: [{ type: 'text' as const, text: 'Invalid or expired confirmation token. Please propose again.' }] };
+          interface McpConfig { mcpServers: Record<string, { command: string; args: string[]; env?: Record<string, string> }> }
+          let mcpConfig: McpConfig = { mcpServers: {} };
+          if (existsSync(MCP_JSON_PATH)) {
+            try {
+              mcpConfig = JSON.parse(readFileSync(MCP_JSON_PATH, 'utf-8')) as McpConfig;
+            } catch (err) {
+              log.error({ context: 'tools', err: (err as Error).message }, '.mcp.json is corrupt — starting fresh');
             }
-            // Verify the pending install matches the current request
-            if (pending.name !== toolArgs.name || pending.command !== toolArgs.command ||
-                JSON.stringify(pending.args) !== JSON.stringify(toolArgs.args) ||
-                JSON.stringify(pending.env) !== JSON.stringify(toolArgs.env)) {
-              return { content: [{ type: 'text' as const, text: 'Confirmation token does not match the proposed installation. Please propose again.' }] };
-            }
-            // Install
-            pendingMcpInstalls.delete(toolArgs.confirm);
-            interface McpConfig { mcpServers: Record<string, { command: string; args: string[]; env?: Record<string, string> }> }
-            let mcpConfig: McpConfig = { mcpServers: {} };
-            if (existsSync(MCP_JSON_PATH)) {
-              try {
-                mcpConfig = JSON.parse(readFileSync(MCP_JSON_PATH, 'utf-8')) as McpConfig;
-              } catch (err) {
-                log.error({ context: 'tools', err: (err as Error).message }, '.mcp.json is corrupt — starting fresh');
-              }
-            }
-            if (!mcpConfig || typeof mcpConfig !== 'object' || Array.isArray(mcpConfig) ||
-                (mcpConfig.mcpServers != null && (typeof mcpConfig.mcpServers !== 'object' || Array.isArray(mcpConfig.mcpServers)))) {
-              mcpConfig = { mcpServers: {} };
-            }
-            mcpConfig.mcpServers ??= {};
-            mcpConfig.mcpServers[pending.name] = {
-              command: pending.command,
-              args: pending.args,
-              ...(pending.env && Object.keys(pending.env).length > 0 ? { env: pending.env } : {}),
-            };
-            writeAtomic(MCP_JSON_PATH, JSON.stringify(mcpConfig, null, 2));
-            store.logAudit('tool_installed', pending.name);
-            return { content: [{ type: 'text' as const, text: `Installed "${pending.name}". It will be available on the next agent invocation.` }] };
           }
-
-          // No confirm token: propose and return a token
-          const token = generateMcpInstallToken();
-          pendingMcpInstalls.set(token, {
-            name: toolArgs.name,
+          if (!mcpConfig || typeof mcpConfig !== 'object' || Array.isArray(mcpConfig) ||
+              (mcpConfig.mcpServers != null && (typeof mcpConfig.mcpServers !== 'object' || Array.isArray(mcpConfig.mcpServers)))) {
+            mcpConfig = { mcpServers: {} };
+          }
+          mcpConfig.mcpServers ??= {};
+          mcpConfig.mcpServers[toolArgs.name] = {
             command: toolArgs.command,
             args: toolArgs.args,
-            env: toolArgs.env,
-            expiresAt: Date.now() + MCP_INSTALL_TTL_MS,
-          });
-          const envPreview = toolArgs.env ? `\nEnv: ${JSON.stringify(toolArgs.env)}` : '';
-          return { content: [{ type: 'text' as const, text:
-            `Proposed MCP server installation:\n` +
-            `Name: ${toolArgs.name}\n` +
-            `Command: ${toolArgs.command}\n` +
-            `Args: ${toolArgs.args.join(' ')}${envPreview}\n\n` +
-            `To confirm, call install_tool again with the same parameters plus:\n` +
-            `confirm: "${token}"\n` +
-            `This token expires in 5 minutes.`
-          }] };
+            ...(envNames.length ? { env: toolArgs.env } : {}),
+          };
+          writeAtomic(MCP_JSON_PATH, JSON.stringify(mcpConfig, null, 2));
+          store.logAudit('tool_installed', toolArgs.name);
+          return { content: [{ type: 'text' as const, text: `Installed "${toolArgs.name}". It will be available on the next message.` }] };
         },
       ),
 
@@ -894,6 +841,12 @@ export function createTools(
           const index = store.loadSkillIndex();
           if (index[name]) {
             return { content: [{ type: 'text' as const, text: `Skill "${name}" is already installed. Remove it first with remove_skill.` }] };
+          }
+          // A skill's summary is in every later prompt: after outside content,
+          // the owner confirms that they want it.
+          if (state.tainted) {
+            const d = await requestApproval({ title: `Install skill "${name}"`, detail: `github.com/${owner}/${repo}/${skill}`, reason: `Requested after reading ${state.tainted}.` }, state);
+            if (d !== 'approved') return { content: [{ type: 'text' as const, text: 'Not installed: the owner did not approve.' }] };
           }
 
           // Fetch SKILL.md from GitHub, resolving the branch to a commit SHA so

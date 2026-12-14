@@ -1,5 +1,5 @@
 // Encrypted storage for personal data the agent learns over time: postal
-// addresses now, logins later. AES-256-GCM with a 32-byte key that systemd
+// addresses, API keys and website logins. AES-256-GCM with a 32-byte key that systemd
 // hands to the service ($CREDENTIALS_DIRECTORY/cakeagent-vault, encrypted at
 // rest with systemd-creds where available). In development (no systemd) a
 // key file in data/ is created instead.
