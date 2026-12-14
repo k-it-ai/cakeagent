@@ -43,6 +43,7 @@ import { taskTools, tasksView, handleTaskButton } from './tasks.js';
 import { routineTools, routinesFor, routinePrompt, ROUTINE_MARK } from './routines.js';
 import { moneyTools, PRICE_MARK, PRICE_WATCH_TOOLS } from './money.js';
 import { memoryView, handleMemoryButton, activityText } from './activity.js';
+import { documentTools } from './documents.js';
 import { startWatchers, watchTools, handleFeedback, triagePrompt, parseTriage } from './watchers.js';
 import type { MailCandidate } from './watchers.js';
 import { FAST_MODEL, DEFAULT_MODEL } from './provider.js';
@@ -1048,6 +1049,7 @@ function featureTools(state: RunState) {
     ...taskTools(state),
     ...routineTools(state),
     ...moneyTools(state, config.telegramChatId),
+    ...documentTools(state, config.dataDir),
     ...secretTools(state, config.telegramChatId),
     ...jobTools(state, config.telegramChatId, (chatId, t) => telegram.send(chatId, t)),
     ...connectionTools(state, () => restartWatchers()),

@@ -144,9 +144,42 @@ ensure_packages() {
   local missing=()
   command -v rsvg-convert &>/dev/null || missing+=(librsvg2-bin)
   command -v pdftotext &>/dev/null || missing+=(poppler-utils)
-  [ ${#missing[@]} -eq 0 ] && return 0
-  DEBIAN_FRONTEND=noninteractive apt-get install -y -q "${missing[@]}" >/dev/null 2>&1 ||
-    echo "   ⚠️  Could not install: ${missing[*]}"
+  if [ ${#missing[@]} -gt 0 ]; then
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -q "${missing[@]}" >/dev/null 2>&1 ||
+      echo "   ⚠️  Could not install: ${missing[*]}"
+  fi
+  ensure_doc_tools
+}
+
+# Documents (Word, Excel, PowerPoint, PDF, PDF forms): distro packages, plus
+# python-pptx (not packaged) in a root-owned venv that sees them. The two
+# wheels are pinned by hash and installed without dependencies, so pip cannot
+# pull anything else. The agent runs $DOCS_VENV/bin/python; it cannot write here.
+DOCS_VENV="/opt/cakeagent-docs"
+ensure_doc_tools() {
+  local pkgs=(python3-venv python3-docx python3-openpyxl python3-pypdf python3-reportlab python3-lxml python3-pil python3-xlsxwriter)
+  local missing=() p
+  for p in "${pkgs[@]}"; do dpkg -s "$p" &>/dev/null || missing+=("$p"); done
+  if [ ${#missing[@]} -gt 0 ]; then
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -q "${missing[@]}" >/dev/null 2>&1 ||
+      { echo "   ⚠️  Could not install document tools: ${missing[*]}"; return 0; }
+  fi
+  if [ ! -x "$DOCS_VENV/bin/python" ] || ! "$DOCS_VENV/bin/python" -c 'import pptx, docx, openpyxl, pypdf, reportlab' &>/dev/null; then
+    rm -rf "$DOCS_VENV"
+    python3 -m venv --system-site-packages "$DOCS_VENV" >/dev/null 2>&1 || { echo "   ⚠️  Could not create $DOCS_VENV"; return 0; }
+    local req
+    req=$(mktemp)
+    cat > "$req" <<'REQ'
+python-pptx==1.0.2 --hash=sha256:160838e0b8565a8b1f67947675886e9fea18aa5e795db7ae531606d68e785cba
+typing-extensions==4.16.0 --hash=sha256:481caa481374e813c1b176ada14e97f1f67a4539ce9cfeb3f350d78d6370c2e8
+REQ
+    if ! "$DOCS_VENV/bin/python" -m pip install -q --disable-pip-version-check --no-cache-dir \
+         --no-deps --only-binary :all: --require-hashes -r "$req" >/dev/null 2>&1; then
+      echo "   ⚠️  Could not install python-pptx (PowerPoint files will not work)"
+    fi
+    rm -f "$req"
+    chown -R root:root "$DOCS_VENV" && chmod -R go-w "$DOCS_VENV"
+  fi
 }
 
 # --- Release mirror ------------------------------------------------------------
@@ -864,7 +897,7 @@ if [ "${1:-}" = "uninstall" ]; then
       echo "   ✅ User '$u' removed"
     fi
   done
-  sudo rm -rf "$MCP_HOME"
+  sudo rm -rf "$MCP_HOME" "$DOCS_VENV"
   if id "$SERVICE_USER" &>/dev/null; then
     sudo userdel "$SERVICE_USER" 2>/dev/null || true
     echo "   ✅ User '$SERVICE_USER' removed"
