@@ -9,6 +9,10 @@ export interface IncomingMessage {
   id: string;
   text?: string;
   voiceFileId?: string;
+  /** Length of a voice/audio message (Telegram), if known. */
+  audioSeconds?: number;
+  /** Size of an audio file sent as a document. */
+  audioBytes?: number;
   photoFileId?: string;
   documentFileId?: string;
   documentName?: string;

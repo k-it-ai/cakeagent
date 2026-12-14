@@ -260,6 +260,8 @@ export function createTelegramChannel(
               }
 
               const reply = m.reply_to_message;
+              const audioDoc = !!m.document && (/^audio\//.test(m.document.mime_type ?? '') ||
+                /\.(m4a|mp3|wav|ogg|oga|opus|aac|flac|amr|3gp)$/i.test(m.document.file_name ?? ''));
               yield {
                 type: 'message',
                 message: {
@@ -272,9 +274,12 @@ export function createTelegramChannel(
                     ?? (m.location ? `[Location: ${m.location.latitude}, ${m.location.longitude}]` : null)
                     ?? (m.poll ? `[Poll: "${m.poll.question}" — ${m.poll.options?.map((o: any) => o.text).join(', ')}]` : null)
                     ?? undefined,
-                  voiceFileId: m.voice?.file_id ?? m.audio?.file_id ?? undefined,
+                  // Audio sent as a file (a recorder app's .m4a) counts as audio, not as a document.
+                  voiceFileId: m.voice?.file_id ?? m.audio?.file_id ?? (audioDoc ? m.document.file_id : undefined),
+                  audioSeconds: m.voice?.duration ?? m.audio?.duration ?? undefined,
+                  audioBytes: audioDoc ? m.document.file_size : undefined,
                   photoFileId: m.photo ? m.photo[m.photo.length - 1]?.file_id : undefined,
-                  documentFileId: m.document?.file_id ?? undefined,
+                  documentFileId: audioDoc ? undefined : m.document?.file_id ?? undefined,
                   documentName: m.document?.file_name ?? undefined,
                   senderId: String(m.from?.id ?? ''),
                   senderName: m.from?.first_name ?? 'Unknown',

@@ -35,9 +35,29 @@ function execAsync(cmd: string, args: string[], timeout = 60_000): Promise<strin
   });
 }
 
+/** Whisper JSON → text; with timestamps, one "[mm:ss] …" line per ~minute. */
+export function transcriptText(result: { transcription?: Array<{ text?: string; offsets?: { from?: number } }> }, timestamps = false): string {
+  const segs = result.transcription ?? [];
+  if (!timestamps) return segs.map(s => s.text ?? '').join(' ').replace(/\s+/g, ' ').trim();
+  const lines: string[] = [];
+  let cur = '', start = -1;
+  const stamp = (ms: number) => { const t = Math.floor(ms / 1000); const h = Math.floor(t / 3600), m = Math.floor(t / 60) % 60, s = t % 60;
+    return `[${h ? `${h}:` : ''}${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}]`; };
+  for (const seg of segs) {
+    const from = seg.offsets?.from ?? 0;
+    // A new line once the current one spans a minute: each segment sits under its own time.
+    if (start >= 0 && from - start >= 60_000 && cur.trim()) { lines.push(`${stamp(start)} ${cur.replace(/\s+/g, ' ').trim()}`); cur = ''; start = -1; }
+    if (start < 0) start = from;
+    cur += ` ${seg.text ?? ''}`;
+  }
+  if (cur.trim()) lines.push(`${stamp(Math.max(0, start))} ${cur.replace(/\s+/g, ' ').trim()}`);
+  return lines.join('\n');
+}
+
 export async function transcribeAudio(
   audio: Buffer,
   settings: CakeSettings,
+  opts: { long?: boolean } = {},
 ): Promise<string | null> {
   const oggFile = tmpPath('ogg');
   const wavFile = tmpPath('wav');
@@ -45,7 +65,7 @@ export async function transcribeAudio(
 
   try {
     writeFileSync(oggFile, audio, { mode: 0o600, flag: 'wx' });
-    await execAsync('ffmpeg', ['-i', oggFile, '-ar', '16000', '-ac', '1', '-f', 'wav', '-y', wavFile]);
+    await execAsync('ffmpeg', ['-i', oggFile, '-ar', '16000', '-ac', '1', '-f', 'wav', '-y', wavFile], opts.long ? 10 * 60_000 : 60_000);
 
     const modelName = /^[a-z0-9-]{1,32}$/.test(settings.voiceSttModel) ? settings.voiceSttModel : 'base';
     const modelPath = join(DATA_DIR || resolve('data'), 'models', `ggml-${modelName}.bin`);
@@ -55,12 +75,13 @@ export async function transcribeAudio(
     }
 
     const outPrefix = wavFile.replace(/\.[^.]+$/, '');
-    await execAsync(WHISPER_LOCAL, ['-m', modelPath, '-f', wavFile, '-oj', '-of', outPrefix, '-np'], 120_000);
+    // A meeting recording may take a while on a small server (base model,
+    // roughly 5–20× faster than real time on CPU).
+    await execAsync(WHISPER_LOCAL, ['-m', modelPath, '-f', wavFile, '-oj', '-of', outPrefix, '-np'], opts.long ? 90 * 60_000 : 120_000);
 
     jsonFile = outPrefix + '.json';
     if (existsSync(jsonFile)) {
-      const result = JSON.parse(readFileSync(jsonFile, 'utf-8'));
-      const text = result.transcription?.map((s: any) => s.text).join(' ').trim();
+      const text = transcriptText(JSON.parse(readFileSync(jsonFile, 'utf-8')), opts.long);
       return text || null;
     }
     return null;
