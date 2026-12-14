@@ -96,6 +96,7 @@ export interface CaptureNotifier {
 let notifier: CaptureNotifier | null = null;
 export function initSecretCapture(n: CaptureNotifier | null): void { notifier = n; }
 
+/** Test helper: whether chatId is waiting for a secret. */
 export function captureActive(chatId: string): boolean { return captures.has(chatId); }
 
 /** Wait for the owner's next message in chatId and store it as a secret. */

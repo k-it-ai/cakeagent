@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { initDb, closeDb } from '../src/store.js';
-import { addTask, listTasks, completeTask, updateTask, snoozeTask, needsNudge, tasksView, handleTaskButton, taskLine, validDay, taskTools } from '../src/tasks.js';
+import { addTask, listTasks, completeTask, updateTask, snoozeTask, tasksView, handleTaskButton, taskLine, validDay, taskTools } from '../src/tasks.js';
 import { fileReceipt, handleReceiptButton, cardButtons } from '../src/receipts.js';
 import type { RunState } from '../src/types.js';
 
@@ -42,15 +42,13 @@ test('tasks: list order, done, update, snooze', () => {
   assert.equal(updateTask(id, { title: 'nope' }), 'No open task with that id.');
 });
 
-test('tasks: nudges are due/overdue tasks and quiet waiting loops', () => {
+test('tasks: task_list lines flag overdue tasks and quiet waiting loops (what the brief nudges about)', () => {
   const now = new Date();
   const overdue = addTask({ kind: 'promised', title: 'Send Anna the contract', who: 'Anna', due: day(new Date(now.getTime() - 2 * 86400_000)) });
   const later = addTask({ kind: 'todo', title: 'Renew passport', due: day(new Date(now.getTime() + 20 * 86400_000)) });
   const quiet = addTask({ kind: 'waiting', title: 'Refund from the airline', who: 'Airline' }, now.getTime() - 5 * 86400_000);
   assert.ok(typeof overdue !== 'string' && typeof later !== 'string' && typeof quiet !== 'string');
-  const ids = needsNudge(now).map(t => t.id);
-  assert.ok(ids.includes(overdue.id) && ids.includes(quiet.id));
-  assert.ok(!ids.includes(later.id));
+  assert.doesNotMatch(taskLine(later, now), /overdue|quiet|today/);
   assert.match(taskLine(overdue, now), /🤝 #\d+ Send Anna the contract \(to Anna\) · ⚠️ overdue/);
   assert.match(taskLine(quiet, now), /quiet for 5 days/);
 });

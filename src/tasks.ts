@@ -120,14 +120,6 @@ export function taskLine(t: Task, now = new Date()): string {
   return `${ICON[t.kind]} #${t.id} ${t.title}${who}${due}${quiet}`;
 }
 
-/** What the brief should bring up: due/overdue, and waiting loops gone quiet. */
-export function needsNudge(now = new Date()): Task[] {
-  const today = isoDay(now);
-  return listTasks('open', 200).filter(t =>
-    (t.due !== null && t.due <= today) ||
-    (t.kind === 'waiting' && t.due === null && now.getTime() - t.createdAt > QUIET_DAYS * 86400_000));
-}
-
 /** /tasks: grouped text plus one row of buttons per task (max 15). */
 export function tasksView(now = new Date()): { text: string; buttons: Array<Array<{ text: string; data: string }>> } {
   const open = listTasks('open', 100);

@@ -92,6 +92,15 @@ test('update_settings: tainted runs cannot change settings without the owner', a
   assert.deepEqual(loadSettings().allowedSenders, []);
 });
 
+test('update_settings: model takes a known model or an OpenRouter id, nothing else', async () => {
+  const t = await toolIn('update_settings', true);
+  const { loadSettings } = await import('../src/store.js');
+  assert.doesNotMatch(await t.call({ key: 'model', value: 'deepseek/deepseek-v4' }), /Invalid/);
+  assert.equal(loadSettings().model, 'deepseek/deepseek-v4');
+  assert.match(await t.call({ key: 'model', value: 'gpt; rm -rf /' }), /Invalid/);
+  assert.equal(loadSettings().model, 'deepseek/deepseek-v4');
+});
+
 test('delete_schedule: a tainted run cannot delete without the owner', async () => {
   const store = await import('../src/store.js');
   const id = store.addSchedule({ groupFolder: 'main', chatId: '1', task: 'Water the plants', scheduleType: 'cron', scheduleValue: '0 9 * * *',

@@ -366,10 +366,7 @@ export function getMissedSchedules(now: string): ScheduledTask[] {
   return db.prepare(`${SCHEDULE_SELECT} WHERE next_run < ? AND status = 'active'`).all(now) as ScheduledTask[];
 }
 
-export function getScheduleByTask(taskDescription: string): ScheduledTask | undefined {
-  return db.prepare(`${SCHEDULE_SELECT} WHERE task = ? AND status = 'active' LIMIT 1`).get(taskDescription) as ScheduledTask | undefined;
-}
-
+/** Test helper: a schedule by its task text, whatever its status. */
 export function getScheduleByTaskAnyStatus(taskDescription: string): ScheduledTask | undefined {
   return db.prepare(
     `${SCHEDULE_SELECT} WHERE task = ?

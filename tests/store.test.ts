@@ -7,6 +7,8 @@ import * as store from '../src/store.js';
 import type { IncomingMessage } from '../src/types.js';
 import { DEFAULT_SETTINGS } from '../src/types.js';
 
+const activeByTask = (task: string) => store.getAllSchedules().find(s => s.task === task && s.status === 'active');
+
 let tmp: string;
 
 before(() => {
@@ -178,14 +180,14 @@ test('store: setSession with empty string clears session', () => {
 
 // --- Schedule management ---
 
-test('store: addSchedule + getScheduleByTask roundtrip', () => {
+test('store: addSchedule + lookup roundtrip', () => {
   store.addSchedule({
     groupFolder: 'main', chatId: 'sched1', task: 'unique-test-task-abc',
     scheduleType: 'cron', scheduleValue: '0 9 * * *', contextMode: 'isolated',
     nextRun: new Date(Date.now() + 60_000).toISOString(), status: 'active',
     recurring: true, system: false,
   });
-  const found = store.getScheduleByTask('unique-test-task-abc');
+  const found = activeByTask('unique-test-task-abc');
   assert.ok(found);
   assert.equal(found!.scheduleType, 'cron');
   assert.equal(found!.scheduleValue, '0 9 * * *');
@@ -211,8 +213,8 @@ test('store: updateSchedule changes status', () => {
     recurring: true, system: true,
   });
   store.updateSchedule(id, { status: 'paused' } as any);
-  const after = store.getScheduleByTask('pause-me-task');
-  assert.equal(after, undefined); // getScheduleByTask only finds active
+  const after = activeByTask('pause-me-task');
+  assert.equal(after, undefined); // only active ones
 });
 
 test('store: updateSchedule changes cron value and nextRun', () => {
@@ -223,7 +225,7 @@ test('store: updateSchedule changes cron value and nextRun', () => {
     recurring: true, system: true,
   });
   store.updateSchedule(id, { scheduleValue: '30 9 * * *', nextRun: '2026-04-17T09:30:00Z' } as any);
-  const t = store.getScheduleByTask('update-cron-task');
+  const t = activeByTask('update-cron-task');
   assert.ok(t);
   assert.equal(t!.scheduleValue, '30 9 * * *');
   assert.equal(t!.nextRun, '2026-04-17T09:30:00Z');
@@ -266,7 +268,7 @@ test('store: deleteSchedule removes a task', () => {
     recurring: false, system: false,
   });
   store.deleteSchedule(id);
-  assert.equal(store.getScheduleByTask('delete-me-task'), undefined);
+  assert.equal(activeByTask('delete-me-task'), undefined);
 });
 
 test('store: countActiveSchedules counts only active tasks', () => {

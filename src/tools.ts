@@ -9,6 +9,7 @@ import * as store from './store.js';
 import * as memory from './memory.js';
 import { writeAtomic } from './store.js';
 import type { RunState, CakeSettings } from './types.js';
+import { isValidModel } from './provider.js';
 import {
   CakeSettingsSchema, DEFAULT_SETTINGS, VALID_MODELS, VALID_THINKING_LEVELS,
   VALID_TTS_VOICE_RE, VALID_STT_MODEL_RE, MAX_SKILL_BYTES, MAX_SCHEDULE_INTERVAL_MS, sanitizeMemory,
@@ -748,8 +749,8 @@ export function createTools(
           }
 
           // Friendly, explicit errors for the common constrained settings.
-          if (k === 'model' && !VALID_MODELS.has(parsed as string)) {
-            return { content: [{ type: 'text' as const, text: `Invalid model. Valid: ${[...VALID_MODELS].join(', ')}` }] };
+          if (k === 'model' && !isValidModel(parsed as string)) {
+            return { content: [{ type: 'text' as const, text: `Invalid model. Valid: ${[...VALID_MODELS].join(', ')}, or an OpenRouter id like vendor/model` }] };
           }
           if (k === 'thinkingLevel' && !VALID_THINKING_LEVELS.has(parsed as string)) {
             return { content: [{ type: 'text' as const, text: `Invalid thinking level. Valid: ${[...VALID_THINKING_LEVELS].join(', ')}` }] };
