@@ -48,6 +48,8 @@ export interface WatcherDeps {
   settings(): CakeSettings;
   /** A mail with a PDF/image that looks like an invoice or receipt. */
   onInvoice?(m: MailCandidate, itemId: number): void;
+  /** Every new mail the owner has not muted (mail routines). */
+  onMail?(m: MailCandidate): void;
 }
 
 // --- Storage ------------------------------------------------------------------
@@ -141,13 +143,17 @@ export function inQuietHours(quiet: string, now = new Date()): boolean {
 
 // --- Mail watcher -------------------------------------------------------------
 
-function parseHeaders(buf?: Buffer): Record<string, string> {
+export function parseHeaders(buf?: Buffer): Record<string, string> {
   const out: Record<string, string> = {};
   if (!buf) return out;
   const text = buf.toString('utf-8').replace(/\r?\n[ \t]+/g, ' ');
   for (const line of text.split(/\r?\n/)) {
     const i = line.indexOf(':');
-    if (i > 0) out[line.slice(0, i).trim().toLowerCase()] = line.slice(i + 1).trim();
+    if (i <= 0) continue;
+    // First occurrence wins: the topmost Authentication-Results was added by
+    // our own mail server; lower copies may come from the sender.
+    const key = line.slice(0, i).trim().toLowerCase();
+    if (!(key in out)) out[key] = line.slice(i + 1).trim();
   }
   return out;
 }
@@ -207,7 +213,7 @@ export class MailWatcher {
       let max = last;
       for await (const m of this.client.fetch(`${last + 1}:*`, {
         uid: true, envelope: true, bodyStructure: true,
-        headers: ['list-unsubscribe', 'precedence', 'auto-submitted', 'x-priority', 'importance'],
+        headers: ['list-unsubscribe', 'precedence', 'auto-submitted', 'x-priority', 'importance', 'authentication-results'],
       }, { uid: true })) {
         if (m.uid <= last) continue;
         max = Math.max(max, m.uid);
@@ -266,6 +272,7 @@ export class MailWatcher {
     const status = push ? 'pushed' : r.importance === 'important' ? 'held' : 'digest';
     const id = addItem({ source: 'mail', ref: String(m.uid), sender: m.from, title: m.subject, summary: r.summary, importance: r.importance, status });
     if (m.docParts?.length && (r.invoice || looksLikeInvoice(m)) && ruleFor(m.sender) !== 'ignore') this.deps.onInvoice?.(m, id);
+    if (ruleFor(m.sender) !== 'ignore') this.deps.onMail?.(m);
     if (!push) return;
     const icon = r.importance === 'urgent' ? '❗' : '📬';
     const text = `${icon} *${m.from.replace(/\s*<.*>$/, '')}*: ${m.subject}${r.summary ? `\n${r.summary}` : ''}`;

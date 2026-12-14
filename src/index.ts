@@ -40,6 +40,7 @@ import { initVault } from './vault.js';
 import { connectorTools } from './connectors/tools.js';
 import { receiptTools } from './receipts.js';
 import { taskTools, tasksView, handleTaskButton } from './tasks.js';
+import { routineTools, routinesFor, routinePrompt, ROUTINE_MARK } from './routines.js';
 import { startWatchers, watchTools, handleFeedback, triagePrompt, parseTriage } from './watchers.js';
 import type { MailCandidate } from './watchers.js';
 import { FAST_MODEL, DEFAULT_MODEL } from './provider.js';
@@ -318,7 +319,7 @@ const SYSTEM_TASKS: Array<{
   {
     key: 'system:morning-checkin',
     settingsField: 'morningCheckinCron',
-    task: 'Morning brief. Check watch_digest (sinceHours 14), today\'s calendar (calendar_list, if available), list_schedules and task_list. Send one short, friendly message with: today\'s appointments, tasks due today or overdue, things the owner is waiting on that have gone quiet (offer to send a polite nudge), mail that needs attention, and any deadlines. Skip empty sections. Be concise.',
+    task: 'Morning brief. Check watch_digest (sinceHours 14), today\'s calendar (calendar_list, if available), list_schedules and task_list. For each of today\'s meetings with other people, run one search_mail (the person or the meeting title), read_mail the latest match if it looks relevant, and add at most one line of prep: what is open or was last agreed. Send one short, friendly message with: today\'s appointments (with that prep line), tasks due today or overdue, things the owner is waiting on that have gone quiet (offer to send a polite nudge), mail that needs attention, and any deadlines. Skip empty sections. Be concise.',
     contextMode: 'isolated',
   },
   {
@@ -340,7 +341,7 @@ const SYSTEM_TASKS: Array<{
 // turn the nightly maintenance run into an unrestricted shell session.
 const SYSTEM_TASK_ALLOWED_TOOLS: Record<string, string[]> = {
   'system:morning-checkin': ['mcp__cakeagent__send_message', 'mcp__cakeagent__list_schedules', 'mcp__cakeagent__read_memory', 'mcp__cakeagent__search_memory',
-    'mcp__cakeagent__watch_digest', 'mcp__cakeagent__calendar_list', 'mcp__cakeagent__task_list'],
+    'mcp__cakeagent__watch_digest', 'mcp__cakeagent__calendar_list', 'mcp__cakeagent__task_list', 'mcp__cakeagent__search_mail', 'mcp__cakeagent__read_mail'],
   'system:evening-note': ['mcp__cakeagent__send_message', 'mcp__cakeagent__list_schedules', 'mcp__cakeagent__read_memory', 'mcp__cakeagent__search_memory',
     'mcp__cakeagent__watch_digest', 'mcp__cakeagent__calendar_list', 'mcp__cakeagent__list_receipts', 'mcp__cakeagent__task_list'],
   'system:dream': ['mcp__cakeagent__update_memory', 'mcp__cakeagent__read_memory', 'mcp__cakeagent__search_memory', 'mcp__cakeagent__rewrite_memory', 'mcp__cakeagent__send_message'],
@@ -1030,6 +1031,7 @@ function featureTools(state: RunState) {
     ...approvalTools(state),
     ...ruleTools(state),
     ...taskTools(state),
+    ...routineTools(state),
     ...secretTools(state, config.telegramChatId),
     ...jobTools(state, config.telegramChatId, (chatId, t) => telegram.send(chatId, t)),
     ...connectionTools(state, () => restartWatchers()),
@@ -1337,6 +1339,9 @@ async function executeScheduledTask(task: ScheduledTask): Promise<void> {
       ? SYSTEM_TASK_ALLOWED_TOOLS[task.systemKey ?? ''] ?? SYSTEM_TASK_ALLOWED_TOOLS['system:dream']
       : undefined;
     if (constrainedTools) run.state.allowedTools = constrainedTools;
+    // A mail routine acts on outside content from the start. (Marking a task
+    // tainted only ever adds approval cards, so the marker cannot be abused.)
+    if (task.task.startsWith(ROUTINE_MARK)) run.state.tainted = 'an incoming mail';
 
     const { sessionId: newSessionId, result } = await runAgent(
       { prompt, groupFolder: task.groupFolder, chatId: task.chatId, sessionId },
@@ -1554,6 +1559,19 @@ async function handleInvoiceChoice(data: string): Promise<string> {
   return m[2] === 'a' ? 'Filing this one, and future invoices automatically.' : 'Filing this one.';
 }
 
+// Mail routines: a matching, verified mail becomes a one-shot background task.
+function onRoutineMail(m: MailCandidate): void {
+  for (const r of routinesFor(m)) {
+    const now = new Date().toISOString();
+    store.addSchedule({
+      groupFolder: 'main', chatId: config.telegramChatId, task: routinePrompt(r, m),
+      scheduleType: 'once', scheduleValue: now, nextRun: now, contextMode: 'isolated',
+      status: 'active', recurring: false, system: false, systemKey: null,
+    });
+    store.logAudit('routine_fired', `#${r.id} mail ${m.uid}`);
+  }
+}
+
 const watcherDeps = {
   send: (text: string, opts?: { silent?: boolean }) => telegram.send(config.telegramChatId, text, opts),
   sendButtons: (text: string, buttons: Array<Array<{ text: string; data: string }>>, opts?: { silent?: boolean }) =>
@@ -1562,6 +1580,7 @@ const watcherDeps = {
   isPaused: () => !!getPause(),
   settings: () => store.loadSettings(),
   onInvoice: onInvoiceMail,
+  onMail: onRoutineMail,
 };
 let watchers = startWatchers(watcherDeps);
 initReceiptCards((text, buttons) => telegram.sendButtons(config.telegramChatId, text, buttons, { silent: true }));

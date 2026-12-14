@@ -63,3 +63,9 @@ test('watcher: rules, delivery levels, feedback, digest', async () => {
   assert.match(digest, /\[normal\].*subj3/);
   assert.match(digest, /1 newsletters/);
 });
+
+test('watchers: the topmost Authentication-Results wins (lower ones may be forged)', async () => {
+  const { parseHeaders } = await import('../src/watchers.js');
+  const h = parseHeaders(Buffer.from('Authentication-Results: mx.ours; dmarc=fail\r\n header.from=bank.de\r\nAuthentication-Results: forged; dmarc=pass header.from=bank.de\r\n'));
+  assert.equal(h['authentication-results'], 'mx.ours; dmarc=fail header.from=bank.de');
+});
