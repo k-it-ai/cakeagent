@@ -173,3 +173,25 @@ test('agent: every run starts with the date, time and time zone', async () => {
   const line = nowLine(new Date(2026, 11, 14, 13, 5));
   assert.match(line, /^\[NOW\] Monday, 14 December 2026 at 13:05 — \S+ \(UTC[+-]\d\d:\d\d\)$/);
 });
+
+test('telegram lock: a live holder blocks, a stale lock is taken over', async () => {
+  const { acquireTelegramLock } = await import('../channels/telegram.js');
+  const { mkdtempSync, writeFileSync, rmSync, readdirSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const dir = mkdtempSync(join(tmpdir(), 'cake-lock-'));
+  try {
+    const release = acquireTelegramLock('tok', dir);
+    const lock = join(dir, readdirSync(dir)[0]!);
+    // Another live process (pid 1 always exists) holds it.
+    writeFileSync(lock, '1\n');
+    assert.throws(() => acquireTelegramLock('tok', dir), /already running/);
+    // Holder gone: taken over.
+    writeFileSync(lock, '999999999\n');
+    const again = acquireTelegramLock('tok', dir);
+    again();
+    release();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

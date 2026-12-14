@@ -988,6 +988,11 @@ export function createTools(
           const since = args.sinceDays ? Date.now() - args.sinceDays * 86_400_000 : 0;
           const hits = store.searchMessages(args.query, { chatId, since, limit: args.limit });
           if (hits.length === 0) return { content: [{ type: 'text' as const, text: 'No matches.' }] };
+          // Stored call results and recording transcripts are other people's words.
+          if (!state.tainted && hits.some(h => h.sender_name === 'Phone call' || h.content?.startsWith('[Meeting recording'))) {
+            state.tainted = 'a stored call or recording transcript';
+            store.logAudit('run_tainted', 'search_messages (call or recording)');
+          }
           const list = hits.map(h => {
             const when = new Date(h.timestamp).toISOString().slice(0, 16).replace('T', ' ');
             return `[${when}] ${h.sender_name}: ${(h.content ?? '').slice(0, 300)}`;

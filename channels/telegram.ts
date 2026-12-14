@@ -4,54 +4,40 @@ import { createHash } from 'node:crypto';
 import { log } from '../src/logger.js';
 
 /** Acquire a single-instance lock for the given bot token.
- * Creates a lock file at /tmp/cakeagent-<sha256(token)>.lock.
+ * Creates a lock file at /tmp/cakeagent-<sha256(token)>.lock (or in `dir`).
  * Returns a cleanup function that releases the lock.
- * Throws if another instance already holds the lock. */
-export function acquireTelegramLock(token: string): () => void {
+ * Throws if another live instance already holds the lock. */
+export function acquireTelegramLock(token: string, dir = '/tmp'): () => void {
   const hash = createHash('sha256').update(token).digest('hex').slice(0, 32);
-  const lockPath = `/tmp/cakeagent-${hash}.lock`;
-  let fd: number;
-  try {
-    // O_EXCL | O_CREAT fails atomically if the file already exists
-    fd = openSync(lockPath, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY, 0o600);
-    writeFileSync(fd, `${process.pid}\n`, { encoding: 'utf-8' });
-  } catch (err) {
-    const e = err as NodeJS.ErrnoException;
-    if (e.code === 'EEXIST') {
-      // Lock exists - check if the holder is still alive
-      try {
-        const pidStr = readFileSync(lockPath, 'utf-8').trim();
-        const pid = parseInt(pidStr, 10);
-        if (!Number.isNaN(pid) && pid > 0) {
-          // Send signal 0 to check if process exists
-          try {
-            process.kill(pid, 0);
-            throw new Error(`Another CakeAgent instance is already running for this bot token (PID ${pid}).`);
-          } catch {
-            // Process doesn't exist - stale lock, we can take it
-            unlinkSync(lockPath);
-            fd = openSync(lockPath, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY, 0o600);
-            writeFileSync(fd, `${process.pid}\n`, { encoding: 'utf-8' });
-          }
-        } else {
-          // Invalid PID in lock file - stale lock
-          unlinkSync(lockPath);
-          fd = openSync(lockPath, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY, 0o600);
-          writeFileSync(fd, `${process.pid}\n`, { encoding: 'utf-8' });
-        }
-      } catch (e2) {
-        if (e2 instanceof Error && e2.message.includes('already running')) throw e2;
-        // Any other error - treat as stale
-        try { unlinkSync(lockPath); } catch { /* ignore */ }
-        fd = openSync(lockPath, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY, 0o600);
-        writeFileSync(fd, `${process.pid}\n`, { encoding: 'utf-8' });
-      }
-    } else {
-      throw new Error(`Failed to acquire Telegram lock: ${e.message}`);
+  const lockPath = `${dir}/cakeagent-${hash}.lock`;
+  const create = (): number | null => {
+    try {
+      // O_EXCL | O_CREAT fails atomically if the file already exists.
+      return openSync(lockPath, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY, 0o600);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'EEXIST') return null;
+      throw new Error(`Failed to acquire Telegram lock: ${(err as Error).message}`);
     }
+  };
+  // EPERM: the process exists but belongs to someone else (still alive).
+  const alive = (pid: number) => {
+    try { process.kill(pid, 0); return true; } catch (err) { return (err as NodeJS.ErrnoException).code === 'EPERM'; }
+  };
+  let fd = create();
+  if (fd === null) {
+    let pid = NaN;
+    try { pid = parseInt(readFileSync(lockPath, 'utf-8').trim(), 10); } catch { /* unreadable: stale */ }
+    if (pid > 0 && pid !== process.pid && alive(pid)) {
+      throw new Error(`Another CakeAgent instance is already running for this bot token (PID ${pid}).`);
+    }
+    try { unlinkSync(lockPath); } catch { /* already gone */ }
+    fd = create();
+    if (fd === null) throw new Error('Another CakeAgent instance is starting for this bot token.');
   }
+  writeFileSync(fd, `${process.pid}\n`, { encoding: 'utf-8' });
+  const held = fd;
   return () => {
-    try { closeSync(fd); } catch { /* ignore */ }
+    try { closeSync(held); } catch { /* ignore */ }
     try { unlinkSync(lockPath); } catch { /* ignore */ }
   };
 }

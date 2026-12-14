@@ -72,7 +72,7 @@ export function recordRun(opts: {
   const input = Math.max(0, reset ? opts.inputTokens : opts.inputTokens - prev.input);
   const output = Math.max(0, reset ? opts.outputTokens : opts.outputTokens - prev.output);
   if (opts.sessionId) {
-    setKv(key, JSON.stringify({ cost: opts.totalCostUsd, input: opts.inputTokens, output: opts.outputTokens }));
+    setKv(key, JSON.stringify({ cost: opts.totalCostUsd, input: opts.inputTokens, output: opts.outputTokens, at: Date.now() }));
   }
   getDb().prepare(
     `INSERT INTO usage_log (ts, lane, label, cost_usd, input_tokens, output_tokens) VALUES (?, ?, ?, ?, ?, ?)`,
@@ -142,7 +142,7 @@ export function checkBudget(settings: CakeSettings, now = new Date()): UsageAler
   if (!level) return null;
   const dayKey = `budget:notified:${startOfToday(now)}:${level}`;
   if (getKv(dayKey)) return null;
-  setKv(dayKey, '1');
+  setKv(dayKey, String(now.getTime()));
   const tomorrow = startOfToday(now) + 24 * 60 * 60_000;
   return { level, percent, what: `daily budget of $${settings.dailyBudgetUsd.toFixed(2)}`, resetsAt: Math.floor(tomorrow / 1000) };
 }
