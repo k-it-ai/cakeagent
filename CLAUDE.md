@@ -94,7 +94,7 @@ npm test             # Run test suite (tsx)
 
 ## Security
 - Dedicated `cakeagent` system user with nologin shell
-- systemd: `ProtectSystem=strict`, `ProtectHome=true`, `PrivateTmp=true`, `ProtectKernelTunables`, `ProtectKernelModules`, `ProtectControlGroups`, `ProtectClock`, `ProtectHostname`, `ProtectProc=invisible`, `LockPersonality`, `RestrictRealtime`, `RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK`, `CapabilityBoundingSet=0`
+- systemd: `ProtectSystem=strict`, `ProtectHome=true`, `PrivateTmp=true`, `ProtectKernelTunables`, `ProtectKernelModules`, `ProtectControlGroups`, `ProtectClock`, `ProtectHostname`, `ProtectProc=invisible`, `LockPersonality`, `RestrictRealtime`, `RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK`, `PrivateDevices`, `UMask=0077` (no `NoNewPrivileges`/capability bounding: the scoped sudo helper needs setuid)
 - **Watchdog**: `Type=notify` with `WatchdogSec=60` — agent sends `READY=1` at startup and `WATCHDOG=1` every 30s via `sd_notify`; systemd restarts if ping missed
 - **Structured logging**: JSON lines to stdout/stderr via `src/logger.ts` (`log.info/warn/error({fields}, 'message')`); set `LOG_LEVEL=debug|info|warn|error` (default: info); secrets auto-redacted
 - **Design tradeoff**: `ReadWritePaths=/opt/cakeagent /usr /var /etc` is broad (defeats `ProtectSystem=strict` partially) to allow `install-config` to write systemd/nginx/etc configs. Narrowing would break the helper's purpose. Documented residual risk: a compromised main agent could write to any of these trees via `sudo install-config`. Mitigated by: helper validates target paths, rejects critical files, and sources restricted to `data/tmp/`.

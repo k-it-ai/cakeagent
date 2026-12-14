@@ -3,18 +3,27 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { resolve } from 'node:path';
+import { resolve, join } from 'node:path';
+import { mkdtempSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 
 const SETUP = resolve('setup.sh');
 
+// Stand-ins for every wrapped tool: if a refusal ever regresses, the test
+// fails without running the real command on this machine.
+const STUBS = mkdtempSync(join(tmpdir(), 'helper-stubs-'));
+for (const cmd of ['apt', 'apt-get', 'systemctl', 'nft', 'iptables', 'ip6tables', 'ufw', 'firewall-cmd', 'fail2ban-client', 'netfilter-persistent', 'certbot', 'sshd']) {
+  writeFileSync(join(STUBS, cmd), '#!/bin/sh\necho "RAN $0 $*"\n', { mode: 0o755 });
+}
+
 function helper(...args: string[]) {
   const r = spawnSync('bash', [SETUP, ...args], {
-    env: { ...process.env, CAKEAGENT_HELPER_SELFTEST: '1', PATH: '/nonexistent' + ':' + process.env.PATH },
+    env: { ...process.env, CAKEAGENT_HELPER_SELFTEST: '1', PATH: STUBS + ':' + process.env.PATH },
     encoding: 'utf-8',
     input: '',
     timeout: 10_000,
   });
-  return { code: r.status, err: r.stderr };
+  return { code: r.status, err: r.stderr, out: r.stdout };
 }
 
 const denied: string[][] = [
@@ -50,14 +59,40 @@ const denied: string[][] = [
   // nft: file loading echoes file content on parse errors
   ['nft', '-f', '/etc/shadow'],
   ['nft', 'flush', 'ruleset'],
+  ['nft', 'flush ruleset'],
+  ['nft', '-a', 'flush', 'ruleset'],
+  ['nft', 'add rule inet filter input accept; flush ruleset'],
+  ['nft', 'delete table inet filter'],
+  ['nft', 'destroy', 'table', 'inet', 'filter'],
+  ['iptables', '-vF'],
+  ['iptables', '-A', 'INPUT', '-p', 'tcp', '--dport', '22', '-j', 'DROP'],
+  ['iptables', '-A', 'INPUT', '-p', 'tcp', '-m', 'multiport', '--dports', '20:30', '-j', 'DROP'],
+  ['iptables', '-vP', 'INPUT', 'ACCEPT'],
+  ['iptables', '-P', 'INPUT', 'ACCEPT'],
   // fail2ban: action definitions run as root
   ['fail2ban-client', 'set', 'sshd', 'action', 'iptables', 'actionban', 'id'],
   ['fail2ban-client', 'stop'],
   ['fail2ban-client', 'unban', '--all'],
+  // certbot: hooks and path flags, also abbreviated or joined
+  ['certbot', 'renew', '--pre-hook', 'id'],
+  ['certbot', 'renew', '--pre-ho=id'],
+  ['certbot', 'renew', '--deploy-h', 'id'],
+  ['certbot', 'certonly', '--config-d', '/tmp/x'],
+  ['certbot', 'certonly', '-nc', '/tmp/cli.ini'],
+  ['certbot', 'certonly', '-c', '/tmp/cli.ini'],
+  ['certbot', 'certonly', '--work-dir=/tmp/x'],
   // ufw
   ['ufw', 'disable'],
   ['ufw', 'allow', '22'],
   ['ufw', 'default', 'allow'],
+  ['ufw', 'deny', 'ssh'],
+  ['ufw', 'deny', 'OpenSSH'],
+  ['ufw', 'deny', '20:30/tcp'],
+  ['ufw', 'deny', 'proto', 'tcp', 'from', 'any', 'to', 'any', 'port', '21,22'],
+  ['ufw', 'delete', '3'],
+  ['firewall-cmd', '--set-default-zone=drop'],
+  ['firewall-cmd', '--zone=drop', '--change-interface=eth0'],
+  ['firewall-cmd', '--add-rich-rule=rule service name=ssh reject'],
 ];
 
 for (const args of denied) {
@@ -65,6 +100,25 @@ for (const args of denied) {
     const r = helper(...args);
     assert.equal(r.code, 1, `exit code for ${args.join(' ')}: ${r.err}`);
     assert.match(r.err, /Denied/);
+    assert.doesNotMatch(r.out, /RAN/);
+  });
+}
+
+// Ordinary admin commands still get through to the tool.
+const allowed: string[][] = [
+  ['nft', 'add', 'rule', 'inet', 'filter', 'input', 'tcp', 'dport', '80', 'accept'],
+  ['iptables', '-A', 'INPUT', '-p', 'tcp', '--dport', '80', '-j', 'ACCEPT'],
+  ['ufw', 'allow', '80/tcp'],
+  ['ufw', 'deny', '2222/tcp'],
+  ['ufw', 'delete', 'allow', '80/tcp'],
+  ['firewall-cmd', '--add-port=443/tcp'],
+  ['certbot', 'renew', '--quiet'],
+  ['certbot', 'certonly', '--webroot', '-w', '/var/www/html', '-d', 'example.com', '-n', '--agree-tos', '-m', 'a@b.c', '--preferred-challenges', 'http'],
+];
+for (const args of allowed) {
+  test(`helper allows: ${args.join(' ')}`, () => {
+    const r = helper(...args);
+    assert.match(r.out, /RAN/, r.err);
   });
 }
 

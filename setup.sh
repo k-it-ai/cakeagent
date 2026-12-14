@@ -156,7 +156,10 @@ ensure_packages() {
 # wheels are pinned by hash and installed without dependencies, so pip cannot
 # pull anything else. The agent runs $DOCS_VENV/bin/python; it cannot write here.
 DOCS_VENV="/opt/cakeagent-docs"
-ensure_doc_tools() {
+# Python as root never starts in a directory the agent can write (update runs
+# from the checkout): -I keeps the current directory off sys.path, cd / too.
+ensure_doc_tools() { ( cd / && _ensure_doc_tools ); }
+_ensure_doc_tools() {
   local pkgs=(python3-venv python3-docx python3-openpyxl python3-pypdf python3-reportlab python3-lxml python3-pil python3-xlsxwriter)
   local missing=() p
   for p in "${pkgs[@]}"; do dpkg -s "$p" &>/dev/null || missing+=("$p"); done
@@ -164,16 +167,16 @@ ensure_doc_tools() {
     DEBIAN_FRONTEND=noninteractive apt-get install -y -q "${missing[@]}" >/dev/null 2>&1 ||
       { echo "   ⚠️  Could not install document tools: ${missing[*]}"; return 0; }
   fi
-  if [ ! -x "$DOCS_VENV/bin/python" ] || ! "$DOCS_VENV/bin/python" -c 'import pptx, docx, openpyxl, pypdf, reportlab' &>/dev/null; then
+  if [ ! -x "$DOCS_VENV/bin/python" ] || ! "$DOCS_VENV/bin/python" -I -c 'import pptx, docx, openpyxl, pypdf, reportlab' &>/dev/null; then
     rm -rf "$DOCS_VENV"
-    python3 -m venv --system-site-packages "$DOCS_VENV" >/dev/null 2>&1 || { echo "   ⚠️  Could not create $DOCS_VENV"; return 0; }
+    python3 -I -m venv --system-site-packages "$DOCS_VENV" >/dev/null 2>&1 || { echo "   ⚠️  Could not create $DOCS_VENV"; return 0; }
     local req
     req=$(mktemp)
     cat > "$req" <<'REQ'
 python-pptx==1.0.2 --hash=sha256:160838e0b8565a8b1f67947675886e9fea18aa5e795db7ae531606d68e785cba
 typing-extensions==4.16.0 --hash=sha256:481caa481374e813c1b176ada14e97f1f67a4539ce9cfeb3f350d78d6370c2e8
 REQ
-    if ! "$DOCS_VENV/bin/python" -m pip install -q --disable-pip-version-check --no-cache-dir \
+    if ! "$DOCS_VENV/bin/python" -I -m pip install -q --disable-pip-version-check --no-cache-dir \
          --no-deps --only-binary :all: --require-hashes -r "$req" >/dev/null 2>&1; then
       echo "   ⚠️  Could not install python-pptx (PowerPoint files will not work)"
     fi
@@ -386,24 +389,16 @@ fi
 # are denied too — they could redirect certbot writes outside /etc/letsencrypt.
 if [ "${1:-}" = "certbot" ]; then
   shift
+  # Matched by prefix: certbot's parser also accepts abbreviations
+  # (--pre-h, --config-d) and joined short options (-nc FILE).
   for arg in "$@"; do
     case "$arg" in
-      --pre-hook|--post-hook|--deploy-hook|--renew-hook|--manual-auth-hook|--manual-cleanup-hook)
-        echo "Denied: $arg — use /etc/letsencrypt/renewal-hooks/{pre,deploy,post}/ via install-config instead" >&2
-        exit 1
-        ;;
-      --pre-hook=*|--post-hook=*|--deploy-hook=*|--renew-hook=*|--manual-auth-hook=*|--manual-cleanup-hook=*)
+      --pre-*|--post*|--deploy*|--renew-h*|--manual-a*|--manual-c*)
         echo "Denied: ${arg%%=*} — use /etc/letsencrypt/renewal-hooks/{pre,deploy,post}/ via install-config instead" >&2
         exit 1
         ;;
-      -c|--config|--config-dir|--work-dir|--logs-dir|--cert-path|--key-path|--chain-path|--fullchain-path|--csr|\
-      --nginx-ctl|--nginx-server-root|--apache-ctl|--apache-bin|--apache-server-root)
-        echo "Denied: $arg — path redirection not allowed (certbot must use default /etc/letsencrypt layout)" >&2
-        exit 1
-        ;;
-      -c=*|-c/*|--config=*|--config-dir=*|--work-dir=*|--logs-dir=*|--cert-path=*|--key-path=*|--chain-path=*|--fullchain-path=*|--csr=*|\
-      --nginx-ctl=*|--nginx-server-root=*|--apache-ctl=*|--apache-bin=*|--apache-server-root=*)
-        echo "Denied: ${arg%%=*} — path redirection not allowed" >&2
+      --con*|--work*|--logs*|--cert-p*|--key-p*|--chain*|--fullchain*|--csr*|--nginx-*|--apache-*|-c*|-[!-]*c*)
+        echo "Denied: ${arg%%=*} — path redirection not allowed (certbot must use default /etc/letsencrypt layout)" >&2
         exit 1
         ;;
     esac
@@ -578,6 +573,19 @@ if [ "${1:-}" = "browser" ]; then
   exit 0
 fi
 
+# Set KEY="value" in .env as root. The folder belongs to the service user, so
+# .env could have been swapped for a link: refuse that, and replace the file
+# by rename (never write through a path the service user controls).
+set_env_var() {
+  local key="$1" value="$2" env="$INSTALL_DIR/.env" tmp
+  if [ -L "$env" ]; then echo "   ❌ $env is a symlink — refusing." >&2; return 1; fi
+  tmp=$(mktemp "$INSTALL_DIR/.env.XXXXXX") || return 1
+  if [ -f "$env" ]; then grep -v "^${key}=" "$env" > "$tmp" || true; fi
+  printf '%s="%s"\n' "$key" "$value" >> "$tmp"
+  chown root:root "$tmp"; chmod 600 "$tmp"
+  mv -f "$tmp" "$env"
+}
+
 # --- Store a key from a terminal (instead of sending it in Telegram) ---
 # sudo bash setup.sh secret vapi_api_key → asks for the value (hidden), writes
 # VAPI_API_KEY to .env and restarts the service.
@@ -593,12 +601,7 @@ if [ "${1:-}" = "secret" ]; then
     echo "   ❌ Empty, too short, or contains spaces/quotes — nothing stored." >&2
     exit 1
   fi
-  ENV_FILE="$INSTALL_DIR/.env"
-  TMP=$(mktemp "$INSTALL_DIR/.env.XXXXXX")
-  grep -v "^${VAR}=" "$ENV_FILE" > "$TMP" || true
-  printf '%s="%s"\n' "$VAR" "$VALUE" >> "$TMP"
-  chmod 600 "$TMP"; chown root:root "$TMP"
-  mv "$TMP" "$ENV_FILE"
+  set_env_var "$VAR" "$VALUE" || exit 1
   unset VALUE
   systemctl restart "$SERVICE_NAME"
   echo "✅ Stored $VAR and restarted the service."
@@ -618,8 +621,8 @@ ensure_mcp_user() {
   # Its tokens live in .mcp.json: closed to the agent user (same group).
   local cfg="$INSTALL_DIR/.mcp.json" env_file="$INSTALL_DIR/.env"
   if [ -f "$cfg" ] && [ ! -L "$cfg" ]; then chmod 600 "$cfg"; fi
-  if [ -f "$env_file" ] && ! grep -q '^CAKEAGENT_MCP_USER=' "$env_file"; then
-    printf 'CAKEAGENT_MCP_USER="%s"\n' "$MCP_USER" >> "$env_file"
+  if [ -f "$env_file" ] && [ ! -L "$env_file" ] && ! grep -q '^CAKEAGENT_MCP_USER=' "$env_file"; then
+    set_env_var CAKEAGENT_MCP_USER "$MCP_USER" || return 1
   fi
 }
 
@@ -665,11 +668,7 @@ if [ "${1:-}" = "privsep" ]; then
   chmod 710 "$INSTALL_DIR/data"
   find "$INSTALL_DIR/data" -xdev -mindepth 1 ! -type l ! -path "$INSTALL_DIR/data/tmp*" ! -path "$INSTALL_DIR/data/downloads*" -exec chmod go-rwx {} +
   ENV_FILE="$INSTALL_DIR/.env"
-  if grep -q '^CAKEAGENT_AGENT_USER=' "$ENV_FILE"; then
-    sed -i "s|^CAKEAGENT_AGENT_USER=.*|CAKEAGENT_AGENT_USER=\"$AGENT_USER\"|" "$ENV_FILE"
-  else
-    printf 'CAKEAGENT_AGENT_USER="%s"\n' "$AGENT_USER" >> "$ENV_FILE"
-  fi
+  set_env_var CAKEAGENT_AGENT_USER "$AGENT_USER" || { systemctl start "$SERVICE_NAME"; exit 1; }
   ensure_mcp_user || exit 1
   write_sudoers || exit 1
   systemctl restart "$SERVICE_NAME"
@@ -1044,46 +1043,49 @@ if [ "${1:-}" = "nft" ]; then
   shift
   for arg in "$@"; do
     case "$arg" in
-      -f|--file|--file=*|-f*|-I|--includepath|--includepath=*|-I*|include)
+      -f|--file|--file=*|-f*|-I|--includepath|--includepath=*|-I*|-i|--interactive|*include*)
         echo "Denied: nft $arg (loading files is not allowed; add rules one by one or use install-config for /etc/nftables.d/)" >&2
         exit 1
         ;;
     esac
   done
-  # Check for destructive operations
-  for arg in "$@"; do
-    case "$arg" in
-      flush|delete)
-        # Next arg determines what's being flushed/deleted
-        ;;
-    esac
-  done
-  # Simple deny-list for destructive verbs at top level
-  case "$1" in
-    flush)
-      echo "Denied: nft flush not allowed (use delete rule/chain/set instead)" >&2
-      exit 1
-      ;;
-    delete)
-      # Allow delete rule/chain/set, but not delete table
-      if [ "${2:-}" = "table" ]; then
-        echo "Denied: nft delete table not allowed" >&2
-        exit 1
-      fi
-      ;;
-  esac
+  # nft takes a command as one argument too, several separated by ';', and
+  # options before it: look at all of it, not just $1.
+  ALL=" $* "
+  if [[ "$ALL" =~ [[:space:]\;]flush[[:space:]\;] ]] || [[ "$ALL" =~ [[:space:]\;](delete|destroy)[[:space:]]+table ]]; then
+    echo "Denied: nft flush / delete table not allowed (delete single rules, chains or sets instead)" >&2
+    exit 1
+  fi
   nft "$@"
   exit $?
 fi
+
+# 0 when a port spec covers SSH: 22, 22/tcp, 20:30, 21,22, ssh, OpenSSH.
+covers_ssh() {
+  local spec="${1,,}" p
+  case "$spec" in ssh|ssh/*|openssh|openssh/*) return 0 ;; esac
+  IFS=',' read -ra ports <<< "${spec%%/*}"
+  for p in "${ports[@]}"; do
+    if [[ "$p" =~ ^([0-9]{1,5})[:-]([0-9]{1,5})$ ]]; then
+      (( 10#${BASH_REMATCH[1]} <= 22 && 22 <= 10#${BASH_REMATCH[2]} )) && return 0
+    elif [[ "$p" =~ ^[0-9]{1,5}$ ]]; then
+      (( 10#$p == 22 )) && return 0
+    fi
+  done
+  return 1
+}
 
 # --- iptables / ip6tables: safe wrapper ---
 # Blocks -F/-X/-Z (flush/delete/zero) and -P ACCEPT (default accept policy)
 if [ "${1:-}" = "iptables" ] || [ "${1:-}" = "ip6tables" ]; then
   CMD="${1}"
   shift
-  for arg in "$@"; do
+  ARGS=("$@")
+  for i in "${!ARGS[@]}"; do
+    arg="${ARGS[$i]}"
     case "$arg" in
-      -F|-X|-Z|--flush|--delete-chain|--zero)
+      # Joined short options count too: -vF is a flush.
+      -[FXZ]*|-[!-]*[FXZ]*|--flush|--delete-chain|--zero)
         echo "Denied: $CMD $arg (flush/delete/zero not allowed)" >&2
         exit 1
         ;;
@@ -1091,27 +1093,14 @@ if [ "${1:-}" = "iptables" ] || [ "${1:-}" = "ip6tables" ]; then
         echo "Denied: $CMD $arg (runs a program as root)" >&2
         exit 1
         ;;
-      -P)
-        # Next arg is chain, then policy - check for ACCEPT
+      -P|-[!-]*P|--policy)
+        if [ "${ARGS[$((i + 2))]:-}" = "ACCEPT" ]; then
+          echo "Denied: $CMD -P ... ACCEPT (default accept policy not allowed)" >&2
+          exit 1
+        fi
         ;;
-    esac
-  done
-  # Check for -P ... ACCEPT pattern
-  for i in $(seq 1 $#); do
-    if [ "${!i}" = "-P" ]; then
-      next=$((i + 1))
-      if [ "${!next:-}" = "ACCEPT" ]; then
-        echo "Denied: $CMD -P ... ACCEPT (default accept policy not allowed)" >&2
-        exit 1
-      fi
-    fi
-  done
-  # Block rules touching port 22
-  for arg in "$@"; do
-    case "$arg" in
-      *22*)
-        # Could be --dport 22, --sport 22, etc.
-        if [[ "$arg" =~ (dport|sport|port)[[:space:]]*22\b ]]; then
+      --dport|--sport|--dports|--sports|--destination-port|--source-port|--destination-ports|--source-ports)
+        if covers_ssh "${ARGS[$((i + 1))]:-}"; then
           echo "Denied: $CMD rule touching port 22" >&2
           exit 1
         fi
@@ -1146,13 +1135,18 @@ if [ "${1:-}" = "ufw" ]; then
       exit 1
       ;;
     allow|deny|limit|reject|delete|route|insert)
-      # Check for port 22 in args
+      # Port 22 in any form (22/tcp, 20:30, 21,22, ssh, OpenSSH).
       for arg in "$@"; do
-        if [[ "$arg" =~ ^22(/tcp)?$ ]] || [[ "$arg" =~ ^22(/udp)?$ ]]; then
+        if covers_ssh "$arg"; then
           echo "Denied: ufw rule on port 22" >&2
           exit 1
         fi
       done
+      # "delete 3" could be the SSH rule: name the rule instead.
+      if [ "$VERB" = "delete" ] && [[ "${1:-}" =~ ^[0-9]+$ ]]; then
+        echo "Denied: ufw delete <number> — delete by rule, e.g. ufw delete allow 80/tcp" >&2
+        exit 1
+      fi
       ufw "$VERB" "$@"
       exit $?
       ;;
@@ -1177,8 +1171,9 @@ if [ "${1:-}" = "firewall-cmd" ]; then
   shift
   for arg in "$@"; do
     case "$arg" in
-      --panic-on|--remove-service=ssh|--remove-port=22*|--set-default-zone=trusted|\
-      --direct|--passthrough*|--*from-file*|--path-*|*modprobe*)
+      --panic-on|--remove-service=ssh|--remove-port=22*|--set-default-zone=*|\
+      --add-interface*|--change-interface*|--change-zone*|--add-source*|--change-source*|\
+      --*rich-rule*|--direct|--passthrough*|--*from-file*|--path-*|*modprobe*)
         echo "Denied: firewall-cmd $arg" >&2
         exit 1
         ;;
@@ -1364,6 +1359,20 @@ fi
 if ! [[ "$CHAT_ID" =~ ^-?[0-9]+$ ]]; then
   echo "   ❌ Invalid Telegram chat ID"
   exit 1
+fi
+
+echo ""
+# Reminders, the morning brief, free slots and calendar times all use the
+# server's clock: on a VPS that is usually UTC, not the owner's time zone.
+CUR_TZ=$(timedatectl show -p Timezone --value 2>/dev/null || echo UTC)
+read -rp "   Your time zone [${CUR_TZ}] (e.g. Europe/Berlin): " TZ_IN
+TZ_IN="${TZ_IN:-$CUR_TZ}"
+if [ "$TZ_IN" != "$CUR_TZ" ]; then
+  if [[ "$TZ_IN" =~ ^[A-Za-z_]+(/[A-Za-z0-9_+-]+){0,2}$ ]] && [ -f "/usr/share/zoneinfo/$TZ_IN" ] && sudo timedatectl set-timezone "$TZ_IN"; then
+    echo "   ✅ $TZ_IN"
+  else
+    echo "   ⚠️  Unknown time zone — keeping $CUR_TZ. Later: sudo timedatectl set-timezone <Zone> && sudo systemctl restart cakeagent"
+  fi
 fi
 
 echo ""

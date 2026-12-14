@@ -62,6 +62,14 @@ interface AgentDeps {
   heldMs?: () => number;
 }
 
+/** "[NOW] Monday, 14 December 2026 at 13:05 — Europe/Berlin (UTC+01:00)": every run knows the date and zone. */
+export function nowLine(d = new Date()): string {
+  const off = -d.getTimezoneOffset();
+  const hhmm = `${String(Math.floor(Math.abs(off) / 60)).padStart(2, '0')}:${String(Math.abs(off) % 60).padStart(2, '0')}`;
+  const when = d.toLocaleString('en-GB', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric', hour: '2-digit', minute: '2-digit' });
+  return `[NOW] ${when} — ${Intl.DateTimeFormat().resolvedOptions().timeZone} (UTC${off < 0 ? '-' : '+'}${hhmm})`;
+}
+
 export class StoppedError extends Error {
   constructor() { super('Stopped by the owner'); this.name = 'StoppedError'; }
 }
@@ -128,7 +136,7 @@ export async function runAgent(
 
   try {
     for await (const message of query({
-      prompt: params.prompt,
+      prompt: `${nowLine()}\n${params.prompt}`,
       options: {
         cwd: groupPath,
         resume: params.sessionId || undefined,

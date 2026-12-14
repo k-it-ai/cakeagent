@@ -167,3 +167,9 @@ test('update: a release that changes the installer says to run setup.sh update o
   const same = await safeUpdate(fake(false), { signersFile: '/nonexistent' });
   assert.doesNotMatch(same.message, /setup\.sh/);
 });
+
+test('agent: every run starts with the date, time and time zone', async () => {
+  const { nowLine } = await import('../src/agent.js');
+  const line = nowLine(new Date(2026, 11, 14, 13, 5));
+  assert.match(line, /^\[NOW\] Monday, 14 December 2026 at 13:05 — \S+ \(UTC[+-]\d\d:\d\d\)$/);
+});

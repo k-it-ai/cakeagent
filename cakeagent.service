@@ -49,7 +49,7 @@ RestrictRealtime=true
 RestrictNamespaces=false
 # AF_NETLINK required so agent-invoked nft/iptables/ip route can speak to the
 # kernel (netfilter, routing). Without it, sudoers-allowed firewall tools fail.
-RestrictAddressFamilies=AF_INET AF_INET AF_INET6 AF_UNIX AF_NETLINK
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
 SystemCallArchitectures=native
 UMask=0077
 RemoveIPC=true
