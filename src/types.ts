@@ -1,5 +1,5 @@
 import * as z from 'zod';
-import { DEFAULT_MODEL, VALID_MODELS, LEGACY_MODEL_MAP, isValidModel } from './provider.js';
+import { DEFAULT_MODEL, VALID_MODELS, isValidModel } from './provider.js';
 
 export { VALID_MODELS };
 
@@ -284,16 +284,6 @@ export function normalizeSettings(raw: unknown): { settings: CakeSettings; issue
   const source = raw && typeof raw === 'object' && !Array.isArray(raw)
     ? { ...(raw as Record<string, unknown>) }
     : {};
-
-  // Migrate legacy single `voice` toggle → split toggles.
-  if ('voice' in source && !('voiceReceive' in source)) {
-    source.voiceReceive = source.voice;
-    source.voiceSend = source.voice;
-    delete source.voice;
-  }
-  if (typeof source.model === 'string' && LEGACY_MODEL_MAP[source.model]) {
-    source.model = LEGACY_MODEL_MAP[source.model];
-  }
 
   const settings = { ...DEFAULT_SETTINGS, allowedSenders: [...DEFAULT_SETTINGS.allowedSenders] } as CakeSettings;
   const shape = CakeSettingsSchema.shape as unknown as Record<string, z.ZodTypeAny>;

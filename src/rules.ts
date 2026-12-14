@@ -87,7 +87,7 @@ export function removeRule(target: string): boolean {
 /**
  * The rule for one call: tool-specific wins over integration-wide; between
  * two that match equally, the stricter one wins. An "allow" for a
- * never-list tool is ignored (it could only come from an older version).
+ * never-list or built-in tool is ignored, however it got into the store.
  */
 export function ruleFor(server: string, toolName: string, rules = loadRules()): RuleAction | null {
   const order: Record<RuleAction, number> = { block: 3, ask: 2, allow: 1 };

@@ -45,7 +45,10 @@ export function initDb(dir: string): void {
       status TEXT DEFAULT 'active',
       last_run TEXT,
       last_error TEXT,
-      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      recurring INTEGER DEFAULT 1,
+      system INTEGER DEFAULT 0,
+      system_key TEXT
     );
 
     CREATE TABLE IF NOT EXISTS groups (
@@ -87,41 +90,6 @@ export function initDb(dir: string): void {
     );
   `);
 
-  // Migrations: add columns for cron scheduling / stable system-task identity
-  const migrations = [
-    `ALTER TABLE schedules ADD COLUMN recurring INTEGER DEFAULT 1`,
-    `ALTER TABLE schedules ADD COLUMN system INTEGER DEFAULT 0`,
-    `ALTER TABLE schedules ADD COLUMN system_key TEXT`,
-    `ALTER TABLE messages ADD COLUMN seq INTEGER`,
-  ];
-  for (const sql of migrations) {
-    try { db.exec(sql); } catch { /* column already exists */ }
-  }
-
-  // Backfill seq in insertion order for databases created before it existed,
-  // then advance message_seq past the highest assigned value. Existing
-  // chat_cursor KV values were rowids, which equal the backfilled seq values.
-  db.exec(`UPDATE messages SET seq = rowid WHERE seq IS NULL`);
-  const maxSeq = (db.prepare(`SELECT COALESCE(MAX(seq), 0) AS n FROM messages`).get() as { n: number }).n;
-  const seqState = db.prepare(`SELECT seq FROM sqlite_sequence WHERE name = 'message_seq'`).get() as { seq: number } | undefined;
-  if ((seqState && maxSeq > seqState.seq) || (!seqState && maxSeq > 0)) {
-    db.prepare(`INSERT INTO message_seq (id) VALUES (?)`).run(maxSeq);
-  }
-
-  // A previous crash or manual edit must not make startup fail on the unique
-  // system-key index. Keep the preferred row (active first, newest id).
-  const duplicateKeys = db.prepare(
-    `SELECT system_key FROM schedules WHERE system_key IS NOT NULL
-     GROUP BY system_key HAVING COUNT(*) > 1`,
-  ).all() as Array<{ system_key: string }>;
-  for (const { system_key } of duplicateKeys) {
-    const rows = db.prepare(
-      `${SCHEDULE_SELECT} WHERE system_key = ?
-       ORDER BY CASE status WHEN 'active' THEN 0 WHEN 'paused' THEN 1 ELSE 2 END, id DESC`,
-    ).all(system_key) as ScheduledTask[];
-    for (const row of rows.slice(1)) db.prepare(`DELETE FROM schedules WHERE id = ?`).run(row.id);
-  }
-
   db.exec(`
     CREATE INDEX IF NOT EXISTS idx_sched_due ON schedules(status, next_run);
     CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_log(created_at);
@@ -160,13 +128,6 @@ export function initDb(dir: string): void {
       END;
     `);
     ftsAvailable = true;
-    // Backfill FTS from existing messages on first run (idempotent via rebuild).
-    const ftsCount = db.prepare(`SELECT COUNT(*) as n FROM messages_fts`).get() as { n: number };
-    const msgCount = db.prepare(`SELECT COUNT(*) as n FROM messages`).get() as { n: number };
-    if (ftsCount.n === 0 && msgCount.n > 0) {
-      db.exec(`INSERT INTO messages_fts (content, sender_name, chat_id, timestamp, message_id)
-        SELECT content, sender_name, chat_id, timestamp, id FROM messages`);
-    }
   } catch (err) {
     log.warn({ context: 'store', err: (err as Error).message }, 'FTS5 unavailable, search will use LIKE fallback');
     ftsAvailable = false;

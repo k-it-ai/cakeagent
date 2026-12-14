@@ -37,7 +37,7 @@ import {
 } from './types.js';
 import { parseCronExpression, computeNextCronRun } from './cron.js';
 import { advanceScheduledTask } from './scheduler.js';
-import { buildIndex, migrateLegacyMemory } from './memory.js';
+import { buildIndex } from './memory.js';
 import { initVault } from './vault.js';
 import { connectorTools } from './connectors/tools.js';
 import { receiptTools } from './receipts.js';
@@ -162,13 +162,6 @@ if (!existsSync(join(mainDir, 'CLAUDE.md'))) {
   }
 }
 
-const memPath = join(config.dataDir, 'memory.md');
-try {
-  if (migrateLegacyMemory(config.dataDir)) log.info({ context: 'memory' }, 'Moved memory.md into data/memory/general.md');
-} catch (err) {
-  log.warn({ context: 'memory', err: (err as Error).message }, 'Memory migration failed');
-}
-
 function readMemoryForPrompt(): string {
   try {
     return buildIndex(config.dataDir);
@@ -187,7 +180,6 @@ function validateStartup(): void {
     [resolve('.mcp.json'), '600', 0o600],
     [resolve('credentials'), '700', 0o700],
     [join(config.dataDir, 'settings.json'), '600', 0o600],
-    [memPath, '600', 0o600],
   ];
   for (const [filePath, expected, mode] of permChecks) {
     try {
@@ -349,22 +341,7 @@ function ensureSystemTasks(chatId: string): void {
 
   for (const def of SYSTEM_TASKS) {
     const cronExpr = s[def.settingsField];
-    // Stable key first; fall back to task text to adopt tasks created by older
-    // versions (which had no system_key).
-    let existing = store.getScheduleBySystemKey(def.key) ?? store.getScheduleByTaskAnyStatus(def.task);
-
-    if (existing && !existing.systemKey) {
-      store.updateSchedule(existing.id, { systemKey: def.key, system: true } as Partial<ScheduledTask>);
-      existing = { ...existing, systemKey: def.key, system: true };
-    }
-
-    // Remove accidental duplicates left by the old paused-task lookup bug.
-    for (const duplicate of store.getAllSchedules()) {
-      if (duplicate.system && duplicate.task === def.task && duplicate.id !== existing?.id) {
-        store.deleteSchedule(duplicate.id);
-        log.info({ context: "system-tasks", duplicateId: duplicate.id, key: def.key }, "Removed duplicate system task");
-      }
-    }
+    const existing = store.getScheduleBySystemKey(def.key);
 
     if (!cronExpr) {
       if (existing && existing.status !== 'paused') {

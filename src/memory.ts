@@ -8,7 +8,7 @@
 // per topic. The agent reads a topic in full with read_memory when it needs
 // it. Because code writes the index, it cannot drift or grow unbounded.
 
-import { existsSync, lstatSync, mkdirSync, readdirSync, renameSync, unlinkSync, openSync, fstatSync, readFileSync, closeSync, constants } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readdirSync, unlinkSync, openSync, fstatSync, readFileSync, closeSync, constants } from 'node:fs';
 import { join } from 'node:path';
 import { writeAtomic } from './store.js';
 import { sanitizeMemory } from './types.js';
@@ -173,20 +173,4 @@ export function buildIndex(dataDir: string): string {
       `- ${t.topic} — ${t.summary || '(no summary)'} [${t.facts} facts${t.updated ? `, ${t.updated}` : ''}]`).join('\n'));
   }
   return parts.join('\n\n');
-}
-
-/** One-time move from the single memory.md file. Keeps the old file as memory.md.v1. */
-export function migrateLegacyMemory(dataDir: string): boolean {
-  const legacy = join(dataDir, 'memory.md');
-  const dir = memoryDir(dataDir);
-  if (readdirSync(dir).some(n => n.endsWith('.md'))) return false;
-  const raw = readNoFollow(legacy);
-  if (!raw?.trim()) return false;
-  const clean = sanitizeMemory(raw).trim();
-  // Keep the newest part if the old file is larger than one topic allows.
-  const body = Buffer.byteLength(clean, 'utf-8') > MAX_TOPIC_BYTES - 200
-    ? clean.slice(-(MAX_TOPIC_BYTES - 400)) : clean;
-  writeAtomic(join(dir, 'general.md'), render('Notes from before topics existed — sort into topics during the nightly review', body));
-  renameSync(legacy, `${legacy}.v1`);
-  return true;
 }

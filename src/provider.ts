@@ -17,16 +17,6 @@ export const FAST_MODEL = MODELS.haiku;
 
 export const VALID_MODELS = new Set<string>(Object.values(MODELS));
 
-// Settings written by earlier versions name models that are no longer offered.
-export const LEGACY_MODEL_MAP: Record<string, string> = {
-  'claude-haiku-4-5-20251001': MODELS.haiku,
-  'claude-haiku-4-5': MODELS.haiku,
-  'claude-sonnet-4-6': MODELS.sonnet,
-  'claude-sonnet-4-5': MODELS.sonnet,
-  'claude-opus-4-6': MODELS.opus,
-  'claude-opus-4-5': MODELS.opus,
-};
-
 // An OpenRouter slug such as "openai/gpt-6-luna". Only accepted when the
 // backend is OpenRouter; Claude Code itself is only guaranteed to work with
 // Claude models, so other slugs are an advanced, unsupported choice.

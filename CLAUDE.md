@@ -120,7 +120,7 @@ npm test             # Run test suite (tsx)
 - Bash commands normalized (quotes/backslashes removed, newlines folded) before deny-pattern matching
 - Settings validated: model, thinkingLevel, voiceTtsVoice checked against allowed values
 - Skill content capped at 50 KB; memory topics 8 KB each (profile 2 KB), 80 topics max
-- Atomic writes for settings.json, skills/index.json, memory.md, config files (unpredictable `wx` temp, `rename`)
+- Atomic writes for settings.json, skills/index.json, memory topic files, config files (unpredictable `wx` temp, `rename`)
 - Prompt injection detection: flagged messages get security warning prepended
 - Memory/skill content sanitized via `sanitizeMemory()` before storage (strips credential/injection lines)
 - Rate limiting persisted in SQLite; all tool calls logged to audit_log (secrets redacted)
@@ -128,7 +128,7 @@ npm test             # Run test suite (tsx)
 - Concurrency guard per lane (`busy.chat` / `busy.background`)
 - `.env` permission check on startup (refuses to start if not 600; root-owned file read by systemd, agent falls back to process.env)
 - `unhandledRejection` handler with audit logging (secrets redacted)
-- Message cursors stored in SQLite `message_seq` (AUTOINCREMENT) and KV (`chat_cursor:<chatId>`); `rowid` backfill on upgrade; survives pruning
+- Message cursors stored in SQLite `message_seq` (AUTOINCREMENT) and KV (`chat_cursor:<chatId>`); survives pruning
 - Group isolation: groups cannot read/write other groups' folders, cannot list groups, cannot change global settings/install tools/skills/register groups, cannot Bash, cannot subagent
 - **Approvals**: place_call, drive_upload, any `sudo` Bash, mail_routine add, set_rule allow, install_tool, and non-read external MCP tools wait for a Telegram ✅/❌ card (10-min timeout → deny); wait time excluded from the run deadline
 - **Cards instead of waits**: send_mail → draft card (📤/✏️/🗑), propose_meeting → invite card (3 free slots, iMIP .ics). Stored in SQLite `cards`; the orchestrator sends exactly what was shown; a double tap sends once

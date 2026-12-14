@@ -154,7 +154,7 @@ Responses are streamed as the agent works. Intermediate text (thinking, progress
 
 ### Memory and autonomous behavior
 
-Memory is a small index plus topic files (`data/memory/<topic>.md`, e.g. `profile`, `work`, `health`). Every prompt gets the index — one summary line per topic — and the agent reads a topic in full only when it needs it. This keeps prompts short as memory grows. When you say "remember that..." it writes to the right topic. Memory survives restarts and `/reset`; an old `memory.md` is moved into `general.md` on first start. `/memory` shows every topic with 📖 read and 🗑 forget buttons; the agent can search all topics at once.
+Memory is a small index plus topic files (`data/memory/<topic>.md`, e.g. `profile`, `work`, `health`). Every prompt gets the index — one summary line per topic — and the agent reads a topic in full only when it needs it. This keeps prompts short as memory grows. When you say "remember that..." it writes to the right topic. Memory survives restarts and `/reset`. `/memory` shows every topic with 📖 read and 🗑 forget buttons; the agent can search all topics at once.
 
 Three system tasks run automatically (configurable via settings, disable by setting cron to empty string):
 

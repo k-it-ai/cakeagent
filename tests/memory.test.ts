@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, writeFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { remember, rewriteTopic, readTopic, buildIndex, listTopics, migrateLegacyMemory, normalizeTopic, MAX_TOPIC_BYTES } from '../src/memory.js';
+import { remember, rewriteTopic, readTopic, buildIndex, listTopics, normalizeTopic, MAX_TOPIC_BYTES } from '../src/memory.js';
 
 let dir: string;
 before(() => { dir = mkdtempSync(join(tmpdir(), 'cakeagent-mem-')); });
@@ -46,16 +46,6 @@ test('memory: rewrite condenses, empty forgets', () => {
   assert.match(readTopic(dir, 'travel')!, /^> Flights/);
   assert.ok(rewriteTopic(dir, 'travel', '').ok);
   assert.equal(readTopic(dir, 'travel'), null);
-});
-
-test('memory: legacy memory.md moves into general.md once', () => {
-  const d2 = mkdtempSync(join(tmpdir(), 'cakeagent-mem2-'));
-  writeFileSync(join(d2, 'memory.md'), '## 2026-01-01\nLikes hiking\n');
-  assert.ok(migrateLegacyMemory(d2));
-  assert.match(readTopic(d2, 'general')!, /Likes hiking/);
-  assert.ok(existsSync(join(d2, 'memory.md.v1')));
-  assert.equal(migrateLegacyMemory(d2), false);
-  rmSync(d2, { recursive: true, force: true });
 });
 
 test('memory search: all words, any topic, accents ignored', async () => {
