@@ -45,6 +45,15 @@ src/restore.ts      — setup_backup / restore_backup tools; restore into data/.
 src/jobs.ts         — Root jobs (cakeagent-job@<name>: update, browser, privsep, cloudtools): server_job tool, status polling
 src/update.ts       — Safe update: signed tags (optional), tests, rollback, health marker
 src/privsep.ts      — Opt-in: spawn Claude Code as cakeagent-agent via sudo
+src/mcpproxy.ts     — Under privsep: external MCP servers run as cakeagent-mcp (sudo), relayed in-process (McpServer per run, pooled clients)
+src/rules.ts        — Approval rules (allow/ask/block per MCP tool or integration), never-allow list, /rules, set_rule
+src/tasks.ts        — Tasks (todo/waiting/promised), /tasks buttons (tk:), offer_ideas (id:)
+src/routines.ts     — Mail routines: verified sender (Authentication-Results), daily cap, one-shot tainted task
+src/money.ts        — find_subscriptions (recurring receipts), price_watch (constrained daily task, [QUIET])
+src/activity.ts     — /memory (mm:) and /activity
+src/documents.ts    — documents_guide: tested recipes; Python in /opt/cakeagent-docs
+src/drafts.ts       — Draft cards (dr:) and invite cards (iv:, iMIP); the tap is the approval
+container/egress-proxy.mjs — Browser egress filter (public addresses only), runs inside the browser container
 channels/telegram.ts — Raw fetch Telegram adapter (retry, HTML, chunking)
 groups/main/CLAUDE.md — Agent identity + rules (not this file)
 data/skills/        — Installed skill content (.md) + index.json
@@ -120,7 +129,17 @@ npm test             # Run test suite (tsx)
 - `unhandledRejection` handler with audit logging (secrets redacted)
 - Message cursors stored in SQLite `message_seq` (AUTOINCREMENT) and KV (`chat_cursor:<chatId>`); `rowid` backfill on upgrade; survives pruning
 - Group isolation: groups cannot read/write other groups' folders, cannot list groups, cannot change global settings/install tools/skills/register groups, cannot Bash, cannot subagent
-- **Approvals**: send_mail, place_call, drive_upload, any `sudo` Bash, and non-read external MCP tools wait for a Telegram ✅/❌ card (10-min timeout → deny); wait time excluded from the run deadline
+- **Approvals**: place_call, drive_upload, any `sudo` Bash, mail_routine add, set_rule allow, and non-read external MCP tools wait for a Telegram ✅/❌ card (10-min timeout → deny); wait time excluded from the run deadline
+- **Cards instead of waits**: send_mail → draft card (📤/✏️/🗑), propose_meeting → invite card (3 free slots, iMIP .ics). Stored in SQLite `cards`; the orchestrator sends exactly what was shown; a double tap sends once
+- **Approval rules** (`src/rules.ts`): KV `approval_rules`; tool rule beats integration rule; NEVER_ALLOW (pay/delete/send/share/permission… word parts) can't be allowed; own `cakeagent:` tools can only be blocked
+- **MCP user**: with privsep, stdio MCP servers run as `cakeagent-mcp` (`sudo -n -u cakeagent-mcp --preserve-env=NAMES`), home `/var/lib/cakeagent-mcp` 0700, `.mcp.json` 0600
+- **Browser egress**: Chromium only through `container/egress-proxy.mjs` (net.BlockList; resolve once, connect to the checked IP); WebRTC non-proxied UDP off; image label `cakeagent.browser.version` — outdated images refused and rebuilt, weekly refresh
+- **Browser hand-off**: `browse handoff` — screenshot + real host (https only) to the owner; answer captured like a secret (deleted, never stored or shown), typed only if the page is still on that host, scrubbed from output for 30 min
+- **Mail routines**: fire only when the topmost Authentication-Results passes DMARC (or DKIM/SPF for the From domain); max 10/day each; the task starts tainted
+- **Constrained tasks**: `[PRICE WATCH]` tasks get only web_fetch/browse/price_watch; a result starting `[QUIET]` is not delivered; markers can only narrow a run
+- **Recordings**: ≥5 min audio in the main chat is transcribed in the background (one at a time) and handed over as a new `[Meeting recording` message that taints the run
+- **Documents**: python-docx/openpyxl/pypdf/reportlab from apt, python-pptx + typing-extensions hash-pinned (`--no-deps --require-hashes`) in root-owned `/opt/cakeagent-docs`
+- **Update DB snapshot**: `data/.pre-update` copied with the service stopped, restored on rollback
 - **Taint rule**: after a run reads outside content (web, mail, calendar, browser, external MCP), Bash beyond simple reads needs approval (`src/policy.ts`)
 - **Untrusted fences**: all outside content goes through `untrustedBlock()` (security.ts), which defuses `[/UNTRUSTED` markers inside the body
 - **Mail triage** is a tool-less run on the fast model; output clamped to known uids/labels
