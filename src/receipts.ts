@@ -11,7 +11,8 @@
 import { tool } from '@anthropic-ai/claude-agent-sdk';
 import type { SdkMcpToolDefinition } from '@anthropic-ai/claude-agent-sdk';
 import * as z from 'zod';
-import { copyFileSync, existsSync, mkdirSync, unlinkSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, unlinkSync } from 'node:fs';
+import { writeNewFile } from './security.js';
 import { extname, join } from 'node:path';
 import { getDb, getKv, setKv, logAudit, loadSettings } from './store.js';
 import type { RunState } from './types.js';
@@ -450,7 +451,7 @@ export function receiptTools(ctx: {
         const dir = join(dataDir, 'tmp');
         mkdirSync(dir, { recursive: true, mode: 0o700 });
         const path = join(dir, `receipts_${a.from}_${a.to}${a.category ? `_${a.category}` : ''}.csv`);
-        writeFileSync(path, toCsv(rows), { mode: 0o600 });
+        writeNewFile(path, toCsv(rows));
         return text(`Wrote ${rows.length} rows to ${path}.\n${totals(rows)}`);
       },
     ),

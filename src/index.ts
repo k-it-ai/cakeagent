@@ -25,7 +25,7 @@ import { secretTools, initSecretCapture, interceptSecret, cancelAllCaptures } fr
 import { initVoice, transcribeAudio, synthesizeSpeech, checkVoiceDeps, edgeTtsPath } from './voice.js';
 import { createTelegramChannel, acquireTelegramLock } from '../channels/telegram.js';
 import { log } from './logger.js';
-import { untrustedBlock } from './security.js';
+import { untrustedBlock, writeNewFile } from './security.js';
 import { startWatchdog } from './watchdog.js';
 import { existsSync, writeFileSync, readFileSync, mkdirSync, statSync, chmodSync, lstatSync } from 'node:fs';
 import { execFile } from 'node:child_process';
@@ -1510,7 +1510,7 @@ async function fileInvoiceFromMail(m: MailCandidate): Promise<void> {
     if (!att) continue;
     const ext = part.type === 'application/pdf' ? '.pdf' : part.type === 'image/png' ? '.png' : '.jpg';
     const path = join(dir, `mail-${m.uid}-${part.part.replace(/[^0-9.]/g, '')}${ext}`);
-    writeFileSync(path, att.data, { mode: 0o600 });
+    writeNewFile(path, att.data);
     const r = await scanDocument(scanDeps, path);
     const from = m.from.replace(/\s*<.*>$/, '');
     if (r.status === 'filed' && !r.carded) await telegram.send(config.telegramChatId, `${confirmationLine(r.receipt!)}\n_Filed from mail (${from})._`, { silent: true });
@@ -1770,76 +1770,24 @@ async function handleUpdate(update: TelegramUpdate, lastProcessed: Map<string, n
     return;
   }
 
-  // For voice messages with voiceReceive enabled, transcribe FIRST so the
-  // transcript can be used for trigger checking. This allows voice messages
-  // to work in groups with trigger patterns.
-  let voiceTranscribed = false;
-  if (msg.voiceFileId && currentSettings.voiceReceive) {
-    try {
-      telegram.startTyping(msg.chatId);
-      const audioBuffer = await telegram.downloadFile(msg.voiceFileId);
-      const transcript = await transcribeAudio(audioBuffer, currentSettings);
-      if (transcript) {
-        msg.text = `[Voice message]: ${transcript}`;
-      } else {
-        const deps = await checkVoiceDeps(currentSettings);
-        msg.text = deps.missing.length > 0
-          ? `[Voice message — transcription failed. Missing: ${deps.missing.join(', ')}. Install them now.]`
-          : '[Voice message — transcription returned empty]';
-      }
-      voiceTranscribed = true;
-    } catch (err) {
-      const errMsg = (err as Error).message;
-      log.error({ context: 'voice', err: errMsg }, 'Transcription error');
-      const deps = await checkVoiceDeps(currentSettings);
-      msg.text = deps.missing.length > 0
-        ? `[Voice message — error: ${errMsg.slice(0, 100)}. Missing: ${deps.missing.join(', ')}. Install them now.]`
-        : `[Voice message — transcription error: ${errMsg.slice(0, 100)}]`;
-      voiceTranscribed = true;
-    } finally {
-      telegram.stopTyping();
-    }
-  }
+  // One rate-limit count per message, taken before any download or
+  // transcription: nobody can force expensive media work by sending a flood.
+  let counted = false;
+  const withinRate = () => counted || ((counted = true), store.checkRateLimit(msg.senderId, currentSettings.rateLimitMax, currentSettings.rateLimitWindow));
 
-  if (!shouldTrigger(msg)) return;
-
-  // Rate limit before downloading/transcribing. A group member must not be
-  // able to force expensive media work by sending an untriggered attachment.
-  if (!store.checkRateLimit(msg.senderId, currentSettings.rateLimitMax, currentSettings.rateLimitWindow)) {
-    return;
-  }
-
-  // Enrich media now that we know this message will run the agent. The raw
-  // message already has a sequence; saveMessage updates its content in place.
-  // Voice was already transcribed above for trigger checking; skip re-transcription.
-  if (msg.voiceFileId && !voiceTranscribed) {
+  // Voice is transcribed before the trigger check, so a spoken trigger word
+  // works in groups too.
+  if (msg.voiceFileId) {
     if (currentSettings.voiceReceive) {
-      try {
-        telegram.startTyping(msg.chatId);
-        const audioBuffer = await telegram.downloadFile(msg.voiceFileId);
-        const transcript = await transcribeAudio(audioBuffer, currentSettings);
-        if (transcript) {
-          msg.text = `[Voice message]: ${transcript}`;
-        } else {
-          const deps = await checkVoiceDeps(currentSettings);
-          msg.text = deps.missing.length > 0
-            ? `[Voice message — transcription failed. Missing: ${deps.missing.join(', ')}. Install them now.]`
-            : '[Voice message — transcription returned empty]';
-        }
-      } catch (err) {
-        const errMsg = (err as Error).message;
-        log.error({ context: 'voice', err: errMsg }, 'Transcription error');
-        const deps = await checkVoiceDeps(currentSettings);
-        msg.text = deps.missing.length > 0
-          ? `[Voice message — error: ${errMsg.slice(0, 100)}. Missing: ${deps.missing.join(', ')}. Install them now.]`
-          : `[Voice message — transcription error: ${errMsg.slice(0, 100)}]`;
-      } finally {
-        telegram.stopTyping();
-      }
+      if (!withinRate()) return;
+      msg.text = await transcribeVoice(msg.voiceFileId, msg.chatId, currentSettings);
     } else {
       msg.text = '[Voice message received — voice transcription is disabled. Enable "Voice In" via /settings or say "enable voice receive".]';
     }
   }
+
+  if (!shouldTrigger(msg)) return;
+  if (!withinRate()) return;
 
   // Photo/document download — save file so agent can access it via Read tool
   if (msg.photoFileId || msg.documentFileId) {
@@ -1852,8 +1800,7 @@ async function handleUpdate(update: TelegramUpdate, lastProcessed: Map<string, n
       mkdirSync(downloadDir, { recursive: true, mode: 0o700 });
       try { chmodSync(downloadDir, 0o700); } catch { /* best effort */ }
       const filePath = join(downloadDir, filename);
-      const buffer = await telegram.downloadFile(fileId);
-      writeFileSync(filePath, buffer, { mode: 0o600, flag: 'wx' });
+      writeNewFile(filePath, await telegram.downloadFile(fileId));
       const label = msg.photoFileId ? 'Photo' : `Document: ${msg.documentName ?? 'file'}`;
       msg.text = `${msg.text ?? ''}\n[${label} saved to ${filePath} — use Read tool to view it]`.trim();
     } catch (err) {
@@ -1880,6 +1827,28 @@ async function handleUpdate(update: TelegramUpdate, lastProcessed: Map<string, n
 
   // Debounce: batch rapid-fire messages before triggering agent
   scheduleAgentRun(msg.chatId, groupFolder, lastProcessed);
+}
+
+/** A voice message as prompt text: the transcript, or what went wrong. */
+async function transcribeVoice(fileId: string, chatId: string, s: CakeSettings): Promise<string> {
+  try {
+    telegram.startTyping(chatId);
+    const transcript = await transcribeAudio(await telegram.downloadFile(fileId), s);
+    if (transcript) return `[Voice message]: ${transcript}`;
+    const deps = await checkVoiceDeps(s);
+    return deps.missing.length > 0
+      ? `[Voice message — transcription failed. Missing: ${deps.missing.join(', ')}. Install them now.]`
+      : '[Voice message — transcription returned empty]';
+  } catch (err) {
+    const errMsg = (err as Error).message;
+    log.error({ context: 'voice', err: errMsg }, 'Transcription error');
+    const deps = await checkVoiceDeps(s);
+    return deps.missing.length > 0
+      ? `[Voice message — error: ${errMsg.slice(0, 100)}. Missing: ${deps.missing.join(', ')}. Install them now.]`
+      : `[Voice message — transcription error: ${errMsg.slice(0, 100)}]`;
+  } finally {
+    telegram.stopTyping();
+  }
 }
 
 // --- Long recordings ---------------------------------------------------------
@@ -1918,7 +1887,7 @@ function queueLongTranscription(msg: IncomingMessage, groupFolder: string, lastP
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     const stamp = new Date(msg.timestamp).toISOString().slice(0, 16).replace(/[-:T]/g, '').replace(/^(\d{8})(\d{4})$/, '$1-$2');
     const path = join(dir, `recording-${stamp}.txt`);
-    writeFileSync(path, text + '\n', { mode: 0o600 });
+    writeNewFile(path, text + '\n');
     const MAX = 40_000;
     const body = text.length > MAX ? `${text.slice(0, MAX)}\n…(cut — Read ${path} for the rest)` : text;
     const min = msg.audioSeconds ? `, ${Math.round(msg.audioSeconds / 60)} min` : '';
@@ -1936,8 +1905,7 @@ async function shutdown() {
   pendingChats.clear();
   clearInterval(schedulerInterval);
   clearInterval(heartbeatInterval);
-  rejectAllApprovals();
-  cancelAllCaptures();
+  stopAllRuns();
   await watchers.stop().catch(() => {});
   await stopBrowser().catch(() => {});
   await closeRelays().catch(() => {});

@@ -1,8 +1,8 @@
 import type { HookInput } from '@anthropic-ai/claude-agent-sdk';
 import type { RunState } from './types.js';
 import { logAudit, getMessagesSince } from './store.js';
-import { isSafeOutboundUrl, canonicalPath, isPathInside } from './security.js';
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { isSafeOutboundUrl, canonicalPath, isPathInside, writeNewFile } from './security.js';
+import { mkdirSync } from 'node:fs';
 import { requestApproval, DEFAULT_APPROVAL_TIMEOUT_MS } from './approvals.js';
 import { bashApproval, mcpApproval, taintSource } from './policy.js';
 import { neverAllow, ruleFor, setRule } from './rules.js';
@@ -715,7 +715,7 @@ export function createHooks(state: RunState, groupsDir = './groups', dataDir = D
               }).join('\n\n');
             }
             const header = `# Conversation archived ${new Date().toISOString()}\nSession: ${sessionId}\nGroup: ${groupFolder}\nChat: ${chatId || '(unknown)'}\n\n`;
-            writeFileSync(archivePath, header + (body || '_(no transcript available — chat unknown)_\n'), { mode: 0o600 });
+            writeNewFile(archivePath, header + (body || '_(no transcript available — chat unknown)_\n'));
 
             // Signal this run to extract memory from the messages about to be lost.
             state.pendingMemoryExtraction = { groupFolder, chatId };

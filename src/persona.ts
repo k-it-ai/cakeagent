@@ -10,7 +10,8 @@ import { tool } from '@anthropic-ai/claude-agent-sdk';
 import type { SdkMcpToolDefinition } from '@anthropic-ai/claude-agent-sdk';
 import * as z from 'zod';
 import { execFile } from 'node:child_process';
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync } from 'node:fs';
+import { writeNewFile } from './security.js';
 import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
 import { loadSettings, saveSettings, logAudit } from './store.js';
@@ -114,7 +115,7 @@ export function personaTools(state: RunState, dataDir: string, deps: PersonaDeps
           for (const [i, svg] of a.avatarSvgs.entries()) {
             const svgPath = join(dir, `avatar-${id}-${i}.svg`);
             const pngPath = svgPath.replace(/\.svg$/, '.png');
-            writeFileSync(svgPath, svg, { mode: 0o600 });
+            writeNewFile(svgPath, svg);
             try {
               await rsvg(svgPath, pngPath);
             } catch (err) {

@@ -1,4 +1,4 @@
-import { realpathSync } from 'node:fs';
+import { realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { isIP } from 'node:net';
 import { basename, dirname, join, resolve, sep } from 'node:path';
 
@@ -112,4 +112,16 @@ export function untrustedBlock(label: string, body: string): string {
   const safeLabel = label.replace(/[[\]\r\n]/g, ' ').slice(0, 80);
   const defused = body.replace(/\[(\s*\/?\s*)UNTRUSTED/gi, '[$1untrusted-quote');
   return `[UNTRUSTED ${safeLabel}]\n${defused}\n[/UNTRUSTED]`;
+}
+
+/**
+ * Write a private file into a folder the agent can also write to (downloads,
+ * tmp, group folders): never through a symlink planted at the name or in
+ * place of the folder, and never over another file.
+ */
+export function writeNewFile(path: string, data: string | Uint8Array): void {
+  const dir = dirname(resolve(path));
+  if (canonicalPath(dir) !== dir) throw new Error(`Refusing to write through a symlinked folder: ${dir}`);
+  rmSync(path, { force: true });
+  writeFileSync(path, data, { mode: 0o600, flag: 'wx' });
 }

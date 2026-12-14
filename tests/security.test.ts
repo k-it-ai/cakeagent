@@ -598,3 +598,26 @@ test('safeFetch pin: the socket goes to the checked address, not a fresh DNS ans
     srv.close();
   }
 });
+
+test('writeNewFile: never writes through a planted symlink or a symlinked folder', async () => {
+  const { writeNewFile } = await import('../src/security.js');
+  const { readFileSync, existsSync } = await import('node:fs');
+  const root = mkdtempSync(join(tmpdir(), 'cake-wnf-'));
+  try {
+    const victim = join(root, 'victim.txt');
+    writeFileSync(victim, 'keep');
+    const dl = join(root, 'downloads');
+    mkdirSync(dl);
+    symlinkSync(victim, join(dl, 'mail-1-2.pdf'));
+    writeNewFile(join(dl, 'mail-1-2.pdf'), 'attachment');
+    assert.equal(readFileSync(victim, 'utf-8'), 'keep');
+    assert.equal(readFileSync(join(dl, 'mail-1-2.pdf'), 'utf-8'), 'attachment');
+    const elsewhere = join(root, 'elsewhere');
+    mkdirSync(elsewhere);
+    symlinkSync(elsewhere, join(root, 'linked'));
+    assert.throws(() => writeNewFile(join(root, 'linked', 'x.txt'), 'x'), /symlinked folder/);
+    assert.equal(existsSync(join(elsewhere, 'x.txt')), false);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
