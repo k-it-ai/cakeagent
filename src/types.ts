@@ -38,6 +38,7 @@ export interface Channel {
   editMessage(chatId: string, messageId: number, text: string, buttons?: Button[][]): Promise<void>;
   setProfilePhoto(pngPath: string): Promise<void>;
   setName(name: string): Promise<void>;
+  setDescription(description: string, short: string): Promise<void>;
   deleteMessage(chatId: string, messageId: number): Promise<boolean>;
   sendFile(chatId: string, filePath: string, caption?: string): Promise<void>;
   sendVoice(chatId: string, audio: Buffer): Promise<void>;

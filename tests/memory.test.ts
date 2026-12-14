@@ -57,3 +57,17 @@ test('memory: legacy memory.md moves into general.md once', () => {
   assert.equal(migrateLegacyMemory(d2), false);
   rmSync(d2, { recursive: true, force: true });
 });
+
+test('memory search: all words, any topic, accents ignored', async () => {
+  const { searchMemory, remember } = await import('../src/memory.js');
+  const { mkdtempSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const dir = mkdtempSync(join(tmpdir(), 'memsearch-'));
+  remember(dir, 'health', 'Dentist is Dr. Müller, Hauptstraße 4', 'Doctors and appointments');
+  remember(dir, 'people', 'Anna birthday is 12 May', 'Family and friends');
+  assert.deepEqual(searchMemory(dir, 'muller'), ['health: - Dentist is Dr. Müller, Hauptstraße 4 (' + new Date().toISOString().slice(0, 10) + ')']);
+  assert.equal(searchMemory(dir, 'anna birthday').length, 1);
+  assert.equal(searchMemory(dir, 'anna dentist').length, 0);
+  assert.equal(searchMemory(dir, 'x').length, 0);
+});

@@ -85,6 +85,28 @@ export function listTopics(dataDir: string): TopicInfo[] {
   return out;
 }
 
+/**
+ * Lines across all topics that contain every word of the query (case and
+ * accents ignored). At most `limit` hits, each "topic: line".
+ */
+export function searchMemory(dataDir: string, query: string, limit = 30): string[] {
+  const fold = (t: string) => t.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+  const words = fold(query).split(/\s+/).filter(w => w.length > 1).slice(0, 8);
+  if (!words.length) return [];
+  const hits: string[] = [];
+  for (const { topic } of listTopics(dataDir)) {
+    const text = readTopic(dataDir, topic) ?? '';
+    for (const line of text.split('\n')) {
+      const l = fold(line);
+      if (line.trim() && words.every(w => l.includes(w) || fold(topic).includes(w))) {
+        hits.push(`${topic}: ${line.replace(/^>\s*/, '').trim()}`.slice(0, 300));
+        if (hits.length >= limit) return hits;
+      }
+    }
+  }
+  return hits;
+}
+
 export type WriteResult = { ok: true; message: string } | { ok: false; message: string };
 
 /** Append one or more facts to a topic. Creating a topic needs a summary. */

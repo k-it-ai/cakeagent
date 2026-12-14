@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import * as store from './store.js';
 import { createTools, isAllowedOutboundFile, cleanupExpiredMcpInstalls } from './tools.js';
 import { createHooks } from './hooks.js';
@@ -10,7 +10,7 @@ import {
   getPause, setPause, clearPause,
 } from './usage.js';
 import type { Lane, RateLimitInfo, UsageAlert } from './usage.js';
-import { safeUpdate, savePendingUpdate, takePendingUpdate, writeHealthMarker } from './update.js';
+import { safeUpdate, savePendingUpdate, takePendingUpdate, writeHealthMarker, whatsNew, whatsNewText } from './update.js';
 import { jobTools, jobsAvailable, pendingJob, startJob, watchPendingJob } from './jobs.js';
 import { connectionTools } from './connectors/setup.js';
 import { driveReminder, driveSetupTools } from './connectors/drivesetup.js';
@@ -20,7 +20,7 @@ import { initApprovals, resolveApproval, rejectAllApprovals, approvalTools } fro
 import { browserTools, maybeRefreshBrowser, stopBrowser } from './browser.js';
 import { closeRelays } from './mcpproxy.js';
 import { loadRules, removeRule, ruleTools, rulesText } from './rules.js';
-import { personaTools } from './persona.js';
+import { personaTools, pickAvatar } from './persona.js';
 import { secretTools, initSecretCapture, interceptSecret, cancelAllCaptures } from './secrets.js';
 import { initVoice, transcribeAudio, synthesizeSpeech, checkVoiceDeps, edgeTtsPath } from './voice.js';
 import { createTelegramChannel, acquireTelegramLock } from '../channels/telegram.js';
@@ -43,7 +43,7 @@ import { startWatchers, watchTools, handleFeedback, triagePrompt, parseTriage } 
 import type { MailCandidate } from './watchers.js';
 import { FAST_MODEL, DEFAULT_MODEL } from './provider.js';
 import { scanDocument, pdfTextLayer } from './scan.js';
-import { confirmationLine } from './receipts.js';
+import { confirmationLine, handleReceiptButton, initReceiptCards, receiptReminders } from './receipts.js';
 import type { ModelTier } from './scan.js';
 import { downloadAttachment } from './connectors/mail.js';
 import { callTools, callSetupTools, callsConfigured, initCalls, formatOutcome } from './calls.js';
@@ -337,11 +337,11 @@ const SYSTEM_TASKS: Array<{
 // to the tools their prompts actually need so a malicious memory entry cannot
 // turn the nightly maintenance run into an unrestricted shell session.
 const SYSTEM_TASK_ALLOWED_TOOLS: Record<string, string[]> = {
-  'system:morning-checkin': ['mcp__cakeagent__send_message', 'mcp__cakeagent__list_schedules', 'mcp__cakeagent__read_memory',
+  'system:morning-checkin': ['mcp__cakeagent__send_message', 'mcp__cakeagent__list_schedules', 'mcp__cakeagent__read_memory', 'mcp__cakeagent__search_memory',
     'mcp__cakeagent__watch_digest', 'mcp__cakeagent__calendar_list'],
-  'system:evening-note': ['mcp__cakeagent__send_message', 'mcp__cakeagent__list_schedules', 'mcp__cakeagent__read_memory',
+  'system:evening-note': ['mcp__cakeagent__send_message', 'mcp__cakeagent__list_schedules', 'mcp__cakeagent__read_memory', 'mcp__cakeagent__search_memory',
     'mcp__cakeagent__watch_digest', 'mcp__cakeagent__calendar_list', 'mcp__cakeagent__list_receipts'],
-  'system:dream': ['mcp__cakeagent__update_memory', 'mcp__cakeagent__read_memory', 'mcp__cakeagent__rewrite_memory', 'mcp__cakeagent__send_message'],
+  'system:dream': ['mcp__cakeagent__update_memory', 'mcp__cakeagent__read_memory', 'mcp__cakeagent__search_memory', 'mcp__cakeagent__rewrite_memory', 'mcp__cakeagent__send_message'],
 };
 
 function ensureSystemTasks(chatId: string): void {
@@ -479,7 +479,7 @@ const COMMANDS_HELP =
   '/stop — Stop what I am doing right now\n/pause — Pause background tasks · /resume — Resume them\n' +
   '/backup — Backup status · /backup now — Run one now · /backup check — Test-read it\n' +
   '/settings — Settings menu\n/skills — Installed skills\n' +
-  '/reset — Reset session\n/update — Pull latest code and restart\n/restart — Restart bot\n' +
+  '/reset — Reset session\n/update — See what is new, then update\n/restart — Restart bot\n' +
   '/help — This message\n\nEverything else goes to the agent.';
 
 const memoryEmpty = !readMemoryForPrompt().trim();
@@ -787,6 +787,17 @@ async function handleChatCommand(cmd: string, chatId: string): Promise<boolean> 
       return true;
     }
     case 'update': {
+      // First what's new, then the owner's OK (button). "/update now" skips the preview.
+      if (!/\bnow\b/i.test(cmd)) {
+        try {
+          const n = await whatsNew((c, a, o) => runCmd(c, a, { timeout: o?.timeout }));
+          if (!n.total) { await telegram.send(chatId, whatsNewText(n)); return true; }
+          await telegram.sendButtons(chatId, whatsNewText(n), [[{ text: '⬆️ Update now', data: 'upd:go' }, { text: 'Later', data: 'upd:no' }]]);
+        } catch (err) {
+          await telegram.send(chatId, `Could not check for updates: ${redactSecrets((err as Error).message).slice(0, 200)}`);
+        }
+        return true;
+      }
       // Full update as a root job (code, installer, packages, health check,
       // rollback) where the server has the job unit; else code only.
       if (jobsAvailable()) {
@@ -872,6 +883,38 @@ function beginRun(lane: Lane, label: string): AbortController {
   const c = new AbortController();
   activeRuns.set(c, { lane, label });
   return c;
+}
+
+// ⏹ on long replies: after a while in the main chat, a small "still working"
+// message with a Stop button appears; it goes away when the run ends.
+const STOP_AFTER_MS = 25_000;
+const stoppable = new Map<string, AbortController>();
+
+function offerStop(chatId: string, ctrl: AbortController): () => void {
+  const id = randomBytes(4).toString('hex');
+  let messageId: number | null = null;
+  let done = false;
+  const timer = setTimeout(() => {
+    stoppable.set(id, ctrl);
+    telegram.sendButtons(chatId, '⏳ Still working on it…', [[{ text: '⏹ Stop', data: `stop:${id}` }]])
+      .then(m => { messageId = m; if (done) telegram.deleteMessage(chatId, m).catch(() => {}); })
+      .catch(() => {});
+  }, STOP_AFTER_MS);
+  return () => {
+    done = true;
+    clearTimeout(timer);
+    stoppable.delete(id);
+    // Stopped: the message now says so; keep it.
+    if (messageId !== null && !ctrl.signal.aborted) telegram.deleteMessage(chatId, messageId).catch(() => {});
+  };
+}
+
+function handleStopButton(data: string): boolean {
+  const ctrl = /^stop:([0-9a-f]{8})$/.exec(data) && stoppable.get(data.slice(5));
+  if (!ctrl) return false;
+  stoppable.delete(data.slice(5));
+  ctrl.abort();
+  return true;
 }
 
 /** /stop: abort every running agent. Queued work stays queued. */
@@ -987,6 +1030,8 @@ function featureTools(state: RunState) {
       setName: (name) => telegram.setName(name),
       setPhoto: (png) => telegram.setProfilePhoto(png),
       sendPhoto: (png, caption) => telegram.sendFile(config.telegramChatId, png, caption),
+      sendButtons: (t, b) => telegram.sendButtons(config.telegramChatId, t, b),
+      setDescription: (d, sd) => telegram.setDescription(d, sd),
     }),
   ];
 }
@@ -1117,6 +1162,7 @@ function savePersistedCursor(chatId: string, rowId: number): void {
 async function processChat(chatId: string, groupFolder: string, lastProcessed: Map<string, number>) {
   busy.chat = true;
   const ctrl = beginRun('chat', groupFolder === 'main' ? 'chat' : `group:${groupFolder}`);
+  const clearStop = groupFolder === 'main' ? offerStop(chatId, ctrl) : () => {};
   let run: ReturnType<typeof makeRunContext> | null = null;
   let moreMessagesQueued = false;
 
@@ -1249,6 +1295,7 @@ async function processChat(chatId: string, groupFolder: string, lastProcessed: M
       telegram.send(chatId, `Sorry — I hit an error: ${message.slice(0, 300)}`).catch(() => {});
     }
   } finally {
+    clearStop();
     telegram.stopTyping();
     activeRuns.delete(ctrl);
     busy.chat = false;
@@ -1356,6 +1403,9 @@ const heartbeatInterval = setInterval(() => {
     cleanupPreRestore(config.dataDir);
     const driveNote = driveReminder();
     if (driveNote) telegram.send(config.telegramChatId, driveNote).catch(() => {});
+    for (const c of receiptReminders()) {
+      telegram.sendButtons(config.telegramChatId, c.text, c.buttons).catch(() => {});
+    }
     maybeRefreshBrowser(process.cwd()).then(note => {
       if (note) telegram.send(config.telegramChatId, note).catch(() => {});
     }).catch(() => {});
@@ -1458,7 +1508,7 @@ async function fileInvoiceFromMail(m: MailCandidate): Promise<void> {
     writeFileSync(path, att.data, { mode: 0o600 });
     const r = await scanDocument(scanDeps, path);
     const from = m.from.replace(/\s*<.*>$/, '');
-    if (r.status === 'filed') await telegram.send(config.telegramChatId, `${confirmationLine(r.receipt!)}\n_Filed from mail (${from})._`, { silent: true });
+    if (r.status === 'filed' && !r.carded) await telegram.send(config.telegramChatId, `${confirmationLine(r.receipt!)}\n_Filed from mail (${from})._`, { silent: true });
     else if (r.status === 'incomplete') await telegram.send(config.telegramChatId, `🧾 Invoice from ${from}: ${r.message} It is saved at ${path} — tell me the missing details and I'll file it.`, { silent: true });
     else if (r.status === 'duplicate') log.info({ context: 'receipts', uid: m.uid }, 'Mail invoice already filed');
   }
@@ -1505,6 +1555,7 @@ const watcherDeps = {
   onInvoice: onInvoiceMail,
 };
 let watchers = startWatchers(watcherDeps);
+initReceiptCards((text, buttons) => telegram.sendButtons(config.telegramChatId, text, buttons, { silent: true }));
 
 /** Mail or calendar were connected from the chat: watch them right away. */
 function restartWatchers(): void {
@@ -1577,6 +1628,31 @@ async function handleUpdate(update: TelegramUpdate, lastProcessed: Map<string, n
     if (cq.data.startsWith('fb:')) {
       const answer = await handleFeedback(cq.data);
       await telegram.answerCallback(cq.id, answer.slice(0, 190));
+      return;
+    }
+    if (cq.data.startsWith('rc:')) {
+      const r = handleReceiptButton(cq.data);
+      await telegram.answerCallback(cq.id);
+      await telegram.editMessage(cq.chatId, cq.messageId, r.text, r.buttons);
+      return;
+    }
+    if (cq.data === 'upd:go' || cq.data === 'upd:no') {
+      await telegram.answerCallback(cq.id);
+      if (cq.data === 'upd:no') { await telegram.editMessage(cq.chatId, cq.messageId, 'Update skipped. /update when you want it.'); return; }
+      await telegram.editMessage(cq.chatId, cq.messageId, 'Update approved.');
+      await handleChatCommand('/update now', cq.chatId);
+      return;
+    }
+    if (cq.data.startsWith('av:')) {
+      const answer = await pickAvatar(cq.data);
+      await telegram.answerCallback(cq.id, answer.slice(0, 190));
+      await telegram.editMessage(cq.chatId, cq.messageId, answer);
+      return;
+    }
+    if (cq.data.startsWith('stop:')) {
+      const ok = handleStopButton(cq.data);
+      await telegram.answerCallback(cq.id, ok ? 'Stopped' : 'Already finished');
+      await telegram.editMessage(cq.chatId, cq.messageId, ok ? '⏹ Stopped.' : 'Already finished.');
       return;
     }
     if (cq.data.startsWith('rl:')) {

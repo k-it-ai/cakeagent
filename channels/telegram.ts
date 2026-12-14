@@ -469,6 +469,12 @@ export function createTelegramChannel(
       await tg(token, 'setMyName', { name: name.slice(0, 64) });
     },
 
+    /** The text on the bot's empty chat (≤512) and its profile line (≤120). */
+    async setDescription(description: string, short: string): Promise<void> {
+      await tg(token, 'setMyDescription', { description: description.slice(0, 512) });
+      await tg(token, 'setMyShortDescription', { short_description: short.slice(0, 120) });
+    },
+
     async deleteMessage(chatId: string, messageId: number): Promise<boolean> {
       try {
         await tg(token, 'deleteMessage', { chat_id: chatId, message_id: messageId });

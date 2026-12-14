@@ -57,6 +57,27 @@ export async function resolveTarget(git: (args: string[]) => Promise<string>, si
   throw new Error('No release tag with a trusted signature was found.');
 }
 
+/**
+ * What an update would bring: the target (same choice as the update itself)
+ * and the commit subjects from here to there. Empty list = up to date.
+ * Read-only apart from the fetch.
+ */
+export async function whatsNew(run: Run, opts: { signersFile?: string } = {}): Promise<{ label: string; subjects: string[]; total: number }> {
+  const git = (args: string[]) => run('git', args, { timeout: 120_000 });
+  const signers = existsSync(opts.signersFile ?? ALLOWED_SIGNERS) ? (opts.signersFile ?? ALLOWED_SIGNERS) : null;
+  const target = await resolveTarget(git, signers);
+  const out = await git(['log', '--no-merges', '--format=%s', `HEAD..${target.ref}`]);
+  const all = out.split('\n').map(l => l.replace(/[\u0000-\u001f\u007f]/g, '').trim()).filter(Boolean);
+  return { label: target.label, subjects: all.slice(0, 12).map(l => l.slice(0, 120)), total: all.length };
+}
+
+export function whatsNewText(n: { label: string; subjects: string[]; total: number }): string {
+  if (!n.total) return 'Already up to date.';
+  const more = n.total > n.subjects.length ? `\n…and ${n.total - n.subjects.length} more` : '';
+  return `New in ${n.label} (${n.total} change${n.total > 1 ? 's' : ''}):\n${n.subjects.map(l => `• ${l}`).join('\n')}${more}\n\n` +
+    'The update runs the tests first and rolls back if anything fails.';
+}
+
 export async function safeUpdate(run: Run, opts: { signersFile?: string } = {}): Promise<UpdateResult> {
   const git = (args: string[]) => run('git', args, { timeout: 120_000 });
   const signers = existsSync(opts.signersFile ?? ALLOWED_SIGNERS) ? (opts.signersFile ?? ALLOWED_SIGNERS) : null;

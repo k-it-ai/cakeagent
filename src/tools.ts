@@ -1113,6 +1113,17 @@ export function createTools(
       ),
 
       tool(
+        'search_memory',
+        'Search everything you remember (all topics) for lines containing all given words, e.g. "dentist", "Anna birthday", "insurance number". ' +
+        'Use it before saying you do not know something about the owner.',
+        { query: z.string().min(2).max(200) },
+        async (args) => {
+          const hits = memory.searchMemory(dataDir, args.query);
+          return { content: [{ type: 'text' as const, text: hits.length ? hits.join('\n') : `Nothing remembered about "${args.query}".` }] };
+        },
+      ),
+
+      tool(
         'rewrite_memory',
         'Replace a topic with condensed, corrected content (merge duplicates, drop outdated facts). Read it first. Empty content forgets the topic. Use this to keep each topic sharp and small.',
         {

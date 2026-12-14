@@ -45,6 +45,8 @@ export interface ScanOutcome {
   status: 'filed' | 'duplicate' | 'not_document' | 'incomplete' | 'error';
   message: string;
   receipt?: Receipt;
+  /** The owner already got the card with buttons. */
+  carded?: boolean;
   extraction?: Extraction;
   missing?: string[];
   tier?: ModelTier;
@@ -151,7 +153,7 @@ export async function scanDocument(deps: ScanDeps, path: string, opts: { file?: 
     category: e.category ?? 'other', paymentMethod: e.paymentMethod, title: e.title, dueDate: e.dueDate, items: e.items,
   }, opts.allowDuplicate ?? false);
   if (!r.ok) return { status: r.duplicate ? 'duplicate' : 'error', message: r.message, extraction: e, tier };
-  return { status: 'filed', message: r.message, receipt: r.receipt, extraction: e, tier };
+  return { status: 'filed', message: r.message, receipt: r.receipt, carded: r.carded, extraction: e, tier };
 }
 
 /** Text layer of a PDF (poppler's pdftotext), or null if unavailable/empty. */

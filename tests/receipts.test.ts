@@ -58,3 +58,57 @@ test('receipts: delete removes the row and the local file', () => {
   assert.ok(!existsSync(r.filePath));
   assert.equal(deleteReceipt(r.id), null);
 });
+
+test('receipts: card buttons — remind, paid, warranty, undo', async () => {
+  const { fileChecked, initReceiptCards, handleReceiptButton, addMonths, getReceipt } = await import('../src/receipts.js');
+  const cards: Array<{ text: string; data: string[] }> = [];
+  initReceiptCards(async (text, buttons) => { cards.push({ text, data: buttons.flat().map(b => b.data) }); });
+  try {
+    writeFileSync(src, 'pdf');
+    const inv = fileChecked(tmp, { kind: 'invoice', sourcePath: src, vendor: 'Stadtwerke', date: '2026-12-01', total: 80, currency: 'EUR', category: 'utilities', dueDate: '2026-12-20' }, false);
+    assert.ok(inv.ok && inv.carded);
+    assert.match(inv.ok ? inv.message : '', /already got a card/);
+    const id = inv.ok ? inv.receipt.id : 0;
+    assert.deepEqual(cards[0]!.data, [`rc:${id}:r`, `rc:${id}:p`, `rc:${id}:u`]);
+    const r1 = handleReceiptButton(`rc:${id}:r`);
+    assert.match(r1.text, /reminder the day before 2026-12-20/);
+    const r2 = handleReceiptButton(`rc:${id}:p`);
+    assert.match(r2.text, /✅ paid/);
+    assert.deepEqual(r2.buttons!.flat().map(b => b.data), [`rc:${id}:u`], 'paid: no more reminder/paid buttons');
+
+    const rec = fileChecked(tmp, { kind: 'receipt', sourcePath: src, vendor: 'MediaMarkt', date: '2026-02-29'.replace('29', '28'), total: 499, currency: 'EUR', category: 'shopping', title: 'Headphones' }, false);
+    const rid = rec.ok ? rec.receipt.id : 0;
+    assert.ok(cards.at(-1)!.data.includes(`rc:${rid}:w`));
+    assert.match(handleReceiptButton(`rc:${rid}:w`).text, /warranty until 2028-02-28/);
+    assert.match(handleReceiptButton(`rc:${rid}:u`).text, /Removed/);
+    assert.equal(getReceipt(rid), null);
+    assert.match(handleReceiptButton(`rc:${rid}:w`).text, /no longer/);
+    assert.match(handleReceiptButton('rc:abc:w').text, /no longer/);
+    assert.equal(addMonths('2026-01-31', 1), '2026-02-28');
+    assert.equal(addMonths('2024-02-29', 24), '2026-02-28');
+  } finally {
+    initReceiptCards(null);
+  }
+});
+
+test('receipts: due reminder the day before (once), warranty note 30 days before the end', async () => {
+  const { fileChecked, handleReceiptButton, receiptReminders } = await import('../src/receipts.js');
+  writeFileSync(src, 'pdf');
+  const inv = fileChecked(tmp, { kind: 'invoice', sourcePath: src, vendor: 'Telekom', date: '2027-03-01', total: 40, currency: 'EUR', category: 'utilities', dueDate: '2027-03-15' }, false);
+  const id = inv.ok ? inv.receipt.id : 0;
+  handleReceiptButton(`rc:${id}:r`);
+  assert.equal(receiptReminders(new Date('2027-03-10T10:00:00')).length, 0, 'too early');
+  assert.equal(receiptReminders(new Date('2027-03-14T07:00:00')).length, 0, 'not at night');
+  const due = receiptReminders(new Date('2027-03-14T10:00:00'));
+  assert.equal(due.length, 1);
+  assert.match(due[0]!.text, /Telekom is due tomorrow/);
+  assert.equal(receiptReminders(new Date('2027-03-14T11:00:00')).length, 0, 'once');
+
+  const rec = fileChecked(tmp, { kind: 'receipt', sourcePath: src, vendor: 'Bosch', date: '2025-04-01', total: 200, currency: 'EUR', category: 'shopping', warrantyUntil: '2027-04-01' }, false);
+  assert.ok(rec.ok);
+  const w = receiptReminders(new Date('2027-03-10T10:00:00'));
+  assert.equal(w.length, 1);
+  assert.match(w[0]!.text, /warranty for Bosch .* ends on 2027-04-01/);
+  assert.equal(receiptReminders(new Date('2027-03-11T10:00:00')).length, 0);
+  assert.ok(!fileChecked(tmp, { kind: 'receipt', sourcePath: src, vendor: 'X', date: '2025-04-01', total: 1, currency: 'EUR', category: 'shopping', warrantyUntil: 'soon' }, false).ok);
+});

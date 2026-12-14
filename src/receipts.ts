@@ -43,6 +43,10 @@ export interface Receipt {
   filePath: string;
   remotePath: string | null;
   createdAt: number;
+  /** Remind the day before dueDate (owner tapped 📅). */
+  remind: number;
+  paidAt: number | null;
+  warrantyUntil: string | null;
 }
 
 let ready = false;
@@ -56,13 +60,20 @@ function db() {
       payment_method TEXT, title TEXT, due_date TEXT, notes TEXT, items TEXT,
       file_path TEXT NOT NULL, remote_path TEXT, created_at INTEGER NOT NULL)`);
     d.exec('CREATE INDEX IF NOT EXISTS idx_receipts_date ON receipts(date)');
+    // Card buttons and reminders (added after the first version of the table).
+    const cols = new Set((d.prepare('PRAGMA table_info(receipts)').all() as Array<{ name: string }>).map(c => c.name));
+    for (const [c, def] of [['remind', 'INTEGER NOT NULL DEFAULT 0'], ['paid_at', 'INTEGER'], ['reminded_at', 'INTEGER'],
+      ['warranty_until', 'TEXT'], ['warranty_noted', 'INTEGER']] as const) {
+      if (!cols.has(c)) d.exec(`ALTER TABLE receipts ADD COLUMN ${c} ${def}`);
+    }
     ready = true;
   }
   return d;
 }
 
 const ROW = `id, kind, vendor, date, total, currency, tax, category, payment_method AS paymentMethod, title,
-  due_date AS dueDate, notes, items, file_path AS filePath, remote_path AS remotePath, created_at AS createdAt`;
+  due_date AS dueDate, notes, items, file_path AS filePath, remote_path AS remotePath, created_at AS createdAt,
+  remind, paid_at AS paidAt, warranty_until AS warrantyUntil`;
 
 export function slug(s: string, max = 30): string {
   return s.normalize('NFKD').replace(/[̀-ͯ]/g, '').replace(/[^A-Za-z0-9]+/g, '-')
@@ -95,6 +106,7 @@ export interface FileReceiptInput {
   dueDate?: string;
   notes?: string;
   items?: string[];
+  warrantyUntil?: string;
 }
 
 export function fileReceipt(dataDir: string, raw: FileReceiptInput): Receipt {
@@ -108,11 +120,12 @@ export function fileReceipt(dataDir: string, raw: FileReceiptInput): Receipt {
   for (let i = 2; existsSync(target); i++) target = join(dir, `${base}_${i}${ext}`);
   copyFileSync(input.sourcePath, target);
   const info = db().prepare(`INSERT INTO receipts
-    (kind, vendor, date, total, currency, tax, category, payment_method, title, due_date, notes, items, file_path, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
+    (kind, vendor, date, total, currency, tax, category, payment_method, title, due_date, notes, items, file_path, created_at, warranty_until)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
     input.kind, input.vendor.trim(), input.date, input.total ?? null, input.currency ?? null,
     input.tax ?? null, input.category, input.paymentMethod ?? null, input.title ?? null, input.dueDate ?? null,
-    input.notes ?? null, input.items?.length ? JSON.stringify(input.items.slice(0, 100)) : null, target, Date.now());
+    input.notes ?? null, input.items?.length ? JSON.stringify(input.items.slice(0, 100)) : null, target, Date.now(),
+    input.warrantyUntil ?? null);
   return getReceipt(Number(info.lastInsertRowid))!;
 }
 
@@ -190,12 +203,111 @@ export function confirmationLine(r: Receipt): string {
   return `🧾 ${r.vendor}${what}${amount} · ${r.category} · ${d}${due}`;
 }
 
-export type FileResult = { ok: true; receipt: Receipt; message: string } | { ok: false; duplicate?: boolean; message: string };
+// --- Card with buttons, reminders -------------------------------------------------
+// After filing, the owner gets one line with buttons: 📅 remind me the day
+// before the due date · 💶 paid · 🛡 2-year warranty · ↩️ undo. Reminders and
+// warranty notes come from the heartbeat (receiptReminders).
+
+type CardSender = (text: string, buttons: Array<Array<{ text: string; data: string }>>) => Promise<unknown>;
+let cardSender: CardSender | null = null;
+export function initReceiptCards(send: CardSender | null): void { cardSender = send; }
+
+/** EU legal guarantee is two years; other periods can be set by the agent. */
+export const WARRANTY_MONTHS = 24;
+
+export function addMonths(date: string, months: number): string {
+  const d = new Date(`${date}T12:00:00Z`);
+  const day = d.getUTCDate();
+  d.setUTCDate(1);
+  d.setUTCMonth(d.getUTCMonth() + months);
+  const last = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 0)).getUTCDate();
+  d.setUTCDate(Math.min(day, last));
+  return d.toISOString().slice(0, 10);
+}
+
+export function cardButtons(r: Receipt): Array<Array<{ text: string; data: string }>> {
+  const row: Array<{ text: string; data: string }> = [];
+  if (r.dueDate && !r.paidAt) row.push({ text: r.remind ? '📅 Reminder on' : '📅 Remind me', data: `rc:${r.id}:r` });
+  if (r.kind === 'invoice' && !r.paidAt) row.push({ text: '💶 Paid', data: `rc:${r.id}:p` });
+  if (r.kind === 'receipt' && !r.warrantyUntil) row.push({ text: '🛡 Warranty', data: `rc:${r.id}:w` });
+  row.push({ text: '↩️ Undo', data: `rc:${r.id}:u` });
+  return [row];
+}
+
+export function cardText(r: Receipt): string {
+  const extra = [
+    r.paidAt ? '✅ paid' : '',
+    r.remind && !r.paidAt && r.dueDate ? `📅 reminder the day before ${r.dueDate}` : '',
+    r.warrantyUntil ? `🛡 warranty until ${r.warrantyUntil}` : '',
+  ].filter(Boolean).join(' · ');
+  return confirmationLine(r) + (extra ? `\n${extra}` : '');
+}
+
+/** Send the card; false when no chat is wired up (tests, CLI). */
+export function sendCard(r: Receipt, note = ''): boolean {
+  if (!cardSender) return false;
+  cardSender(cardText(r) + (note ? `\n${note}` : ''), cardButtons(r))
+    .catch(err => log.warn({ context: 'receipts', err: (err as Error).message }, 'Receipt card failed'));
+  return true;
+}
+
+/** A card button. Returns the new card (text + buttons) or a short answer. */
+export function handleReceiptButton(data: string): { text: string; buttons?: Array<Array<{ text: string; data: string }>> } {
+  const m = /^rc:(\d{1,9}):([rpwu])$/.exec(data);
+  const r = m ? getReceipt(Number(m[1])) : null;
+  if (!m || !r) return { text: 'This receipt is no longer in the archive.' };
+  const d = db();
+  switch (m[2]) {
+    case 'r': d.prepare('UPDATE receipts SET remind = 1 - remind, reminded_at = NULL WHERE id = ?').run(r.id); break;
+    case 'p': d.prepare('UPDATE receipts SET paid_at = ? WHERE id = ?').run(Date.now(), r.id); break;
+    case 'w': d.prepare('UPDATE receipts SET warranty_until = ? WHERE id = ?').run(addMonths(r.date, WARRANTY_MONTHS), r.id); break;
+    case 'u': {
+      deleteReceipt(r.id);
+      logAudit('receipt_undone', `#${r.id}`);
+      return { text: `↩️ Removed #${r.id} (${r.vendor}) from the archive.` };
+    }
+  }
+  logAudit('receipt_button', `#${r.id} ${m[2]}`);
+  const now = getReceipt(r.id)!;
+  return { text: cardText(now), buttons: cardButtons(now) };
+}
+
+/**
+ * Due reminders (the day before, from 9:00) and warranty notes (30 days
+ * before the end). Each fires once. Returns cards to send.
+ */
+export function receiptReminders(now = new Date()): Array<{ text: string; buttons: Array<Array<{ text: string; data: string }>> }> {
+  if (now.getHours() < 9 || now.getHours() >= 21) return [];
+  const iso = (t: Date) => `${t.getFullYear()}-${String(t.getMonth() + 1).padStart(2, '0')}-${String(t.getDate()).padStart(2, '0')}`;
+  const today = iso(now);
+  const tomorrow = iso(new Date(now.getTime() + 86400_000));
+  const in30 = iso(new Date(now.getTime() + 30 * 86400_000));
+  const d = db();
+  const out: Array<{ text: string; buttons: Array<Array<{ text: string; data: string }>> }> = [];
+  const due = d.prepare(`SELECT ${ROW} FROM receipts WHERE remind = 1 AND paid_at IS NULL AND reminded_at IS NULL
+    AND due_date IS NOT NULL AND due_date <= ? LIMIT 10`).all(tomorrow) as Receipt[];
+  for (const r of due) {
+    d.prepare('UPDATE receipts SET reminded_at = ? WHERE id = ?').run(now.getTime(), r.id);
+    const when = r.dueDate! < today ? `was due ${r.dueDate}` : r.dueDate === today ? 'is due today' : 'is due tomorrow';
+    out.push({ text: `⏰ ${r.vendor}${r.title ? ` — ${r.title}` : ''} ${when}${r.total !== null ? ` (${r.total.toFixed(2)} ${r.currency ?? ''})` : ''}.`,
+      buttons: r.kind === 'invoice' ? [[{ text: '💶 Paid', data: `rc:${r.id}:p` }]] : [] });
+  }
+  const ending = d.prepare(`SELECT ${ROW} FROM receipts WHERE warranty_until IS NOT NULL AND warranty_noted IS NULL
+    AND warranty_until <= ? AND warranty_until >= ? LIMIT 10`).all(in30, today) as Receipt[];
+  for (const r of ending) {
+    d.prepare('UPDATE receipts SET warranty_noted = ? WHERE id = ?').run(now.getTime(), r.id);
+    out.push({ text: `🛡 The warranty for ${r.vendor}${r.title ? ` — ${r.title}` : ''} (bought ${r.date}) ends on ${r.warrantyUntil}. Anything broken or worth claiming? Ask me and I'll find the receipt.`, buttons: [] });
+  }
+  return out;
+}
+
+export type FileResult = { ok: true; receipt: Receipt; message: string; carded: boolean } | { ok: false; duplicate?: boolean; message: string };
 
 /** Validate, check for duplicates, archive, and copy to the cloud folder. */
 export function fileChecked(dataDir: string, a: FileReceiptInput, allowDuplicate: boolean): FileResult {
   if (!validDate(a.date)) return { ok: false, message: 'date must be a real date as YYYY-MM-DD. If it is unreadable, ask the owner.' };
   if (a.dueDate && !validDate(a.dueDate)) return { ok: false, message: 'dueDate must be YYYY-MM-DD.' };
+  if (a.warrantyUntil && !validDate(a.warrantyUntil)) return { ok: false, message: 'warrantyUntil must be YYYY-MM-DD.' };
   if (a.kind !== 'document' && (a.total === undefined || !a.currency)) {
     return { ok: false, message: 'Receipts and invoices need total and currency. If they are unreadable, ask the owner.' };
   }
@@ -225,8 +337,10 @@ export function fileChecked(dataDir: string, a: FileReceiptInput, allowDuplicate
       }).catch(err => log.warn({ context: 'receipts', err: (err as Error).message }, 'Drive upload failed'));
     }
   }
-  const due = r.dueDate ? ` Due ${r.dueDate} — offer a reminder.` : '';
-  return { ok: true, receipt: r, message: `Filed #${r.id}: ${r.filePath.split('/').pop()}.${due}` };
+  const carded = sendCard(r);
+  const due = r.dueDate && !carded ? ` Due ${r.dueDate} — offer a reminder.` : '';
+  const note = carded ? ' The owner already got a card with buttons (reminder, paid, warranty, undo): do not repeat the details, add only what else matters.' : '';
+  return { ok: true, receipt: r, carded, message: `Filed #${r.id}: ${r.filePath.split('/').pop()}.${due}${note}` };
 }
 
 export function receiptTools(ctx: {
@@ -259,6 +373,7 @@ export function receiptTools(ctx: {
         dueDate: z.string().optional().describe('Payment or reply deadline, YYYY-MM-DD'),
         notes: z.string().max(500).optional(),
         items: z.array(z.string().max(120)).max(100).optional().describe('Line items, if useful'),
+        warrantyUntil: z.string().optional().describe('YYYY-MM-DD, only if the owner or the receipt states a warranty period'),
         allowDuplicate: z.boolean().optional().describe('Set true only after the owner confirmed a suspected duplicate'),
       },
       async (a) => {
@@ -289,7 +404,7 @@ export function receiptTools(ctx: {
           tip = '\nTell the owner once: Telegram shrinks photos; sending the receipt "as a file" (📎 → File) keeps small print readable.';
         }
         switch (r.status) {
-          case 'filed': return text(`${confirmationLine(r.receipt!)}\n${r.message}${tip}`);
+          case 'filed': return text(r.carded ? `${r.message}${tip}` : `${confirmationLine(r.receipt!)}\n${r.message}${tip}`);
           case 'duplicate': return text(r.message);
           case 'not_document': return text('Not a receipt or document — handle the file normally (you may Read it).');
           case 'incomplete': return text(`${r.message} Found so far: ${JSON.stringify(r.extraction)}. Ask the owner for the missing fields, then file_receipt.${tip}`);
