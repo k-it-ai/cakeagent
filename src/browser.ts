@@ -67,7 +67,7 @@ export const CHROME_ARGS = [
 export function runArgs(): string[] {
   return [
     'run', '-d', '--rm', '--name', CONTAINER,
-    '--read-only', '--tmpfs', '/tmp:rw,size=512m', '--tmpfs', '/home/browser:rw,size=512m,uid=1001',
+    '--read-only', '--tmpfs', '/tmp:rw,size=512m', '--tmpfs', '/home/browser:rw,size=512m,mode=0700,U',
     '--cap-drop=ALL', '--security-opt=no-new-privileges', '--userns=keep-id:uid=1001,gid=1001',
     '--pids-limit=512', '--memory=1536m', '--shm-size=256m',
     '--network=slirp4netns:allow_host_loopback=false',

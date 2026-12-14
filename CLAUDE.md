@@ -72,7 +72,7 @@ npm start            # Production (node dist/)
 npx tsc --noEmit     # Type-check only
 npm test             # Run test suite (tsx)
 ```
-`tests/real-*.test.ts` run against real tools (restic/rclone, Radicale, dovecot + aiosmtpd, whisper.cpp, ffmpeg, pdftotext, the document libraries) and boot the orchestrator against a fake Telegram API; each skips itself when its tool is missing. Point them at a venv/binary with `DOCS_PYTHON_TEST`, `RADICALE_PYTHON_TEST`, `SMTP_PYTHON_TEST`, `WHISPER_CLI_TEST`, `WHISPER_MODEL_TEST`.
+`tests/real-*.test.ts` run against real tools (restic/rclone, Radicale, dovecot + aiosmtpd, whisper.cpp, ffmpeg, pdftotext, the document libraries) and boot the orchestrator against a fake Telegram API; each skips itself when its tool is missing. The browser container test is opt-in (`BROWSER_TEST=1`, built image): it uses the production container name. Point them at a venv/binary with `DOCS_PYTHON_TEST`, `RADICALE_PYTHON_TEST`, `SMTP_PYTHON_TEST`, `WHISPER_CLI_TEST`, `WHISPER_MODEL_TEST`.
 
 ## Key Conventions
 - ESM only (`"type": "module"`) — use `.js` extensions in imports
