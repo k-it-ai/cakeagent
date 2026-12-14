@@ -276,6 +276,11 @@ export function createTools(
     if (isMainGroup()) return null;
     return { content: [{ type: 'text' as const, text: `${what} is only available in the main chat.` }] };
   };
+  const confirmIfTainted = async (title: string, detail: string): Promise<{ content: Array<{ type: 'text'; text: string }> } | null> => {
+    if (!state.tainted) return null;
+    const d = await requestApproval({ title, detail, reason: `Requested after reading ${state.tainted}.` }, state);
+    return d === 'approved' ? null : { content: [{ type: 'text' as const, text: 'Not done: the owner did not approve.' }] };
+  };
 
   return createSdkMcpServer({
     name: 'cakeagent',
@@ -372,6 +377,11 @@ export function createTools(
 
           const recurring = args.scheduleType === 'once' ? false : (args.recurring ?? true);
           const contextMode = args.contextMode ?? (recurring ? 'group' : 'isolated');
+          const display = args.scheduleType === 'cron' ? cronToHuman(scheduleValue) : scheduleValue;
+          // A scheduled task runs later without the taint: after outside
+          // content, the owner sees what would be scheduled.
+          const denied = await confirmIfTainted('Schedule a task', `${display}\n${args.task}`);
+          if (denied) return denied;
 
           state.pendingSchedules.push({
             action: 'create',
@@ -388,7 +398,6 @@ export function createTools(
               status: 'active',
             },
           });
-          const display = args.scheduleType === 'cron' ? cronToHuman(scheduleValue) : scheduleValue;
           return { content: [{ type: 'text' as const, text: `Task scheduled: "${args.task.slice(0, 80)}" — ${display} — next run: ${nextRun}` }] };
         },
       ),
@@ -451,6 +460,8 @@ export function createTools(
           const updates: Partial<typeof task> = {};
           if (args.task !== undefined) {
             if (!args.task.trim()) return { content: [{ type: 'text' as const, text: 'Task description cannot be empty.' }] };
+            const denied = await confirmIfTainted(`Change scheduled task #${args.id}`, args.task);
+            if (denied) return denied;
             updates.task = args.task;
           }
           if (args.scheduleValue !== undefined) {
@@ -690,6 +701,8 @@ export function createTools(
           if (!Object.prototype.hasOwnProperty.call(DEFAULT_SETTINGS, k)) {
             return { content: [{ type: 'text' as const, text: `Unknown setting: ${args.key}` }] };
           }
+          const notOk = await confirmIfTainted(`Change setting ${args.key}`, args.value.slice(0, 500));
+          if (notOk) return notOk;
 
           const current = settings[k];
           let parsed: unknown;
@@ -773,6 +786,8 @@ export function createTools(
           if (!/^[a-z0-9_-]{1,50}$/i.test(args.folder)) {
             return { content: [{ type: 'text' as const, text: 'Invalid folder name. Use only letters, numbers, hyphens, underscores (max 50 chars).' }] };
           }
+          const notOk = await confirmIfTainted(`Answer in another chat: ${args.name}`, `chat ${args.chatId}, trigger "${args.trigger}"`);
+          if (notOk) return notOk;
           const groupDir = join(groupsDir, args.folder);
           if (!isPathInside(groupsDir, groupDir)) {
             return { content: [{ type: 'text' as const, text: 'Invalid folder path.' }] };
@@ -844,10 +859,8 @@ export function createTools(
           }
           // A skill's summary is in every later prompt: after outside content,
           // the owner confirms that they want it.
-          if (state.tainted) {
-            const d = await requestApproval({ title: `Install skill "${name}"`, detail: `github.com/${owner}/${repo}/${skill}`, reason: `Requested after reading ${state.tainted}.` }, state);
-            if (d !== 'approved') return { content: [{ type: 'text' as const, text: 'Not installed: the owner did not approve.' }] };
-          }
+          const notOk = await confirmIfTainted(`Install skill "${name}"`, `github.com/${owner}/${repo}/${skill}`);
+          if (notOk) return notOk;
 
           // Fetch SKILL.md from GitHub, resolving the branch to a commit SHA so
           // subsequent reads can be pinned. Try main then master.
