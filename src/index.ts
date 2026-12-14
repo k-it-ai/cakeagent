@@ -41,6 +41,7 @@ import { connectorTools } from './connectors/tools.js';
 import { receiptTools } from './receipts.js';
 import { taskTools, tasksView, handleTaskButton } from './tasks.js';
 import { routineTools, routinesFor, routinePrompt, ROUTINE_MARK } from './routines.js';
+import { moneyTools, PRICE_MARK, PRICE_WATCH_TOOLS } from './money.js';
 import { startWatchers, watchTools, handleFeedback, triagePrompt, parseTriage } from './watchers.js';
 import type { MailCandidate } from './watchers.js';
 import { FAST_MODEL, DEFAULT_MODEL } from './provider.js';
@@ -1032,6 +1033,7 @@ function featureTools(state: RunState) {
     ...ruleTools(state),
     ...taskTools(state),
     ...routineTools(state),
+    ...moneyTools(state, config.telegramChatId),
     ...secretTools(state, config.telegramChatId),
     ...jobTools(state, config.telegramChatId, (chatId, t) => telegram.send(chatId, t)),
     ...connectionTools(state, () => restartWatchers()),
@@ -1335,9 +1337,11 @@ async function executeScheduledTask(task: ScheduledTask): Promise<void> {
     const currentSettings = store.loadSettings();
     run = makeRunContext(task.groupFolder, task.chatId);
     run.state.label = label;
+    // A price check needs only the page and the recorder. (The marker can only
+    // narrow a run's tools, so a user task that starts with it gains nothing.)
     const constrainedTools = task.system
       ? SYSTEM_TASK_ALLOWED_TOOLS[task.systemKey ?? ''] ?? SYSTEM_TASK_ALLOWED_TOOLS['system:dream']
-      : undefined;
+      : task.task.startsWith(PRICE_MARK) ? PRICE_WATCH_TOOLS : undefined;
     if (constrainedTools) run.state.allowedTools = constrainedTools;
     // A mail routine acts on outside content from the start. (Marking a task
     // tainted only ever adds approval cards, so the marker cannot be abused.)
@@ -1363,7 +1367,9 @@ async function executeScheduledTask(task: ScheduledTask): Promise<void> {
     // System tasks communicate only through send_message. Their final result
     // ("Memory updated") is internal and would otherwise notify the user every
     // night. User-created tasks keep delivering their final result.
-    if (result?.trim() && !task.system && !sentTexts.has(result.trim())) {
+    // [QUIET]: the task looked and found nothing worth a message (price watch,
+    // a routine that did not apply).
+    if (result?.trim() && !task.system && !sentTexts.has(result.trim()) && !/^\s*\[QUIET\]/.test(result)) {
       await telegram.send(task.chatId, result);
     }
     advanceScheduledTask(task);
