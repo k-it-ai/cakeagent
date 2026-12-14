@@ -59,6 +59,15 @@ function card(req: ApprovalRequest, label?: string): string {
   return lines.join('\n');
 }
 
+/**
+ * Actions that outlive the run (schedules, settings, deletions…): after the
+ * run read outside content, the owner decides on a card. True = go ahead.
+ */
+export async function ownerOkIfTainted(state: RunState, title: string, detail: string): Promise<boolean> {
+  if (!state.tainted) return true;
+  return await requestApproval({ title, detail, reason: `Requested after reading ${state.tainted}.` }, state) === 'approved';
+}
+
 export async function requestApproval(
   req: ApprovalRequest,
   state?: RunState,

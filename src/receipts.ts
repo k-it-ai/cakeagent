@@ -13,6 +13,7 @@ import type { SdkMcpToolDefinition } from '@anthropic-ai/claude-agent-sdk';
 import * as z from 'zod';
 import { copyFileSync, existsSync, mkdirSync, unlinkSync } from 'node:fs';
 import { writeNewFile } from './security.js';
+import { ownerOkIfTainted } from './approvals.js';
 import { extname, join } from 'node:path';
 import { getDb, getKv, setKv, logAudit, loadSettings } from './store.js';
 import type { RunState } from './types.js';
@@ -60,14 +61,10 @@ function db() {
       kind TEXT NOT NULL, vendor TEXT NOT NULL, date TEXT NOT NULL,
       total REAL, currency TEXT, tax REAL, category TEXT NOT NULL,
       payment_method TEXT, title TEXT, due_date TEXT, notes TEXT, items TEXT,
-      file_path TEXT NOT NULL, remote_path TEXT, created_at INTEGER NOT NULL)`);
+      file_path TEXT NOT NULL, remote_path TEXT, created_at INTEGER NOT NULL,
+      remind INTEGER NOT NULL DEFAULT 0, paid_at INTEGER, reminded_at INTEGER,
+      warranty_until TEXT, warranty_noted INTEGER)`);
     d.exec('CREATE INDEX IF NOT EXISTS idx_receipts_date ON receipts(date)');
-    // Card buttons and reminders (added after the first version of the table).
-    const cols = new Set((d.prepare('PRAGMA table_info(receipts)').all() as Array<{ name: string }>).map(c => c.name));
-    for (const [c, def] of [['remind', 'INTEGER NOT NULL DEFAULT 0'], ['paid_at', 'INTEGER'], ['reminded_at', 'INTEGER'],
-      ['warranty_until', 'TEXT'], ['warranty_noted', 'INTEGER']] as const) {
-      if (!cols.has(c)) d.exec(`ALTER TABLE receipts ADD COLUMN ${c} ${def}`);
-    }
     ready = true;
   }
   return d;
@@ -461,6 +458,9 @@ export function receiptTools(ctx: {
       { id: z.number().int().positive() },
       async (a) => {
         const deny = mainOnly(); if (deny) return deny;
+        const found = getReceipt(a.id);
+        if (!found) return text(`No receipt #${a.id}.`);
+        if (!await ownerOkIfTainted(state, `Delete receipt #${a.id}`, confirmationLine(found))) return text('Not done: the owner did not approve.');
         const r = deleteReceipt(a.id);
         if (r) logAudit('receipt_deleted', `#${a.id}`);
         return text(r ? `Removed #${a.id}.` : `No receipt #${a.id}.`);

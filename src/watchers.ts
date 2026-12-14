@@ -15,6 +15,7 @@
 
 import type { ImapFlow } from 'imapflow';
 import { untrustedBlock } from './security.js';
+import { ownerOkIfTainted } from './approvals.js';
 import { getDb, getKv, setKv, logAudit } from './store.js';
 import { log } from './logger.js';
 import { mailConfigured, newImapClient, readMail, moveMail, documentParts } from './connectors/mail.js';
@@ -121,16 +122,14 @@ export function looksLikeInvoice(m: Pick<MailCandidate, 'subject' | 'docParts'>)
   return !!m.docParts?.length && INVOICE_WORDS.test(m.subject);
 }
 
-/** Code signals: 'low' (skip AI), 'candidate' (ask AI), or a definite level. */
-export function scoreSignals(m: Pick<MailCandidate, 'sender' | 'subject' | 'headers'>): Importance | 'candidate' {
+/** Code signals: 'low' (skip AI) or 'candidate' (ask AI). */
+export function scoreSignals(m: Pick<MailCandidate, 'sender' | 'subject' | 'headers'>): 'low' | 'candidate' {
   const h = m.headers;
   const bulk = !!h['list-unsubscribe'] || /bulk|list|junk/i.test(h['precedence'] ?? '') ||
     (h['auto-submitted'] ?? 'no').toLowerCase() !== 'no';
-  const highPriority = /^[12]/.test(h['x-priority'] ?? '') || /high/i.test(h['importance'] ?? '');
   // Security notices come from no-reply senders but matter: check words first.
   if (URGENT_WORDS.test(m.subject) && !h['list-unsubscribe']) return 'candidate';
   if (bulk || BULK_SENDER.test(m.sender)) return IMPORTANT_WORDS.test(m.subject) ? 'candidate' : 'low';
-  if (highPriority) return 'candidate';
   return 'candidate';
 }
 
@@ -213,7 +212,7 @@ export class MailWatcher {
       let max = last;
       for await (const m of this.client.fetch(`${last + 1}:*`, {
         uid: true, envelope: true, bodyStructure: true,
-        headers: ['list-unsubscribe', 'precedence', 'auto-submitted', 'x-priority', 'importance', 'authentication-results'],
+        headers: ['list-unsubscribe', 'precedence', 'auto-submitted', 'authentication-results'],
       }, { uid: true })) {
         if (m.uid <= last) continue;
         max = Math.max(max, m.uid);
@@ -232,10 +231,16 @@ export class MailWatcher {
     } finally {
       this.checking = false;
     }
-    // Collect a burst for a minute, then triage once.
-    if (this.batch.length && !this.batchTimer) {
-      this.batchTimer = setTimeout(() => { this.batchTimer = null; this.flush().catch(err => log.warn({ context: 'watch-mail', err: String(err) }, 'Triage failed')); }, 60_000);
-    }
+    this.scheduleFlush();
+  }
+
+  /** Collect a burst for a minute, then triage once (30 at a time). */
+  private scheduleFlush(): void {
+    if (!this.batch.length || this.batchTimer || this.stopped) return;
+    this.batchTimer = setTimeout(() => {
+      this.batchTimer = null;
+      this.flush().catch(err => log.warn({ context: 'watch-mail', err: String(err) }, 'Triage failed')).finally(() => this.scheduleFlush());
+    }, 60_000);
   }
 
   async flush(): Promise<void> {
@@ -365,6 +370,7 @@ export function watchTools(state: RunState): Array<SdkMcpToolDefinition<any>> { 
       { sender: z.string().regex(/^[^\s@]+@[^\s@]+$/).describe('Email address'), verdict: z.enum(['important', 'ignore', 'clear']) },
       async (a) => {
         const deny = mainOnly(); if (deny) return deny;
+        if (!await ownerOkIfTainted(state, `Mail from ${a.sender}: ${a.verdict}`, 'Changes which mail you are told about, from now on.')) return text('Not done: the owner did not approve.');
         if (a.verdict === 'clear') db().prepare('DELETE FROM watch_rules WHERE sender = ?').run(a.sender.toLowerCase());
         else setRule(a.sender, a.verdict);
         logAudit('watch_rule', `${a.sender} ${a.verdict}`);

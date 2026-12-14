@@ -501,13 +501,15 @@ export function pruneOldData(retentionDays = 30): void {
   // Per-session usage totals and "already told you" markers (values carry the time).
   db.prepare(`DELETE FROM kv WHERE key LIKE 'usage:session:%'
     AND (CASE WHEN json_valid(value) THEN COALESCE(json_extract(value, '$.at'), 0) ELSE 0 END) < ?`).run(cutoff);
-  db.prepare(`DELETE FROM kv WHERE (key LIKE 'ratelimit:notified:%' OR key LIKE 'budget:notified:%') AND CAST(value AS INTEGER) < ?`).run(cutoff);
+  db.prepare(`DELETE FROM kv WHERE (key LIKE 'ratelimit:notified:%' OR key LIKE 'budget:notified:%' OR key LIKE 'watch:cal:%') AND CAST(value AS INTEGER) < ?`).run(cutoff);
   const has = (t: string) => !!db.prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?`).get(t);
   // /usage looks back a week; keep three months for the record.
   if (has('usage_log')) db.prepare(`DELETE FROM usage_log WHERE ts < ?`).run(Date.now() - 90 * 86_400_000);
   // Sent, discarded or expired draft and invite cards (they hold whole mails).
   if (has('cards')) db.prepare(`DELETE FROM cards WHERE created_at < ? AND status NOT IN ('open', 'editing')`).run(cutoff);
   if (has('cards')) db.prepare(`DELETE FROM cards WHERE created_at < ?`).run(Date.now() - 90 * 86_400_000);
+  // Notified mail (subjects and summaries) behind the digest and the 👍/👎 buttons.
+  if (has('watch_items')) db.prepare(`DELETE FROM watch_items WHERE created_at < ?`).run(Date.now() - 90 * 86_400_000);
 }
 
 export function countActiveSchedules(): number {

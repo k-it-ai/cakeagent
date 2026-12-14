@@ -69,3 +69,22 @@ test('watchers: the topmost Authentication-Results wins (lower ones may be forge
   const h = parseHeaders(Buffer.from('Authentication-Results: mx.ours; dmarc=fail\r\n header.from=bank.de\r\nAuthentication-Results: forged; dmarc=pass header.from=bank.de\r\n'));
   assert.equal(h['authentication-results'], 'mx.ours; dmarc=fail header.from=bank.de');
 });
+
+test('watch_rule: after outside content, muting a sender needs the owner', async () => {
+  const { watchTools } = await import('../src/watchers.js');
+  const { createRunState } = await import('../src/types.js');
+  const { initApprovals, resolveApproval } = await import('../src/approvals.js');
+  let cards = 0;
+  initApprovals({ send: async (_t, rows) => { cards++; setImmediate(() => resolveApproval(rows[0]![1]!.data)); return 1; }, edit: async () => {} });
+  const state = createRunState();
+  state.currentGroupFolder = 'main';
+  const rule = watchTools(state).find(t => t.name === 'watch_rule')!;
+  const call = async (a: object) => ((await rule.handler(a as never, {})) as { content: Array<{ text: string }> }).content[0]!.text;
+  assert.match(await call({ sender: 'alerts@bank.example', verdict: 'important' }), /^OK/);
+  assert.equal(cards, 0);
+  state.tainted = 'an email';
+  assert.match(await call({ sender: 'alerts@bank.example', verdict: 'ignore' }), /not approve/);
+  assert.equal(cards, 1);
+  assert.equal(ruleFor('alerts@bank.example'), 'important');
+  initApprovals(null);
+});

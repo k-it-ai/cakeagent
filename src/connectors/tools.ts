@@ -4,14 +4,14 @@
 // calendars is marked as untrusted content.
 
 import { tool } from '@anthropic-ai/claude-agent-sdk';
-import { untrustedBlock } from '../security.js';
+import { untrustedBlock, writeNewFile } from '../security.js';
 import type { SdkMcpToolDefinition } from '@anthropic-ai/claude-agent-sdk';
 import * as z from 'zod';
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import * as store from '../store.js';
 import type { RunState } from '../types.js';
-import { requestApproval } from '../approvals.js';
+import { ownerOkIfTainted, requestApproval } from '../approvals.js';
 import { vaultSet, vaultGet, vaultList, vaultDelete, validateAddress, VAULT_NAME_RE } from '../vault.js';
 import type { PostalAddress } from '../vault.js';
 import * as mail from './mail.js';
@@ -107,6 +107,7 @@ export function connectorTools(ctx: ConnectorContext) {
       { name: z.string().regex(VAULT_NAME_RE) },
       async (a): Promise<Out> => {
         const deny = mainOnly(); if (deny) return deny;
+        if (!await ownerOkIfTainted(state, `Delete "${a.name}" from the vault`, '')) return text('Not done: the owner did not approve.');
         const ok = vaultDelete(a.name);
         if (ok) store.logAudit('vault_deleted', a.name);
         return text(ok ? `Deleted ${a.name}.` : `Nothing saved as ${a.name}.`);
@@ -185,8 +186,7 @@ export function connectorTools(ctx: ConnectorContext) {
             if (!att) return text('Attachment not found.');
             const safe = att.filename.replace(/[^\w.\- ]/g, '_').slice(0, 120) || 'attachment';
             const path = join(downloadDir(), safe);
-            const { writeFileSync } = await import('node:fs');
-            writeFileSync(path, att.data, { mode: 0o600, flag: 'wx' });
+            writeNewFile(path, att.data);
             return text(`Saved to ${path} (${att.contentType}, ${att.data.length} bytes).`);
           } catch (err) { return fail('Downloading the attachment', err); }
         },

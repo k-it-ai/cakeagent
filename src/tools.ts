@@ -16,7 +16,7 @@ import {
 import { parseCronExpression, computeNextCronRun, cronToHuman } from './cron.js';
 import { isPathInside, canonicalPath, isSafeOutboundUrl, isPublicIpAddress, untrustedBlock } from './security.js';
 import { log } from './logger.js';
-import { requestApproval } from './approvals.js';
+import { ownerOkIfTainted, requestApproval } from './approvals.js';
 
 export { isSafeOutboundUrl } from './security.js';
 
@@ -276,11 +276,8 @@ export function createTools(
     if (isMainGroup()) return null;
     return { content: [{ type: 'text' as const, text: `${what} is only available in the main chat.` }] };
   };
-  const confirmIfTainted = async (title: string, detail: string): Promise<{ content: Array<{ type: 'text'; text: string }> } | null> => {
-    if (!state.tainted) return null;
-    const d = await requestApproval({ title, detail, reason: `Requested after reading ${state.tainted}.` }, state);
-    return d === 'approved' ? null : { content: [{ type: 'text' as const, text: 'Not done: the owner did not approve.' }] };
-  };
+  const confirmIfTainted = async (title: string, detail: string): Promise<{ content: Array<{ type: 'text'; text: string }> } | null> =>
+    await ownerOkIfTainted(state, title, detail) ? null : { content: [{ type: 'text' as const, text: 'Not done: the owner did not approve.' }] };
 
   return createSdkMcpServer({
     name: 'cakeagent',
@@ -433,6 +430,8 @@ export function createTools(
           if (task.system) {
             return { content: [{ type: 'text' as const, text: `Cannot delete system task #${args.id} ("${task.task.slice(0, 40)}"). To disable it, use update_settings to set its cron to an empty string (e.g. morningCheckinCron="" or dreamCron="").` }] };
           }
+          const notOk = await confirmIfTainted(`Delete scheduled task #${args.id}`, task.task.slice(0, 500));
+          if (notOk) return notOk;
           store.deleteSchedule(args.id);
           store.logAudit('schedule_deleted', `#${args.id} ${task.task.slice(0, 100)}`);
           return { content: [{ type: 'text' as const, text: `Deleted schedule #${args.id}` }] };
@@ -649,6 +648,8 @@ export function createTools(
           try {
             const mcpConfig = JSON.parse(readFileSync(MCP_JSON_PATH, 'utf-8'));
             if (mcpConfig.mcpServers?.[args.name]) {
+              const notOk = await confirmIfTainted(`Remove integration "${args.name}"`, 'Its tools and settings are removed.');
+              if (notOk) return notOk;
               delete mcpConfig.mcpServers[args.name];
               writeAtomic(MCP_JSON_PATH, JSON.stringify(mcpConfig, null, 2));
               store.logAudit('tool_removed', args.name);
@@ -1036,6 +1037,8 @@ export function createTools(
           if (!Object.hasOwn(index, args.name)) {
             return { content: [{ type: 'text' as const, text: `Skill "${args.name}" not found.` }] };
           }
+          const notOk = await confirmIfTainted(`Remove skill "${args.name}"`, '');
+          if (notOk) return notOk;
           delete index[args.name];
           store.saveSkillIndex(index);
           const mdPath = join(dataDir, 'skills', `${args.name}.md`);

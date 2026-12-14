@@ -16,9 +16,9 @@ import { untrustedBlock } from './security.js';
 import type { SdkMcpToolDefinition } from '@anthropic-ai/claude-agent-sdk';
 import * as z from 'zod';
 import { execFile } from 'node:child_process';
-import { mkdirSync, openSync, readSync, closeSync, statSync, unlinkSync } from 'node:fs';
+import { mkdirSync, readFileSync, rmSync, statSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
-import { isSafeOutboundUrl } from './security.js';
+import { isSafeOutboundUrl, writeNewFile } from './security.js';
 import { getKv, logAudit, setKv } from './store.js';
 import { requestApproval } from './approvals.js';
 import type { RunState } from './types.js';
@@ -177,20 +177,25 @@ export function scrubValues(now = Date.now()): string[] {
 /** Screenshot of the page into data/tmp; only a real PNG under 10 MB leaves the container. */
 async function screenshot(dataDir: string): Promise<string> {
   const inside = `/tmp/shot-${Date.now()}.png`;
-  const dir = join(dataDir, 'tmp');
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const out = join(dir, `browser-${Date.now()}.png`);
+  // podman cp lands in a folder only the orchestrator can write (data/browser);
+  // the checked bytes then go to data/tmp without following planted links.
+  const staging = join(dataDir, 'browser');
+  mkdirSync(staging, { recursive: true, mode: 0o700 });
+  const copied = join(staging, `shot-${Date.now()}.png`);
   await ab(['screenshot', inside]);
-  await podman(['cp', `${CONTAINER}:${inside}`, out]);
-  const fd = openSync(out, 'r');
-  const magic = Buffer.alloc(8);
-  readSync(fd, magic, 0, 8, 0);
-  closeSync(fd);
-  if (!magic.equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])) || statSync(out).size > 10 * 1024 * 1024) {
-    unlinkSync(out);
-    throw new Error('not a PNG or too large');
+  try {
+    await podman(['cp', `${CONTAINER}:${inside}`, copied]);
+    if (statSync(copied).size > 10 * 1024 * 1024) throw new Error('too large');
+    const png = readFileSync(copied);
+    if (!png.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) throw new Error('not a PNG');
+    const dir = join(dataDir, 'tmp');
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const out = join(dir, `browser-${Date.now()}.png`);
+    writeNewFile(out, png);
+    return out;
+  } finally {
+    rmSync(copied, { force: true, recursive: true });
   }
-  return out;
 }
 
 export function browserTools(state: RunState, dataDir: string, ownerChatId = ''): Array<SdkMcpToolDefinition<any>> { // eslint-disable-line @typescript-eslint/no-explicit-any

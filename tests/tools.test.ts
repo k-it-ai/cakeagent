@@ -92,6 +92,18 @@ test('update_settings: tainted runs cannot change settings without the owner', a
   assert.deepEqual(loadSettings().allowedSenders, []);
 });
 
+test('delete_schedule: a tainted run cannot delete without the owner', async () => {
+  const store = await import('../src/store.js');
+  const id = store.addSchedule({ groupFolder: 'main', chatId: '1', task: 'Water the plants', scheduleType: 'cron', scheduleValue: '0 9 * * *',
+    contextMode: 'isolated', nextRun: new Date(Date.now() + 86_400_000).toISOString(), status: 'active', recurring: true, system: false, systemKey: null } as never);
+  const refused = await toolIn('delete_schedule', false, 'an incoming mail');
+  assert.match(await refused.call({ id }), /did not approve/);
+  assert.ok(store.getAllSchedules().some(t => t.id === id));
+  const plain = await toolIn('delete_schedule', false);
+  assert.match(await plain.call({ id }), /Deleted/);
+  assert.equal(plain.cards(), 0);
+});
+
 test('memory: group chats can neither read nor change the owner\'s memory', async () => {
   const { createTools } = await import('../src/tools.js');
   const { createRunState } = await import('../src/types.js');

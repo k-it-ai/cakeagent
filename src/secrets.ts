@@ -21,6 +21,7 @@ import * as z from 'zod';
 import { vaultDelete, vaultGet, vaultList, vaultSet } from './vault.js';
 import { getKv, logAudit, setKv } from './store.js';
 import type { RunState } from './types.js';
+import { ownerOkIfTainted } from './approvals.js';
 
 export const SECRET_NAME_RE = /^[a-z][a-z0-9_]{1,40}$/;
 const SECRET_PREFIX = 'secret.';
@@ -347,6 +348,7 @@ export function secretTools(state: RunState, chatId: string): Array<SdkMcpToolDe
       { name: z.string().max(200).describe('Key name, or "login:<site>"') },
       async (a) => {
         const blocked = mainOnly(); if (blocked) return blocked;
+        if (!await ownerOkIfTainted(state, `Delete stored ${a.name.startsWith('login:') ? 'login' : 'key'} "${a.name}"`, '')) return text('Not done: the owner did not approve.');
         let ok = false;
         if (a.name.startsWith('login:')) {
           const site = siteOf(a.name.slice(6));

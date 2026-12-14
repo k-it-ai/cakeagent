@@ -392,7 +392,9 @@ test('store: prune drops old usage totals and notification markers', () => {
   store.setKv('usage:session:broken', 'not json');
   store.setKv('budget:notified:1:warn', String(old));
   store.setKv('ratelimit:notified:five_hour:9:warn', String(Date.now()));
+  store.setKv('watch:cal:old@x:2020-01-01T10:00:00Z', String(old));
   store.pruneOldData(30);
+  assert.equal(store.getKv('watch:cal:old@x:2020-01-01T10:00:00Z'), null);
   assert.equal(store.getKv('usage:session:old'), null);
   assert.equal(store.getKv('usage:session:broken'), null);
   assert.ok(store.getKv('usage:session:new'));
