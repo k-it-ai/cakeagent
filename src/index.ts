@@ -39,7 +39,7 @@ import { buildIndex, migrateLegacyMemory } from './memory.js';
 import { initVault } from './vault.js';
 import { connectorTools } from './connectors/tools.js';
 import { receiptTools } from './receipts.js';
-import { taskTools, tasksView, handleTaskButton } from './tasks.js';
+import { taskTools, tasksView, handleTaskButton, initIdeas, handleIdeaButton } from './tasks.js';
 import { routineTools, routinesFor, routinePrompt, ROUTINE_MARK } from './routines.js';
 import { moneyTools, PRICE_MARK, PRICE_WATCH_TOOLS } from './money.js';
 import { memoryView, handleMemoryButton, activityText } from './activity.js';
@@ -311,6 +311,8 @@ initApprovals({
   edit: (messageId, text) => telegram.editMessage(config.telegramChatId, messageId, text),
 });
 
+initIdeas((text, buttons) => telegram.sendButtons(config.telegramChatId, text, buttons, { silent: true }));
+
 // Draft and invite cards: the owner's tap sends (no run waits for it).
 initDrafts({
   sendButtons: (text, buttons) => telegram.sendButtons(config.telegramChatId, text, buttons),
@@ -335,7 +337,7 @@ const SYSTEM_TASKS: Array<{
   {
     key: 'system:morning-checkin',
     settingsField: 'morningCheckinCron',
-    task: 'Morning brief. Check watch_digest (sinceHours 14), today\'s calendar (calendar_list, if available), list_schedules and task_list. For each of today\'s meetings with other people, run one search_mail (the person or the meeting title), read_mail the latest match if it looks relevant, and add at most one line of prep: what is open or was last agreed. Send one short, friendly message with: today\'s appointments (with that prep line), tasks due today or overdue, things the owner is waiting on that have gone quiet (offer to send a polite nudge), mail that needs attention, and any deadlines. Skip empty sections. Be concise.',
+    task: 'Morning brief. Check watch_digest (sinceHours 14), today\'s calendar (calendar_list, if available), list_schedules and task_list. For each of today\'s meetings with other people, run one search_mail (the person or the meeting title), read_mail the latest match if it looks relevant, and add at most one line of prep: what is open or was last agreed. Send one short, friendly message with: today\'s appointments (with that prep line), tasks due today or overdue, things the owner is waiting on that have gone quiet (offer to send a polite nudge), mail that needs attention, and any deadlines. Skip empty sections. Be concise. Then, only if you have something genuinely useful for today or the weekend (from memory, calendar gaps, open tasks), call offer_ideas with 1–3 concrete ideas.',
     contextMode: 'isolated',
   },
   {
@@ -357,7 +359,7 @@ const SYSTEM_TASKS: Array<{
 // turn the nightly maintenance run into an unrestricted shell session.
 const SYSTEM_TASK_ALLOWED_TOOLS: Record<string, string[]> = {
   'system:morning-checkin': ['mcp__cakeagent__send_message', 'mcp__cakeagent__list_schedules', 'mcp__cakeagent__read_memory', 'mcp__cakeagent__search_memory',
-    'mcp__cakeagent__watch_digest', 'mcp__cakeagent__calendar_list', 'mcp__cakeagent__task_list', 'mcp__cakeagent__search_mail', 'mcp__cakeagent__read_mail'],
+    'mcp__cakeagent__watch_digest', 'mcp__cakeagent__calendar_list', 'mcp__cakeagent__task_list', 'mcp__cakeagent__search_mail', 'mcp__cakeagent__read_mail', 'mcp__cakeagent__offer_ideas'],
   'system:evening-note': ['mcp__cakeagent__send_message', 'mcp__cakeagent__list_schedules', 'mcp__cakeagent__read_memory', 'mcp__cakeagent__search_memory',
     'mcp__cakeagent__watch_digest', 'mcp__cakeagent__calendar_list', 'mcp__cakeagent__list_receipts', 'mcp__cakeagent__task_list'],
   'system:dream': ['mcp__cakeagent__update_memory', 'mcp__cakeagent__read_memory', 'mcp__cakeagent__search_memory', 'mcp__cakeagent__rewrite_memory', 'mcp__cakeagent__send_message'],
@@ -1719,6 +1721,11 @@ async function handleUpdate(update: TelegramUpdate, lastProcessed: Map<string, n
       const r = await handleCardButton(cq.data);
       await telegram.answerCallback(cq.id, r.toast.slice(0, 190));
       await telegram.editMessage(cq.chatId, cq.messageId, r.text, r.buttons);
+      return;
+    }
+    if (cq.data.startsWith('id:')) {
+      const answer = handleIdeaButton(cq.data);
+      await telegram.answerCallback(cq.id, answer.slice(0, 190));
       return;
     }
     if (cq.data.startsWith('mm:')) {

@@ -9,7 +9,9 @@
 import { tool } from '@anthropic-ai/claude-agent-sdk';
 import type { SdkMcpToolDefinition } from '@anthropic-ai/claude-agent-sdk';
 import * as z from 'zod';
-import { getDb, logAudit } from './store.js';
+import { randomBytes } from 'node:crypto';
+import { getDb, getKv, setKv, logAudit, checkRateLimit } from './store.js';
+import type { Button } from './types.js';
 import type { RunState } from './types.js';
 
 export const TASK_KINDS = ['todo', 'waiting', 'promised'] as const;
@@ -153,6 +155,37 @@ export function handleTaskButton(data: string, now = new Date()): string {
   return t ? `#${id} moved to ${t.due}.` : 'Already closed.';
 }
 
+// --- Ideas (morning brief) -------------------------------------------------------
+// 1–3 suggestions with a ➕ button each; a tap puts it on the list.
+
+let ideaSender: ((text: string, buttons: Button[][]) => Promise<unknown>) | null = null;
+export function initIdeas(send: typeof ideaSender): void { ideaSender = send; }
+
+export interface Idea { title: string; why?: string; due?: string }
+
+export async function offerIdeas(ideas: Idea[]): Promise<string> {
+  if (!ideaSender) return 'Ideas need the Telegram chat.';
+  const list = ideas.slice(0, 3).map(i => ({ title: clean(i.title, 120), why: clean(i.why, 200), due: i.due && validDay(i.due) ? i.due : null }))
+    .filter((i): i is { title: string; why: string | null; due: string | null } => !!i.title);
+  if (!list.length) return 'No usable ideas.';
+  if (!checkRateLimit('ideas_card', 3, 86_400_000)) return 'Enough ideas for today (3 cards max).';
+  const id = randomBytes(4).toString('hex');
+  setKv(`ideas:${id}`, JSON.stringify(list));
+  const text = `💡 *Ideas*\n${list.map((i, n) => `${n + 1}. ${i.title}${i.why ? ` — ${i.why}` : ''}`).join('\n')}`;
+  await ideaSender(text, [list.map((_, n) => ({ text: `➕ ${n + 1} to my list`, data: `id:${id}:${n}` }))]);
+  return 'Shown with ➕ buttons.';
+}
+
+export function handleIdeaButton(data: string): string {
+  const m = /^id:([0-9a-f]{8}):([0-2])$/.exec(data);
+  const raw = m ? getKv(`ideas:${m[1]}`) : null;
+  if (!m || !raw) return 'This idea has expired.';
+  const idea = (JSON.parse(raw) as Array<{ title: string; due: string | null }>)[Number(m[2])];
+  if (!idea) return 'Unknown idea.';
+  const t = addTask({ kind: 'todo', title: idea.title, due: idea.due ?? undefined, source: 'idea' });
+  return typeof t === 'string' ? t : `On your list as #${t.id}.`;
+}
+
 // --- Agent tools ---------------------------------------------------------------------
 
 export function taskTools(state: RunState): Array<SdkMcpToolDefinition<any>> { // eslint-disable-line @typescript-eslint/no-explicit-any
@@ -175,6 +208,22 @@ export function taskTools(state: RunState): Array<SdkMcpToolDefinition<any>> { /
         const deny = mainOnly(); if (deny) return deny;
         const r = addTask(a);
         return text(typeof r === 'string' ? r : `Tracked: ${taskLine(r)}`);
+      },
+    ),
+    tool(
+      'offer_ideas',
+      'Suggest 1–3 concrete, useful ideas to the owner (morning brief, or when they ask what to do): each gets a ➕ button that puts it on their task list. ' +
+      'Good ideas fit their memory, calendar and open tasks ("Book the dentist — last check was a year ago", "Weekend: the market in the old town is on"). Skip if you have nothing good.',
+      {
+        ideas: z.array(z.object({
+          title: z.string().min(3).max(120),
+          why: z.string().max(200).optional(),
+          due: z.string().optional().describe('YYYY-MM-DD if it has a date'),
+        })).min(1).max(3),
+      },
+      async (a) => {
+        const deny = mainOnly(); if (deny) return deny;
+        return text(await offerIdeas(a.ideas));
       },
     ),
     tool(

@@ -92,3 +92,23 @@ test('tasks: invoice card has a ✅ Task button', () => {
   assert.equal(t?.title, 'Pay Stadtwerke (120.00 EUR)');
   assert.equal(t?.due, '2026-12-28');
 });
+
+test('ideas: card with ➕ buttons; a tap adds the task once', async () => {
+  const { initIdeas, offerIdeas, handleIdeaButton } = await import('../src/tasks.js');
+  const shown: Array<{ text: string; data: string[] }> = [];
+  initIdeas(async (text, buttons) => { shown.push({ text, data: buttons.flat().map(b => b.data) }); });
+  assert.equal(await offerIdeas([{ title: '  ' }]), 'No usable ideas.');
+  assert.equal(await offerIdeas([{ title: 'Book the dentist', why: 'last check a year ago' }, { title: 'Market in the old town', due: '2026-12-19' }]), 'Shown with ➕ buttons.');
+  assert.match(shown[0]!.text, /1\. Book the dentist — last check a year ago\n2\. Market in the old town/);
+  assert.equal(shown[0]!.data.length, 2);
+  const r = handleIdeaButton(shown[0]!.data[1]!);
+  assert.match(r, /On your list as #\d+/);
+  const t = listTasks().find(x => x.title === 'Market in the old town');
+  assert.equal(t?.due, '2026-12-19');
+  assert.match(handleIdeaButton(shown[0]!.data[1]!), /On your list as #\d+/, 'same task again, not a duplicate');
+  assert.equal(listTasks().filter(x => x.title === 'Market in the old town').length, 1);
+  assert.equal(handleIdeaButton('id:deadbeef:0'), 'This idea has expired.');
+  await offerIdeas([{ title: 'b' + 'x' }]); await offerIdeas([{ title: 'ccc' }]);
+  assert.match(await offerIdeas([{ title: 'ddd' }]), /Enough ideas/);
+  initIdeas(null);
+});
