@@ -3,6 +3,7 @@ import type { SdkMcpToolDefinition } from '@anthropic-ai/claude-agent-sdk';
 import * as z from 'zod';
 import { readFileSync, existsSync, mkdirSync, unlinkSync, statSync, lstatSync, chmodSync } from 'node:fs';
 import { lookup } from 'node:dns/promises';
+import { isIP, type LookupFunction } from 'node:net';
 import { randomBytes } from 'node:crypto';
 import { join, resolve } from 'node:path';
 import * as store from './store.js';
@@ -151,20 +152,15 @@ function parseTimestamp(value: string): Date | null {
 // Follow redirects manually and validate every hop. Checking only the initial
 // URL lets a public endpoint (or an attacker-controlled path) redirect the
 // agent to 127.0.0.1, RFC1918, or a cloud metadata service.
-// DNS rebinding protection: resolve once, then connect to pinned IP with
-// original hostname in Host header and TLS SNI. This eliminates the
-// check-to-fetch TOCTOU window where DNS could change between resolve and fetch.
+// DNS rebinding: each hop is resolved once, checked, and the connection goes
+// to exactly that address (TLS still verifies the original hostname).
 async function safeFetch(url: string, init: RequestInit = {}, maxRedirects = 5): Promise<Response> {
   let current = url;
   for (let hop = 0; hop <= maxRedirects; hop++) {
     const safe = isSafeOutboundUrl(current);
     if (!safe.ok) throw new Error(`Outbound URL denied: ${safe.reason}`);
 
-    const urlObj = new URL(current);
-    const host = urlObj.hostname.toLowerCase().replace(/\.$/, '');
-    const port = urlObj.port || '443';
-
-    // Resolve once and pin the IP for this fetch attempt.
+    const host = new URL(current).hostname.toLowerCase().replace(/\.$/, '');
     let addresses: Array<{ address: string }>;
     try {
       addresses = await lookup(host, { all: true, verbatim: true });
@@ -175,13 +171,7 @@ async function safeFetch(url: string, init: RequestInit = {}, maxRedirects = 5):
     if (publicAddrs.length === 0) {
       throw new Error(`Outbound URL denied: ${host} resolves to a private/reserved address`);
     }
-    const pinnedIp = publicAddrs[0].address;
-
-    // Create a fetch that connects to pinnedIp but validates cert for original host.
-    // Node's fetch doesn't support custom agents directly, so we use undici via the
-    // global agent override pattern. In Node 22+, fetch uses undici internally.
-    // We'll use the 'dispatcher' option (undici) if available, else fall back.
-    const res = await fetchWithPinnedIp(current, init, pinnedIp, host, port);
+    const res = await fetchPinned(current, init, publicAddrs[0]!.address);
 
     if ([301, 302, 303, 307, 308].includes(res.status)) {
       const location = res.headers.get('location');
@@ -194,42 +184,39 @@ async function safeFetch(url: string, init: RequestInit = {}, maxRedirects = 5):
   throw new Error('Too many redirects');
 }
 
-async function fetchWithPinnedIp(
-  url: string,
-  init: RequestInit,
-  pinnedIp: string,
-  originalHost: string,
-  port: string
-): Promise<Response> {
-  // Use undici's Agent with connect option to pin IP. The Agent is created per-request
-  // to avoid state leakage. In Node 22+, fetch accepts a 'dispatcher' option.
+/**
+ * An undici Agent whose sockets connect only to `ip`, whatever the hostname.
+ * undici passes the URL's hostname as `host` to net/tls.connect, so pinning
+ * has to happen in `lookup`, which those call to resolve it.
+ */
+export async function pinnedAgent(ip: string) {
   const { Agent } = await import('undici');
-  const agent = new Agent({
+  const family = isIP(ip);
+  if (!family) throw new Error('pinnedAgent needs an IP address');
+  return new Agent({
     connect: {
-      host: pinnedIp,
-      port: parseInt(port, 10),
+      lookup: ((_host: string, opts: { all?: boolean }, cb: (...args: unknown[]) => void) => {
+        if (opts?.all) cb(null, [{ address: ip, family }]);
+        else cb(null, ip, family);
+      }) as unknown as LookupFunction,
     },
-    keepAliveTimeout: 0, // No pooling — each fetch gets fresh connection to pinned IP
-    keepAliveMaxTimeout: 0,
+    keepAliveTimeout: 1,
+    keepAliveMaxTimeout: 1,
   });
+}
 
-  try {
-    // Inject Host header and ensure SNI uses original hostname.
-    const headers = new Headers(init.headers);
-    headers.set('Host', originalHost);
-
-    // dispatcher is an undici-specific fetch extension for custom agents
-    return fetch(url, {
-      ...init,
-      headers,
-      redirect: 'manual',
-      signal: AbortSignal.timeout(30_000),
-      // @ts-expect-error — dispatcher is undici-specific but works in Node 22+
-      dispatcher: agent,
-    });
-  } finally {
-    agent.close().catch(() => {}); // Best effort cleanup
-  }
+async function fetchPinned(url: string, init: RequestInit, ip: string): Promise<Response> {
+  const { fetch: undiciFetch } = await import('undici');
+  const agent = await pinnedAgent(ip);
+  const res = await undiciFetch(url, {
+    ...(init as object),
+    redirect: 'manual',
+    signal: AbortSignal.timeout(30_000),
+    dispatcher: agent,
+  });
+  // Close once the body has been read (or dropped); close() waits for it.
+  agent.close().catch(() => {});
+  return res as unknown as Response;
 }
 
 async function readLimitedText(res: Response, maxBytes = MAX_FETCH_BYTES): Promise<string> {

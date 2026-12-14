@@ -34,9 +34,10 @@ export function isPublicIpAddress(address: string): boolean {
   const lower = address.toLowerCase();
   // Loopback, unspecified, IPv4-mapped/compatible, ULA, link-local, and
   // multicast ranges. IPv6 literal URLs are already rejected separately.
-  if (lower === '::' || lower === '::1' || lower.startsWith('::')) return false;
+  // Anything in 0::/16 (also written out: 0:0:0:0:0:ffff:7f00:1).
+  if (lower.startsWith('::') || /^0{1,4}:/.test(lower)) return false;
   if (/^f[cd][0-9a-f]{2}:/.test(lower)) return false;
-  if (/^fe[89ab][0-9a-f]:/.test(lower)) return false;
+  if (/^fe[89a-f][0-9a-f]:/.test(lower)) return false; // link-local + old site-local
   if (/^ff[0-9a-f]{2}:/.test(lower)) return false;
   if (/^2001:db8:/.test(lower)) return false;
   // 6to4 and Teredo encode an IPv4 destination; they are not ordinary globally

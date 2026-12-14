@@ -479,6 +479,9 @@ test('ssrf: DNS result ranges are rejected', () => {
   assert.equal(isPublicIpAddress('8.8.8.8'), true);
   assert.equal(isPublicIpAddress('2606:4700:4700::1111'), true);
   assert.equal(isPublicIpAddress('not-an-ip'), false);
+  assert.equal(isPublicIpAddress('0:0:0:0:0:ffff:7f00:1'), false);
+  assert.equal(isPublicIpAddress('fec0::1'), false);
+  assert.equal(isPublicIpAddress('::ffff:127.0.0.1'), false);
 });
 
 test('ssrf: trailing-dot loopback and IPv6 literal URLs are rejected', () => {
@@ -576,4 +579,22 @@ test('mcp install: loader and path environment variables are rejected', () => {
   assert.equal(isSafeMcpEnvEntry('GITHUB_TOKEN', 'ghp_abcdefghijklmnopqrstuvwxyz'), true);
   assert.equal(isSafeMcpEnvEntry('bad-key', 'x'), false);
   assert.equal(isSafeMcpEnvEntry('OK', 'x'.repeat(4097)), false);
+});
+
+test('safeFetch pin: the socket goes to the checked address, not a fresh DNS answer', async () => {
+  const { createServer } = await import('node:http');
+  const { fetch: undiciFetch } = await import('undici');
+  const { pinnedAgent } = await import('../src/tools.js');
+  const srv = createServer((req, res) => res.end(`host=${req.headers.host}`)).listen(0, '127.0.0.1');
+  await new Promise(r => srv.once('listening', r));
+  const port = (srv.address() as { port: number }).port;
+  try {
+    // .invalid never resolves: the request only succeeds if the pinned IP is used.
+    const agent = await pinnedAgent('127.0.0.1');
+    const res = await undiciFetch(`http://pin-check.invalid:${port}/`, { dispatcher: agent });
+    assert.equal(await res.text(), `host=pin-check.invalid:${port}`);
+    await agent.close();
+  } finally {
+    srv.close();
+  }
 });

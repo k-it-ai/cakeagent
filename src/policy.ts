@@ -24,7 +24,9 @@ const READ_ONLY_VERB = /^(get|list|search|read|find|fetch|query|describe|show|lo
 export function taintSource(toolName: string): string | null {
   if (toolName === 'WebFetch' || toolName === 'WebSearch') return 'the web';
   if (toolName === 'mcp__cakeagent__web_fetch') return 'the web';
-  if (/^mcp__cakeagent__(read_mail|search_mail|list_mail|calendar_list|browse)/.test(toolName)) return 'mail, calendar or the browser';
+  if (toolName === 'mcp__cakeagent__search_mcp_registry') return 'the web';
+  if (/^mcp__cakeagent__(read_mail|search_mail|list_mail|save_mail_attachment|watch_digest|calendar_list|browse)$/.test(toolName)) return 'mail, calendar or the browser';
+  if (toolName === 'mcp__cakeagent__list_calls') return 'a phone call transcript';
   if (toolName.startsWith('mcp__') && !toolName.startsWith('mcp__cakeagent__')) return 'an external integration';
   return null;
 }
