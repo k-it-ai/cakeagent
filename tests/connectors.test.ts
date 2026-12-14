@@ -63,6 +63,16 @@ test('calendar: built events escape text and cannot inject properties', () => {
   assert.equal(back.SUMMARY.value, 'Dentist; bring card, 10€');
 });
 
+test('calendar: long ICS lines are folded at 75 octets without splitting characters, and unfold back', () => {
+  const title = 'Quartalsgespräch über Größenänderungen — ' + 'ü€'.repeat(40);
+  const ics = buildEventIcs({ summary: title, start: new Date('2026-12-14T12:00:00Z'), end: new Date('2026-12-14T13:00:00Z') });
+  const lines = ics.split('\r\n');
+  assert.ok(lines.every(l => Buffer.byteLength(l, 'utf-8') <= 75));
+  assert.ok(lines.some(l => l.startsWith(' ')), 'something was folded');
+  assert.ok(!ics.includes('\uFFFD'));
+  assert.equal(parseIcsEvents(ics)[0]!.SUMMARY!.value, title);
+});
+
 test('drive: remote paths cannot traverse or inject options', () => {
   assert.equal(safeRemotePath('/Documents/Taxes'), 'Documents/Taxes');
   assert.equal(safeRemotePath('a/../../etc'), null);

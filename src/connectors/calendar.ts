@@ -151,7 +151,20 @@ export function buildEventIcs(e: IcsEvent): string {
     for (const a of e.invite.attendees) lines.push(`ATTENDEE;ROLE=REQ-PARTICIPANT;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:${addr(a)}`);
   }
   lines.push('END:VEVENT', 'END:VCALENDAR');
-  return lines.join('\r\n') + '\r\n';
+  return lines.map(foldLine).join('\r\n') + '\r\n';
+}
+
+/** RFC 5545 §3.1: lines longer than 75 octets continue on the next line after a space (UTF-8 kept whole). */
+export function foldLine(line: string): string {
+  const parts: string[] = [];
+  let cur = '', size = 0;
+  for (const ch of line) {
+    const n = Buffer.byteLength(ch, 'utf-8');
+    if (size + n > (parts.length ? 74 : 75)) { parts.push(cur); cur = ''; size = 0; }
+    cur += ch; size += n;
+  }
+  parts.push(cur);
+  return parts.join('\r\n ');
 }
 
 /** Start/end of an event as epoch ms (TZID/floating times as local wall time). */

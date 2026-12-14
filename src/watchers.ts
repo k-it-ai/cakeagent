@@ -191,7 +191,7 @@ export class MailWatcher {
   }
 
   private async connect(): Promise<void> {
-    const client = newImapClient();
+    const client = newImapClient(undefined, true);
     client.on('error', err => log.warn({ context: 'watch-mail', err: (err as Error).message }, 'IMAP error'));
     await client.connect();
     await client.mailboxOpen('INBOX');

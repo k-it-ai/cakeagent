@@ -75,7 +75,8 @@ test('invite card: a slot tap sends a real invitation and adds the event', async
   assert.deepEqual(m.to, ['anna@example.com', 'bob@example.com']);
   assert.match(m.icalEvent!, /METHOD:REQUEST/);
   assert.match(m.icalEvent!, /ORGANIZER:mailto:me@example\.com/);
-  assert.match(m.icalEvent!, /ATTENDEE;ROLE=REQ-PARTICIPANT;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:bob@example\.com/);
+  // Long lines are folded (RFC 5545); clients unfold before reading.
+  assert.match(m.icalEvent!.replace(/\r\n /g, ''), /ATTENDEE;ROLE=REQ-PARTICIPANT;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:bob@example\.com/);
   assert.match(m.icalEvent!, /DTSTART:20261217T133000Z\r\nDTEND:20261217T141500Z/);
   const uid = /UID:(\S+)/.exec(m.icalEvent!)![1];
   assert.equal(events.at(-1)!.uid, uid, 'same event in the owner\'s calendar');

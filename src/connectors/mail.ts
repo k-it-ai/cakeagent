@@ -45,11 +45,13 @@ function cfg(): MailConfig {
   };
 }
 
-export function newImapClient(c: MailConfig = cfg()): ImapFlow {
+/** idleSoon: enter IDLE 1 s after a command instead of 15 s (the watcher, so new mail is pushed at once). */
+export function newImapClient(c: MailConfig = cfg(), idleSoon = false): ImapFlow {
   return new ImapFlow({
     host: c.imapHost, port: c.imapPort, secure: true,
     auth: { user: c.user, pass: c.pass },
     logger: false,
+    ...(idleSoon ? { autoIdleDelay: 1_000 } : {}),
   });
 }
 
@@ -275,7 +277,8 @@ function smtpTransport(c: MailConfig) {
     host: c.smtpHost, port: c.smtpPort, secure: c.smtpPort === 465,
     requireTLS: c.smtpPort !== 465,
     auth: { user: c.user, pass: c.pass },
-    connectionTimeout: 20_000,
+    // nodemailer waits up to 10 minutes on a silent server by default.
+    connectionTimeout: 20_000, greetingTimeout: 20_000, socketTimeout: 60_000,
   });
 }
 
