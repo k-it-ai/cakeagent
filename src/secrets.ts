@@ -81,6 +81,8 @@ interface PendingCapture {
   label: string;
   resolve: (saved: boolean) => void;
   timer: NodeJS.Timeout;
+  /** Hand-off mode: the answer goes to this callback (typed into a page), never stored. */
+  answer?: (value: string) => void;
 }
 
 const captures = new Map<string, PendingCapture>(); // chatId → pending
@@ -88,6 +90,7 @@ const captures = new Map<string, PendingCapture>(); // chatId → pending
 export interface CaptureNotifier {
   send(chatId: string, text: string): Promise<void>;
   deleteMessage(chatId: string, messageId: number): Promise<boolean>;
+  sendFile?(chatId: string, path: string, caption: string): Promise<void>;
 }
 let notifier: CaptureNotifier | null = null;
 export function initSecretCapture(n: CaptureNotifier | null): void { notifier = n; }
@@ -115,6 +118,29 @@ export async function requestSecret(chatId: string, name: string, label: string,
 }
 
 /**
+ * Hand-off: show the owner a screenshot and wait for their next message (a
+ * 2FA code, a CAPTCHA answer, "done"). The message is deleted from the chat,
+ * never stored and never shown to the model; only the caller gets it.
+ */
+export async function requestAnswer(chatId: string, prompt: string, photo: string | null, state?: RunState,
+  timeoutMs = CAPTURE_TIMEOUT_MS): Promise<string | null> {
+  if (!notifier) return null;
+  captures.get(chatId)?.resolve(false);
+  const started = Date.now();
+  const caption = `🙋 ${prompt}\nSend it as your next message — I delete it right away and it never goes to the AI. /cancel to stop.`;
+  if (photo && notifier.sendFile) await notifier.sendFile(chatId, photo, caption);
+  else await notifier.send(chatId, caption);
+  let value: string | null = null;
+  await new Promise<boolean>(resolve => {
+    const timer = setTimeout(() => { captures.delete(chatId); resolve(false); }, timeoutMs);
+    captures.set(chatId, { name: 'handoff', label: 'answer', resolve, timer, answer: v => { value = v; } });
+  });
+  if (state) state.approvalWaitMs += Date.now() - started;
+  logAudit('browser_handoff', value === null ? 'no answer' : 'answered');
+  return value;
+}
+
+/**
  * Called by the orchestrator for every incoming main-chat message before it
  * is stored. Returns true when the message was a captured secret (or /cancel)
  * and must not be processed further.
@@ -130,6 +156,16 @@ export async function interceptSecret(chatId: string, text: string | undefined, 
     return /^\/cancel(@\w+)?$/i.test(value);
   }
   if (telegramMessageId !== null) await notifier?.deleteMessage(chatId, telegramMessageId).catch(() => false);
+  if (p.answer) {
+    if (!value || value.length > 200) {
+      await notifier?.send(chatId, 'Please send it as one short text message, or /cancel.');
+      return true;
+    }
+    p.answer(value);
+    finish(chatId, p, true);
+    await notifier?.send(chatId, '✅ Got it — continuing. I deleted your message.');
+    return true;
+  }
   const problem = value ? plausibleSecret(value) : 'Please send it as a text message.';
   if (problem) {
     await notifier?.send(chatId, `${problem} Try again, or /cancel.`);

@@ -307,6 +307,7 @@ initApprovals({
 initSecretCapture({
   send: (chatId, text) => telegram.send(chatId, text),
   deleteMessage: (chatId, messageId) => telegram.deleteMessage(chatId, messageId),
+  sendFile: (chatId, path, caption) => telegram.sendFile(chatId, path, caption),
 });
 
 // --- System tasks + missed task recovery ---
@@ -1028,7 +1029,7 @@ function featureTools(state: RunState) {
     ...watchTools(state),
     ...(callsConfigured() ? callTools(state) : []),
     ...callSetupTools(state),
-    ...browserTools(state, config.dataDir),
+    ...browserTools(state, config.dataDir, config.telegramChatId),
     ...approvalTools(state),
     ...ruleTools(state),
     ...taskTools(state),

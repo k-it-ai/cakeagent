@@ -9,7 +9,7 @@ import { initVaultWithKey, vaultList } from '../src/vault.js';
 import {
   siteOf, urlMatchesSite, generatePassword, createLogin, getLogin, listLogins, scrubSecrets, allSecretValues,
   resolveSecretRef, getSecret, setSecret, configValue, plausibleSecret,
-  initSecretCapture, requestSecret, interceptSecret, captureActive, cancelAllCaptures,
+  initSecretCapture, requestSecret, requestAnswer, interceptSecret, captureActive, cancelAllCaptures,
 } from '../src/secrets.js';
 
 let tmp: string;
@@ -104,4 +104,29 @@ test('secrets: /cancel is swallowed; other commands end capture and still run', 
   cancelAllCaptures();
   assert.equal(await p, 'cancelled');
   assert.equal(getSecret('sip_password'), null);
+});
+
+test('secrets: hand-off answer is deleted, not stored, and only returned to the caller', async () => {
+  const sent: string[] = []; const deleted: number[] = []; const files: string[] = [];
+  initSecretCapture({
+    send: async (_c, t) => { sent.push(t); },
+    deleteMessage: async (_c, id) => { deleted.push(id); return true; },
+    sendFile: async (_c, path, caption) => { files.push(`${path}|${caption}`); },
+  });
+  const before = allSecretValues().length;
+  let p = requestAnswer('42', 'I need your help on *bank.de*: the SMS code', '/tmp/x.png');
+  await new Promise(r => setImmediate(r));
+  assert.match(files[0]!, /^\/tmp\/x\.png\|🙋 I need your help on \*bank\.de\*/);
+  assert.equal(await interceptSecret('42', '', 5), true, 'empty: asked again');
+  assert.equal(captureActive('42'), true);
+  assert.equal(await interceptSecret('42', '481 516', 6), true);
+  assert.equal(await p, '481 516');
+  assert.deepEqual(deleted, [5, 6]);
+  assert.equal(allSecretValues().length, before, 'nothing stored');
+  assert.ok(!sent.some(t => t.includes('481 516')));
+  p = requestAnswer('42', 'approve in your app', null);
+  await new Promise(r => setImmediate(r));
+  assert.equal(await interceptSecret('42', '/cancel', 7), true);
+  assert.equal(await p, null);
+  assert.equal(await requestAnswer('42', 'x', null, undefined, 20), null, 'timeout');
 });

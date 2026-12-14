@@ -23,3 +23,13 @@ test('browser: page content is marked untrusted and capped', () => {
   assert.match(t, /^\[UNTRUSTED WEB PAGE/);
   assert.ok(t.length < 21_000);
 });
+
+test('browser: hand-off answers are scrubbed from page output for 30 minutes', async () => {
+  const { rememberHandoff, scrubValues } = await import('../src/browser.js');
+  const { scrubSecrets } = await import('../src/secrets.js');
+  rememberHandoff('12', 0);
+  rememberHandoff('481516', 1000);
+  assert.ok(!scrubValues(1000).includes('12'), 'too short to scrub safely');
+  assert.equal(scrubSecrets('Your code 481516 was accepted', scrubValues(1000)), 'Your code [secret] was accepted');
+  assert.ok(!scrubValues(1000 + 31 * 60_000).includes('481516'), 'expires');
+});
