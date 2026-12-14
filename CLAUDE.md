@@ -129,7 +129,7 @@ npm test             # Run test suite (tsx)
 - `.env` permission check on startup (refuses to start if not 600; root-owned file read by systemd, agent falls back to process.env)
 - `unhandledRejection` handler with audit logging (secrets redacted)
 - Message cursors stored in SQLite `message_seq` (AUTOINCREMENT) and KV (`chat_cursor:<chatId>`); survives pruning
-- Group isolation: groups cannot read/write other groups' folders, cannot list groups, cannot change global settings/install tools/skills/register groups, cannot Bash, cannot subagent
+- Group isolation: groups cannot see or change the owner's memory (no [MEMORY] block, memory tools main-only, no extraction), cannot read/write other groups' folders, cannot list groups, cannot change global settings/install tools/skills/register groups, cannot Bash, cannot subagent
 - **Approvals**: place_call, drive_upload, any `sudo` Bash, mail_routine add, set_rule allow, install_tool, and non-read external MCP tools wait for a Telegram ✅/❌ card (10-min timeout → deny); wait time excluded from the run deadline
 - **Cards instead of waits**: send_mail → draft card (📤/✏️/🗑), propose_meeting → invite card (3 free slots, iMIP .ics). Stored in SQLite `cards`; the orchestrator sends exactly what was shown; a double tap sends once
 - **Approval rules** (`src/rules.ts`): KV `approval_rules`; tool rule beats integration rule; NEVER_ALLOW (pay/delete/send/share/permission… word parts) can't be allowed; own `cakeagent:` tools can only be blocked

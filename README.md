@@ -285,9 +285,14 @@ CakeAgent:  Installed. Available now.
 | `web_fetch` | Fetch HTTPS pages/APIs with SSRF protection |
 | `install_tool` / `remove_tool` / `list_tools` | Manage MCP servers |
 | `install_skill` / `remove_skill` / `list_skills` / `read_skill` | Manage skills.sh integrations |
-| `get_settings` / `update_settings` | Read or change settings (main only) |
-| `register_group` / `list_groups` | Manage Telegram group chats (main only) |
-| `update_memory` / `read_memory` / `rewrite_memory` | Topic memory |
+| `update_settings` | Change settings (main only) |
+| `register_group` | Let the agent answer in a Telegram group chat (main only) |
+| `update_memory` / `read_memory` / `rewrite_memory` | Topic memory (main chat only; group chats never see it) |
+| `search_messages` | Search past conversations |
+| `list_audit_events` | What was blocked, approved or installed (main only) |
+| `connect_mail` / `connect_calendar` / `connect_drive` | Connect mail, calendar and a cloud drive from the chat |
+| `setup_backup` / `restore_backup` | Encrypted backup to your drive; restore a snapshot |
+| `server_job` | Root jobs on a button: update, browser, privilege split, cloud tools |
 | `ask_owner` | Ask you a yes/no question with buttons and wait for the answer |
 | `task_add` / `task_list` / `task_done` / `task_update` / `offer_ideas` | Tasks and follow-ups; ideas with ➕ buttons |
 | `mail_routine` | Standing instructions for incoming (verified) mail |

@@ -1187,9 +1187,11 @@ async function processChat(chatId: string, groupFolder: string, lastProcessed: M
 
     // Sanitize on read as well as on write — protects against host-side edits
     // (user shell, backup restores) that could re-introduce injected content.
-    const memory = readMemoryForPrompt();
+    // The owner's memory is private: group chats neither see nor change it.
+    const memory = groupFolder === 'main' ? readMemoryForPrompt() : '';
     const skills = store.loadSkillSummaries();
-    const prompt = `[MEMORY]\n${memory || '(empty)'}\n[/MEMORY]${skills ? `\n[SKILLS]\n${skills}\n[/SKILLS]` : ''}${injectionWarning}\n\n${messagesXml}`;
+    const memoryBlock = groupFolder === 'main' ? `[MEMORY]\n${memory || '(empty)'}\n[/MEMORY]` : '';
+    const prompt = `${memoryBlock}${skills ? `\n[SKILLS]\n${skills}\n[/SKILLS]` : ''}${injectionWarning}\n\n${messagesXml}`;
 
     const sessionId = store.getSession(groupFolder) ?? undefined;
     run = makeRunContext(groupFolder, chatId);
@@ -1251,7 +1253,7 @@ async function processChat(chatId: string, groupFolder: string, lastProcessed: M
     // PreCompact signalled that the SDK discarded messages — extract facts from
     // what's left in the DB before the memory-extraction interval next fires,
     // so nothing useful is silently lost across a compaction boundary.
-    if (run.state.pendingMemoryExtraction) {
+    if (run.state.pendingMemoryExtraction && groupFolder === 'main') {
       const sig = run.state.pendingMemoryExtraction;
       run.state.pendingMemoryExtraction = undefined;
       if (currentSettings.memoryExtractionEnabled) {
@@ -1261,7 +1263,7 @@ async function processChat(chatId: string, groupFolder: string, lastProcessed: M
     }
 
     // Auto memory extraction — every N turns, extract new facts from conversation
-    if (currentSettings.memoryExtractionEnabled) {
+    if (currentSettings.memoryExtractionEnabled && groupFolder === 'main') {
       const turnCount = Number(store.getKv(`extraction:turns:${groupFolder}`) ?? '0') + 1;
       store.setKv(`extraction:turns:${groupFolder}`, String(turnCount));
 

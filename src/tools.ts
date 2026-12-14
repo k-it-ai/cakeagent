@@ -1049,6 +1049,8 @@ export function createTools(
           summary: z.string().max(120).optional().describe('One-line summary of the topic (required for a new topic)'),
         },
         async (args) => {
+          const denied = mainOnly('Memory');
+          if (denied) return denied;
           const r = memory.remember(dataDir, args.topic, args.content, args.summary);
           if (r.ok) store.logAudit('memory_updated', `${args.topic}: ${args.content.length} chars`);
           return { content: [{ type: 'text' as const, text: r.message }] };
@@ -1060,6 +1062,8 @@ export function createTools(
         'Read everything remembered under a topic. The [MEMORY] block only lists topics; read the topic before relying on its details.',
         { topic: z.string().min(1).max(40).describe('Topic slug from the [MEMORY] index') },
         async (args) => {
+          const denied = mainOnly('Memory');
+          if (denied) return denied;
           const text = memory.readTopic(dataDir, args.topic);
           return { content: [{ type: 'text' as const, text: text ?? `No topic "${args.topic}".` }] };
         },
@@ -1071,6 +1075,8 @@ export function createTools(
         'Use it before saying you do not know something about the owner.',
         { query: z.string().min(2).max(200) },
         async (args) => {
+          const denied = mainOnly('Memory');
+          if (denied) return denied;
           const hits = memory.searchMemory(dataDir, args.query);
           return { content: [{ type: 'text' as const, text: hits.length ? hits.join('\n') : `Nothing remembered about "${args.query}".` }] };
         },
@@ -1085,6 +1091,8 @@ export function createTools(
           summary: z.string().max(120).optional().describe('New one-line summary (keeps the old one if omitted)'),
         },
         async (args) => {
+          const denied = mainOnly('Memory');
+          if (denied) return denied;
           const r = memory.rewriteTopic(dataDir, args.topic, args.content, args.summary);
           if (r.ok) store.logAudit('memory_rewritten', `${args.topic}: ${args.content.length} chars`);
           return { content: [{ type: 'text' as const, text: r.message }] };

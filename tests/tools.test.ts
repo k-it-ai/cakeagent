@@ -91,3 +91,17 @@ test('update_settings: tainted runs cannot change settings without the owner', a
   const { loadSettings } = await import('../src/store.js');
   assert.deepEqual(loadSettings().allowedSenders, []);
 });
+
+test('memory: group chats can neither read nor change the owner\'s memory', async () => {
+  const { createTools } = await import('../src/tools.js');
+  const { createRunState } = await import('../src/types.js');
+  const state = createRunState();
+  state.currentGroupFolder = 'family';
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const tools = (createTools(state, dir, join(dir, 'groups')).instance as any)._registeredTools;
+  for (const [name, args] of [['read_memory', { topic: 'health' }], ['search_memory', { query: 'doctor' }],
+    ['update_memory', { topic: 'health', content: 'x' }], ['rewrite_memory', { topic: 'health', content: '' }]] as const) {
+    const out = (await tools[name].handler(args, {})).content[0].text as string;
+    assert.match(out, /only available in the main chat/, name);
+  }
+});
