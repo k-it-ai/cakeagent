@@ -132,3 +132,26 @@ test('invite card: details are shown literally too', async () => {
   const pre = /<pre>([\s\S]*)<\/pre>/.exec(markdownToHtml(cards.at(-1)!.text))![1]!;
   assert.match(pre, /Sync \[agenda\]\(https:\/\/evil\.example\) \(30 min\)\nWith: a@example\.com\n\n\*Bring\* the plan/);
 });
+
+test('cards keep their buttons: Edit twice, failed invite', async () => {
+  const id = await proposeMail({ ...mail, subject: 'Twice' });
+  await handleCardButton(`dr:${id}:e`);
+  const again = await handleCardButton(`dr:${id}:e`);
+  assert.deepEqual(again.buttons?.flat().map(b => b.data), [`dr:${id}:s`, `dr:${id}:e`, `dr:${id}:d`], 'Send is still there');
+  const slots = ['2026-12-15T10:00:00Z', '2026-12-16T14:00:00Z'];
+  const iv = (await proposeInvite({ to: ['bob@example.com'], title: 'Retry', minutes: 30, slots }))!;
+  failNext = true;
+  const fail = await handleCardButton(`iv:${iv}:0`);
+  assert.equal(fail.toast, 'Not sent');
+  assert.deepEqual(fail.buttons?.flat().map(b => b.data), [`iv:${iv}:0`, `iv:${iv}:1`, `iv:${iv}:x`], 'can pick again');
+  assert.equal((await handleCardButton(`iv:${iv}:1`)).toast, 'Invitation sent');
+});
+
+test('draft parts never split an emoji', async () => {
+  const body = 'a'.repeat(CARD_PART - 1) + '😀' + 'b'.repeat(10);
+  plain.length = 0;
+  await proposeMail({ ...mail, subject: 'Emoji', body });
+  const shown = plain.map(p => /```\n([\s\S]*)\n```/.exec(p)![1]).join('');
+  assert.equal(shown, body);
+  assert.ok(plain.every(p => !/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/.test(p)), 'no lone surrogate');
+});

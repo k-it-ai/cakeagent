@@ -77,3 +77,18 @@ test('price watch: remove deletes the daily check', () => {
   assert.equal(getScheduleById(w.scheduleId!), undefined);
   assert.ok(!removeWatch(w.id));
 });
+
+test('price watch: a daily check may only record its own watch', async () => {
+  const { moneyTools, PRICE_WATCH_TOOLS } = await import('../src/money.js');
+  const a = addWatch({ item: 'Lamp', url: 'https://shop.example.com/lamp' }, '42');
+  const b = addWatch({ item: 'Desk', url: 'https://shop.example.com/desk' }, '42');
+  assert.ok(typeof a !== 'string' && typeof b !== 'string');
+  const state = { currentGroupFolder: 'main', allowedTools: PRICE_WATCH_TOOLS, scheduleId: a.scheduleId! } as unknown as import('../src/types.js').RunState;
+  const t = moneyTools(state, '42').find(x => x.name === 'price_watch')!;
+  const call = async (args: Record<string, unknown>) => ((await t.handler(args as never, {})) as { content: Array<{ text: string }> }).content[0]!.text;
+  assert.match(await call({ op: 'remove', id: b.id }), /only record/);
+  assert.match(await call({ op: 'record', id: b.id, price: 1 }), /only record/);
+  assert.equal(getWatch(b.id)!.lastPrice, null, 'other watch untouched');
+  assert.match(await call({ op: 'record', id: a.id, price: 20 }), /first check/);
+  assert.ok(getWatch(b.id), 'still there');
+});

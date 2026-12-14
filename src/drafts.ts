@@ -70,7 +70,12 @@ export function mailHeader(m: OutgoingMail): string {
 export function bodyParts(m: OutgoingMail): string[] {
   if (mailHeader(m).length + m.body.length + 2 <= CARD_PART) return [];
   const parts: string[] = [];
-  for (let i = 0; i < m.body.length; i += CARD_PART) parts.push(m.body.slice(i, i + CARD_PART));
+  for (let i = 0; i < m.body.length;) {
+    let j = Math.min(i + CARD_PART, m.body.length);
+    if (j < m.body.length && /[\uD800-\uDBFF]/.test(m.body[j - 1]!)) j--; // keep emoji whole
+    parts.push(m.body.slice(i, j));
+    i = j;
+  }
   return parts;
 }
 
@@ -118,13 +123,16 @@ export function inviteCardText(p: Omit<InvitePayload, 'kind'>): string {
   return `📅 *Invite*\n${literal(details)}\nPick a time — I send the invitation and add it to your calendar:`;
 }
 
+const inviteButtons = (id: number, slots: string[]): Button[][] => [
+  ...slots.map((s, i) => [{ text: `🕐 ${slotLabel(new Date(s))}`, data: `iv:${id}:${i}` }]),
+  [{ text: '❌ Cancel', data: `iv:${id}:x` }],
+];
+
 export async function proposeInvite(p: Omit<InvitePayload, 'kind'>): Promise<number | null> {
   if (!deps) return null;
   const info = db().prepare('INSERT INTO cards (payload, created_at) VALUES (?, ?)').run(JSON.stringify({ kind: 'invite', ...p } satisfies InvitePayload), Date.now());
   const id = Number(info.lastInsertRowid);
-  const buttons: Button[][] = p.slots.map((s, i) => [{ text: `🕐 ${slotLabel(new Date(s))}`, data: `iv:${id}:${i}` }]);
-  buttons.push([{ text: '❌ Cancel', data: `iv:${id}:x` }]);
-  const messageId = await deps.sendButtons(inviteCardText(p), buttons);
+  const messageId = await deps.sendButtons(inviteCardText(p), inviteButtons(id, p.slots));
   db().prepare('UPDATE cards SET message_id = ? WHERE id = ?').run(messageId, id);
   logAudit('invite_card', `#${id} to=${p.to.join(',')}`);
   return id;
@@ -137,7 +145,7 @@ export async function handleCardButton(data: string): Promise<{ text: string; to
   const m = /^(dr|iv):(\d{1,9}):([sedx0-2])$/.exec(data);
   const c = m ? getCard(Number(m[2])) : null;
   if (!m || !c || !deps) return { text: 'This card is no longer open.', toast: 'No longer open' };
-  if (c.status !== 'open' && !(c.status === 'editing' && m[3] !== 'e')) {
+  if (c.status !== 'open' && c.status !== 'editing') {
     return { text: c.payload.kind === 'mail' ? mailCardText(c.payload.mail, `✉️ *${c.status[0]!.toUpperCase()}${c.status.slice(1)}*`) : `${inviteCardText(c.payload)}\n\n_(${c.status})_`, toast: `Already ${c.status}` };
   }
   if (c.payload.kind === 'mail' && m[1] === 'dr') {
@@ -164,8 +172,9 @@ export async function handleCardButton(data: string): Promise<{ text: string; to
     const p = c.payload;
     if (m[3] === 'x') { setStatus(c.id, 'cancelled'); return { text: `❌ No invite sent: ${p.title}`, toast: 'Cancelled' }; }
     const slot = p.slots[Number(m[3])];
-    if (!slot) return { text: inviteCardText(p), toast: 'Unknown slot' };
-    if (!checkRateLimit('tool:send_mail', 20, 60 * 60_000)) return { text: inviteCardText(p), toast: 'Limit: 20 mails per hour — try later' };
+    const buttons = inviteButtons(c.id, p.slots);
+    if (!slot) return { text: inviteCardText(p), toast: 'Unknown slot', buttons };
+    if (!checkRateLimit('tool:send_mail', 20, 60 * 60_000)) return { text: inviteCardText(p), toast: 'Limit: 20 mails per hour — try later', buttons };
     setStatus(c.id, 'sending');
     const start = new Date(slot), end = new Date(start.getTime() + p.minutes * 60_000);
     const uid = `${randomUUID()}@cakeagent`;
@@ -179,7 +188,7 @@ export async function handleCardButton(data: string): Promise<{ text: string; to
       });
     } catch (err) {
       setStatus(c.id, 'open');
-      return { text: `${inviteCardText(p)}\n\n⚠️ Not sent: ${(err as Error).message.slice(0, 150)}`, toast: 'Not sent' };
+      return { text: `${inviteCardText(p)}\n\n⚠️ Not sent: ${(err as Error).message.slice(0, 150)}`, toast: 'Not sent', buttons };
     }
     setStatus(c.id, 'sent');
     logAudit('mail_sent', `invite to=${p.to.join(',')} ${p.title.slice(0, 60)}`);

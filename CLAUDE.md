@@ -134,10 +134,10 @@ npm test             # Run test suite (tsx)
 - **Approval rules** (`src/rules.ts`): KV `approval_rules`; tool rule beats integration rule; NEVER_ALLOW (pay/delete/send/share/permission… word parts) can't be allowed; own `cakeagent:` tools can only be blocked
 - **MCP user**: with privsep, stdio MCP servers run as `cakeagent-mcp` (`sudo -n -u cakeagent-mcp --preserve-env=NAMES`), home `/var/lib/cakeagent-mcp` 0700, `.mcp.json` 0600
 - **Browser egress**: Chromium only through `container/egress-proxy.mjs` (net.BlockList; resolve once, connect to the checked IP); WebRTC non-proxied UDP off; image label `cakeagent.browser.version` — outdated images refused and rebuilt, weekly refresh
-- **Browser hand-off**: `browse handoff` — screenshot + real host (https only) to the owner; answer captured like a secret (deleted, never stored or shown), typed only if the page is still on that host, scrubbed from output for 30 min
+- **Browser hand-off**: `browse handoff` — screenshot + real host (https only) to the owner; answer captured like a secret (deleted, never stored or shown), typed only if the page is still https on that host, scrubbed from output for 30 min
 - **Mail routines**: fire only when the topmost Authentication-Results passes DMARC (or DKIM/SPF for the From domain); max 10/day each; the task starts tainted
-- **Constrained tasks**: `[PRICE WATCH]` tasks get only web_fetch/browse/price_watch; a result starting `[QUIET]` is not delivered; markers can only narrow a run
-- **Recordings**: ≥5 min audio in the main chat is transcribed in the background (one at a time) and handed over as a new `[Meeting recording` message that taints the run
+- **Constrained tasks**: `[PRICE WATCH]` tasks get only web_fetch/browse/price_watch (and may only record their own watch); a result starting `[QUIET]` is not delivered; markers can only narrow a run
+- **Recordings**: ≥5 min audio in the main chat is transcribed in the background (one at a time) and handed over as a new `[Meeting recording` message (transcript fenced as untrusted) that taints the run
 - **Documents**: python-docx/openpyxl/pypdf/reportlab from apt, python-pptx + typing-extensions hash-pinned (`--no-deps --require-hashes`) in root-owned `/opt/cakeagent-docs`
 - **Update DB snapshot**: `data/.pre-update` copied with the service stopped, restored on rollback
 - **Taint rule**: after a run reads outside content (web, mail, calendar, browser, external MCP), Bash beyond simple reads needs approval (`src/policy.ts`)

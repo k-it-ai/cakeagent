@@ -227,6 +227,11 @@ export function moneyTools(state: RunState, chatId: string): Array<SdkMcpToolDef
       },
       async (a) => {
         const deny = mainOnly(); if (deny) return deny;
+        // The daily check reads an untrusted page: it may only record its own watch.
+        if (state.allowedTools) {
+          const own = listWatches().find(w => w.scheduleId !== null && w.scheduleId === state.scheduleId);
+          if (a.op !== 'record' || !own || a.id !== own.id) return text('A price check can only record the price of its own watch. Reply exactly [QUIET].');
+        }
         if (a.op === 'list') {
           const ws = listWatches();
           return text(ws.length ? ws.map(w => `#${w.id} ${w.item}${w.target ? ` · target ${w.target}` : ''}${w.lastPrice !== null ? ` · now ${w.lastPrice}${w.currency ? ` ${w.currency}` : ''}` : ''} · ${w.url}`).join('\n') : 'No price watches.');

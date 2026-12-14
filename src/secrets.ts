@@ -101,7 +101,7 @@ export function captureActive(chatId: string): boolean { return captures.has(cha
 export async function requestSecret(chatId: string, name: string, label: string, hint: string, state?: RunState,
   timeoutMs = CAPTURE_TIMEOUT_MS): Promise<'saved' | 'cancelled' | 'timeout'> {
   if (!notifier) return 'cancelled';
-  captures.get(chatId)?.resolve(false);
+  supersede(chatId);
   const started = Date.now();
   await notifier.send(chatId,
     `🔑 *Send me your ${label}* as the next message.\n${hint ? hint + '\n' : ''}` +
@@ -109,7 +109,7 @@ export async function requestSecret(chatId: string, name: string, label: string,
     `/cancel to stop. Prefer a terminal? Run \`sudo bash /opt/cakeagent/setup.sh secret ${name}\` instead.`);
   let timedOut = false;
   const saved = await new Promise<boolean>(resolve => {
-    const timer = setTimeout(() => { timedOut = true; captures.delete(chatId); resolve(false); }, timeoutMs);
+    const timer = setTimeout(() => { timedOut = true; release(chatId, timer); resolve(false); }, timeoutMs);
     captures.set(chatId, { name, label, resolve, timer });
   });
   if (state) state.approvalWaitMs += Date.now() - started;
@@ -125,14 +125,14 @@ export async function requestSecret(chatId: string, name: string, label: string,
 export async function requestAnswer(chatId: string, prompt: string, photo: string | null, state?: RunState,
   timeoutMs = CAPTURE_TIMEOUT_MS): Promise<string | null> {
   if (!notifier) return null;
-  captures.get(chatId)?.resolve(false);
+  supersede(chatId);
   const started = Date.now();
   const caption = `🙋 ${prompt}\nSend it as your next message — I delete it right away and it never goes to the AI. /cancel to stop.`;
   if (photo && notifier.sendFile) await notifier.sendFile(chatId, photo, caption);
   else await notifier.send(chatId, caption);
   let value: string | null = null;
   await new Promise<boolean>(resolve => {
-    const timer = setTimeout(() => { captures.delete(chatId); resolve(false); }, timeoutMs);
+    const timer = setTimeout(() => { release(chatId, timer); resolve(false); }, timeoutMs);
     captures.set(chatId, { name: 'handoff', label: 'answer', resolve, timer, answer: v => { value = v; } });
   });
   if (state) state.approvalWaitMs += Date.now() - started;
@@ -181,6 +181,16 @@ export async function interceptSecret(chatId: string, text: string | undefined, 
   finish(chatId, p, true);
   await notifier?.send(chatId, `✅ ${p.label} stored encrypted. I deleted your message.`);
   return true;
+}
+
+/** A new capture ends the open one in this chat (its timer included). */
+function supersede(chatId: string): void {
+  const old = captures.get(chatId);
+  if (old) finish(chatId, old, false);
+}
+/** A timeout removes only its own capture, never a newer one. */
+function release(chatId: string, timer: NodeJS.Timeout): void {
+  if (captures.get(chatId)?.timer === timer) captures.delete(chatId);
 }
 
 function finish(chatId: string, p: PendingCapture, saved: boolean): void {

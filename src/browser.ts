@@ -326,7 +326,10 @@ export function browserTools(state: RunState, dataDir: string, ownerChatId = '')
             if (answer === null) return text('The owner did not answer (cancelled or 10 minutes passed). Tell them where you stopped.');
             if (!ref) return text('The owner says they are done. Snapshot to continue.');
             const now = (await ab(['get', 'url']).catch(() => '')).trim();
-            try { if (new URL(now).hostname !== host) return text(`Not typed: the page moved from ${host} to another site meanwhile.`); } catch { return text('Not typed: the page is gone.'); }
+            try {
+              const u = new URL(now);
+              if (u.protocol !== 'https:' || u.hostname !== host) return text(`Not typed: the page moved away from https://${host} meanwhile.`);
+            } catch { return text('Not typed: the page is gone.'); }
             rememberHandoff(answer);
             try { await ab(['fill', ref, answer]); } catch (err) {
               return text(`Browser error: ${scrubSecrets((err as Error).message, [answer])}`);

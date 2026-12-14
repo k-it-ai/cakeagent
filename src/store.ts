@@ -468,6 +468,13 @@ export function listAuditEvents(opts: { event?: string; since?: string; limit?: 
   return db.prepare(sql).all(...vals, limit) as Array<{ id: number; event: string; detail: string | null; created_at: string }>;
 }
 
+/** How often each audit event happened since a time (no row limit). */
+export function countAuditEvents(since: string): Map<string, number> {
+  const rows = db.prepare(`SELECT event, COUNT(*) AS n FROM audit_log WHERE created_at > ? GROUP BY event`)
+    .all(toSqlTimestamp(since)) as Array<{ event: string; n: number }>;
+  return new Map(rows.map(r => [r.event, r.n]));
+}
+
 // --- Settings ---
 
 export function loadSettings(): CakeSettings {
@@ -527,6 +534,9 @@ export function pruneOldData(retentionDays = 30): void {
   // Keep the sequence table bounded. sqlite_sequence retains the high-water
   // mark, so pruning old rows cannot make ids get reused.
   db.prepare(`DELETE FROM message_seq WHERE id < (SELECT COALESCE(MAX(id), 0) - 1000 FROM message_seq)`).run();
+  // Short-lived KV entries: answered invoice prompts, past days' routine counters.
+  db.prepare(`DELETE FROM kv WHERE key LIKE 'inv:%' AND value = ''`).run();
+  db.prepare(`DELETE FROM kv WHERE key LIKE 'routine:%' AND substr(key, -10) < date('now', '-2 days')`).run();
 }
 
 export function countActiveSchedules(): number {

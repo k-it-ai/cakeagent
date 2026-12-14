@@ -44,3 +44,8 @@ test('/activity: plain-word counts, blocked steps, upcoming schedules', () => {
   assert.ok(!t.includes('vault'), 'internal events stay out');
   assert.match(t, /\*Coming up\*\n• .+ — #3 \(/);
 });
+
+test('/activity counts every event of the day, not just the newest 500', () => {
+  for (let i = 0; i < 700; i++) logAudit('web_fetch', `https://example.com/${i}`);
+  assert.match(activityText(), /• 70\d web pages read/);
+});

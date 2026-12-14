@@ -130,3 +130,16 @@ test('secrets: hand-off answer is deleted, not stored, and only returned to the 
   assert.equal(await p, null);
   assert.equal(await requestAnswer('42', 'x', null, undefined, 20), null, 'timeout');
 });
+
+test('secrets: a new capture ends the old one; the old timeout cannot drop the new one', async () => {
+  fakeChat();
+  const first = requestAnswer('42', 'first', null, undefined, 30);
+  await new Promise(r => setImmediate(r));
+  const second = requestSecret('42', 'sip_password', 'SIP password', '');
+  await new Promise(r => setImmediate(r));
+  assert.equal(await first, null, 'the first capture ended at once');
+  await new Promise(r => setTimeout(r, 60));
+  assert.equal(captureActive('42'), true, 'still capturing after the first timeout passed');
+  assert.equal(await interceptSecret('42', 'pw_0123456789', 9), true, 'the secret is still intercepted');
+  assert.equal(await second, 'saved');
+});

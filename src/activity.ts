@@ -4,7 +4,7 @@
 // log and the schedule table.
 
 import { listTopics, readTopic, rewriteTopic, TOPIC_RE } from './memory.js';
-import { listAuditEvents, getAllSchedules } from './store.js';
+import { countAuditEvents, getAllSchedules } from './store.js';
 import { cronToHuman } from './cron.js';
 import type { Button } from './types.js';
 
@@ -79,14 +79,13 @@ function startOfDay(now: Date): string {
 }
 
 export function activityText(now = new Date()): string {
-  const events = listAuditEvents({ since: startOfDay(now), limit: 500 });
   const counts = new Map<string, number>();
   let protectedN = 0;
   let errors = 0;
-  for (const e of events) {
-    if (PROTECTED.test(e.event)) protectedN++;
-    else if (/_error$/.test(e.event)) errors++;
-    else if (LABELS[e.event]) counts.set(e.event, (counts.get(e.event) ?? 0) + 1);
+  for (const [event, n] of countAuditEvents(startOfDay(now))) {
+    if (PROTECTED.test(event)) protectedN += n;
+    else if (/_error$/.test(event)) errors += n;
+    else if (LABELS[event]) counts.set(event, n);
   }
   const done = [...counts].sort((a, b) => b[1] - a[1]).map(([ev, n]) => `• ${n} ${LABELS[ev]![n === 1 ? 0 : 1]}`);
   const parts = [`*Today*\n${done.length ? done.join('\n') : '• nothing yet'}`];

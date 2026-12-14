@@ -345,6 +345,8 @@ export interface RunState {
   tainted?: string;
   // Lane the run belongs to, for approval cards ("background task wants…").
   label?: string;
+  // The scheduled task this run executes, if any.
+  scheduleId?: number;
 }
 
 export function createRunState(): RunState {

@@ -162,6 +162,8 @@ let ideaSender: ((text: string, buttons: Button[][]) => Promise<unknown>) | null
 export function initIdeas(send: typeof ideaSender): void { ideaSender = send; }
 
 export interface Idea { title: string; why?: string; due?: string }
+type IdeaCard = [id: string, ideas: Array<{ title: string; due: string | null }>];
+const ideaCards = (): IdeaCard[] => JSON.parse(getKv('ideas') ?? '[]') as IdeaCard[];
 
 export async function offerIdeas(ideas: Idea[]): Promise<string> {
   if (!ideaSender) return 'Ideas need the Telegram chat.';
@@ -170,7 +172,8 @@ export async function offerIdeas(ideas: Idea[]): Promise<string> {
   if (!list.length) return 'No usable ideas.';
   if (!checkRateLimit('ideas_card', 3, 86_400_000)) return 'Enough ideas for today (3 cards max).';
   const id = randomBytes(4).toString('hex');
-  setKv(`ideas:${id}`, JSON.stringify(list));
+  // One KV entry holds the last 10 cards, so old cards expire on their own.
+  setKv('ideas', JSON.stringify([...ideaCards().slice(-9), [id, list]]));
   const text = `💡 *Ideas*\n${list.map((i, n) => `${n + 1}. ${i.title}${i.why ? ` — ${i.why}` : ''}`).join('\n')}`;
   await ideaSender(text, [list.map((_, n) => ({ text: `➕ ${n + 1} to my list`, data: `id:${id}:${n}` }))]);
   return 'Shown with ➕ buttons.';
@@ -178,9 +181,9 @@ export async function offerIdeas(ideas: Idea[]): Promise<string> {
 
 export function handleIdeaButton(data: string): string {
   const m = /^id:([0-9a-f]{8}):([0-2])$/.exec(data);
-  const raw = m ? getKv(`ideas:${m[1]}`) : null;
-  if (!m || !raw) return 'This idea has expired.';
-  const idea = (JSON.parse(raw) as Array<{ title: string; due: string | null }>)[Number(m[2])];
+  const card = m ? ideaCards().find(([k]) => k === m[1])?.[1] : undefined;
+  if (!m || !card) return 'This idea has expired.';
+  const idea = card[Number(m[2])];
   if (!idea) return 'Unknown idea.';
   const t = addTask({ kind: 'todo', title: idea.title, due: idea.due ?? undefined, source: 'idea' });
   return typeof t === 'string' ? t : `On your list as #${t.id}.`;

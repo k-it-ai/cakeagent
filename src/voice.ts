@@ -65,7 +65,7 @@ export async function transcribeAudio(
 
   try {
     writeFileSync(oggFile, audio, { mode: 0o600, flag: 'wx' });
-    await execAsync('ffmpeg', ['-i', oggFile, '-ar', '16000', '-ac', '1', '-f', 'wav', '-y', wavFile], opts.long ? 10 * 60_000 : 60_000);
+    await execAsync('ffmpeg', ['-loglevel', 'error', '-i', oggFile, '-ar', '16000', '-ac', '1', '-f', 'wav', '-y', wavFile], opts.long ? 10 * 60_000 : 60_000);
 
     const modelName = /^[a-z0-9-]{1,32}$/.test(settings.voiceSttModel) ? settings.voiceSttModel : 'base';
     const modelPath = join(DATA_DIR || resolve('data'), 'models', `ggml-${modelName}.bin`);
