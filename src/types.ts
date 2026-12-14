@@ -227,18 +227,8 @@ export function sanitizeMemory(content: string): string {
   ).join('\n');
 }
 
-// Redact known API-key prefixes from arbitrary strings before writing to
-// audit_log / stdout. Conservative: only replace the secret span, not the
-// surrounding context, so the log stays diagnostic.
-const SECRET_SUBSTRING_RE = /(sk-ant-[a-zA-Z0-9_-]{20,}|sk-[a-zA-Z0-9_-]{20,}|ghp_[a-zA-Z0-9_-]{20,}|gho_[a-zA-Z0-9_-]{20,}|glpat-[a-zA-Z0-9_-]{20,}|xox[bpoas]-[a-zA-Z0-9_-]{20,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,}|ya29\.[0-9A-Za-z_-]{20,})/g;
-const KV_SECRET_RE = /(api[_-]?key|token|secret|password|authorization|bearer)(\s*[=:]\s*)(\S{16,})/ig;
-
-export function redactSecrets(s: string): string {
-  if (!s) return s;
-  return s
-    .replace(SECRET_SUBSTRING_RE, '[REDACTED]')
-    .replace(KV_SECRET_RE, (_m, k, sep) => `${k}${sep}[REDACTED]`);
-}
+// Secret redaction lives in the logger (no imports there); re-exported for callers.
+export { redactSecrets } from './logger.js';
 
 export const VALID_THINKING_LEVELS = new Set(['off', 'low', 'medium', 'high']);
 export const VALID_TTS_VOICE_RE = /^[a-z]{2,3}-[A-Z]{2,4}-\w+Neural$/;

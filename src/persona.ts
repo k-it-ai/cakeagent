@@ -10,8 +10,7 @@ import { tool } from '@anthropic-ai/claude-agent-sdk';
 import type { SdkMcpToolDefinition } from '@anthropic-ai/claude-agent-sdk';
 import * as z from 'zod';
 import { execFile } from 'node:child_process';
-import { mkdirSync } from 'node:fs';
-import { writeNewFile } from './security.js';
+import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
 import { loadSettings, saveSettings, logAudit } from './store.js';
@@ -46,6 +45,8 @@ export interface PersonaDeps {
 }
 
 // Drafts waiting for the owner's pick (av:<id>:<n>). Kept for an hour.
+// Rendered in data/persona: private to the orchestrator, so nothing can swap
+// a file under rsvg-convert's output path.
 const drafts = new Map<string, { pngs: string[]; expires: number; setPhoto: (png: string) => Promise<void> }>();
 
 /** Button press on an avatar draft. Returns the answer for the owner. */
@@ -58,6 +59,7 @@ export async function pickAvatar(data: string): Promise<string> {
   try {
     await d.setPhoto(png);
     drafts.delete(m![1]!);
+    for (const p of d.pngs) rmSync(p, { force: true });
     logAudit('persona_avatar', png);
     return `Draft ${Number(m![2]) + 1} is my profile photo now.`;
   } catch (err) {
@@ -108,23 +110,25 @@ export function personaTools(state: RunState, dataDir: string, deps: PersonaDeps
             const problem = checkSvg(svg);
             if (problem) return text(`Draft ${i + 1} rejected: ${problem} ${done.join('; ')}`);
           }
-          const dir = join(dataDir, 'tmp');
+          const dir = join(dataDir, 'persona');
           mkdirSync(dir, { recursive: true, mode: 0o700 });
+          for (const [k, v] of drafts) if (v.expires < Date.now()) { drafts.delete(k); for (const p of v.pngs) rmSync(p, { force: true }); }
           const id = randomBytes(4).toString('hex');
           const pngs: string[] = [];
           for (const [i, svg] of a.avatarSvgs.entries()) {
             const svgPath = join(dir, `avatar-${id}-${i}.svg`);
             const pngPath = svgPath.replace(/\.svg$/, '.png');
-            writeNewFile(svgPath, svg);
+            writeFileSync(svgPath, svg, { mode: 0o600 });
             try {
               await rsvg(svgPath, pngPath);
             } catch (err) {
               return text(`Could not render draft ${i + 1} (${(err as Error).message}). Is librsvg2-bin installed? ${done.join('; ')}`);
+            } finally {
+              rmSync(svgPath, { force: true });
             }
             pngs.push(pngPath);
             await deps.sendPhoto(pngPath, `Draft ${i + 1}`).catch(() => {});
           }
-          for (const [k, v] of drafts) if (v.expires < Date.now()) drafts.delete(k);
           drafts.set(id, { pngs, expires: Date.now() + 3600_000, setPhoto: deps.setPhoto });
           await deps.sendButtons('Which one should be my face?', [pngs.map((_, i) => ({ text: `Use ${i + 1}`, data: `av:${id}:${i}` }))]);
           done.push(`${pngs.length} avatar draft(s) shown; the owner picks one with the buttons (do not ask again)`);

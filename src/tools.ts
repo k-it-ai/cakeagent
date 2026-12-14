@@ -1101,6 +1101,8 @@ export function createTools(
         async (args) => {
           const denied = mainOnly('Memory');
           if (denied) return denied;
+          const notOk = await confirmIfTainted(`${args.content.trim() ? 'Rewrite' : 'Forget'} memory topic "${args.topic}"`, args.content.slice(0, 1500));
+          if (notOk) return notOk;
           const r = memory.rewriteTopic(dataDir, args.topic, args.content, args.summary);
           if (r.ok) store.logAudit('memory_rewritten', `${args.topic}: ${args.content.length} chars`);
           return { content: [{ type: 'text' as const, text: r.message }] };

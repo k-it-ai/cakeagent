@@ -1,8 +1,7 @@
 import { execFile } from 'node:child_process';
-import { writeFileSync, readFileSync, unlinkSync, existsSync } from 'node:fs';
+import { writeFileSync, readFileSync, existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
-import { randomBytes } from 'node:crypto';
 import type { CakeSettings } from './types.js';
 import { DEFAULT_SETTINGS } from './types.js';
 import { log } from './logger.js';
@@ -22,8 +21,9 @@ export function initVoice(dataDir: string): void {
   DATA_DIR = dataDir;
 }
 
-function tmpPath(ext: string): string {
-  return join(tmpdir(), `cakeagent_${randomBytes(6).toString('hex')}.${ext}`);
+/** A private (0700) folder per job: no other user can plant files in it. */
+function tmpDir(): string {
+  return mkdtempSync(join(tmpdir(), 'cakeagent-voice-'));
 }
 
 function execAsync(cmd: string, args: string[], timeout = 60_000): Promise<string> {
@@ -59,9 +59,9 @@ export async function transcribeAudio(
   settings: CakeSettings,
   opts: { long?: boolean } = {},
 ): Promise<string | null> {
-  const oggFile = tmpPath('ogg');
-  const wavFile = tmpPath('wav');
-  let jsonFile: string | null = null;
+  const dir = tmpDir();
+  const oggFile = join(dir, 'in.ogg');
+  const wavFile = join(dir, 'in.wav');
 
   try {
     writeFileSync(oggFile, audio, { mode: 0o600, flag: 'wx' });
@@ -74,12 +74,12 @@ export async function transcribeAudio(
       return null;
     }
 
-    const outPrefix = wavFile.replace(/\.[^.]+$/, '');
+    const outPrefix = join(dir, 'out');
     // A meeting recording may take a while on a small server (base model,
     // roughly 5–20× faster than real time on CPU).
     await execAsync(WHISPER_LOCAL, ['-m', modelPath, '-f', wavFile, '-oj', '-of', outPrefix, '-np'], opts.long ? 90 * 60_000 : 120_000);
 
-    jsonFile = outPrefix + '.json';
+    const jsonFile = outPrefix + '.json';
     if (existsSync(jsonFile)) {
       const text = transcriptText(JSON.parse(readFileSync(jsonFile, 'utf-8')), opts.long);
       return text || null;
@@ -89,9 +89,7 @@ export async function transcribeAudio(
     log.error({ context: 'voice', err: (err as Error).message }, 'STT failed');
     return null;
   } finally {
-    for (const f of [oggFile, wavFile, ...(jsonFile ? [jsonFile] : [])]) {
-      try { unlinkSync(f); } catch { /* ignore */ }
-    }
+    rmSync(dir, { recursive: true, force: true });
   }
 }
 
@@ -99,14 +97,16 @@ export async function synthesizeSpeech(
   text: string,
   settings: CakeSettings,
 ): Promise<Buffer | null> {
-  const mp3File = tmpPath('mp3');
-  const oggFile = tmpPath('ogg');
+  const dir = tmpDir();
+  const mp3File = join(dir, 'out.mp3');
+  const oggFile = join(dir, 'out.ogg');
 
   try {
     const voice = settings.voiceTtsVoice || 'en-US-AriaNeural';
     const spoken = text.trim().slice(0, 4000);
     if (!spoken) return null;
-    await execAsync(edgeTtsPath(), ['--voice', voice, '--text', spoken, '--write-media', mp3File]);
+    // --text=… so a reply that starts with "-" is not read as an option.
+    await execAsync(edgeTtsPath(), [`--voice=${voice}`, `--text=${spoken}`, '--write-media', mp3File]);
 
     if (!existsSync(mp3File)) {
       log.warn({ context: 'voice' }, 'edge-tts produced no output');
@@ -123,9 +123,7 @@ export async function synthesizeSpeech(
     log.error({ context: 'voice', err: (err as Error).message }, 'TTS failed');
     return null;
   } finally {
-    for (const f of [mp3File, oggFile]) {
-      try { unlinkSync(f); } catch { /* ignore */ }
-    }
+    rmSync(dir, { recursive: true, force: true });
   }
 }
 

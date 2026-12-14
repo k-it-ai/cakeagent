@@ -510,6 +510,7 @@ export function pruneOldData(retentionDays = 30): void {
   if (has('cards')) db.prepare(`DELETE FROM cards WHERE created_at < ?`).run(Date.now() - 90 * 86_400_000);
   // Notified mail (subjects and summaries) behind the digest and the 👍/👎 buttons.
   if (has('watch_items')) db.prepare(`DELETE FROM watch_items WHERE created_at < ?`).run(Date.now() - 90 * 86_400_000);
+  if (has('tasks')) db.prepare(`DELETE FROM tasks WHERE status = 'done' AND done_at < ?`).run(Date.now() - 90 * 86_400_000);
 }
 
 export function countActiveSchedules(): number {

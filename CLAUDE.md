@@ -23,7 +23,7 @@ src/tools.ts        — In-process MCP server: core tools (schedule/skills/MCP/m
 src/cron.ts         — 5-field cron parser + @nicknames + cronToHuman()
 src/hooks.ts        — Security hooks: 9 PreToolUse matcher groups + SubagentStart + PreCompact; Bash disabled in groups
 src/store.ts        — SQLite CRUD (messages, schedules, groups, sessions, audit, skills); monotonic message_seq
-src/voice.ts        — STT (whisper-cli) + TTS (edge-tts); temp files O_NOFOLLOW
+src/voice.ts        — STT (whisper-cli) + TTS (edge-tts); temp files in a private 0700 folder per job
 src/types.ts        — Shared types + validation constants
 src/security.ts     — URL/IP validation, canonicalPath, safeFetch helpers
 src/scheduler.ts    — Extracted advanceScheduledTask for recurring/interval/cron
@@ -141,7 +141,7 @@ npm test             # Run test suite (tsx)
 - **Recordings**: ≥5 min audio in the main chat is transcribed in the background (one at a time) and handed over as a new `[Meeting recording` message (transcript fenced as untrusted) that taints the run
 - **Documents**: python-docx/openpyxl/pypdf/reportlab from apt, python-pptx + typing-extensions hash-pinned (`--no-deps --require-hashes`) in root-owned `/opt/cakeagent-docs`
 - **Update DB snapshot**: `data/.pre-update` copied with the service stopped, restored on rollback
-- **Taint rule**: after a run reads outside content (web, mail, calendar, browser, call results, external MCP), Bash beyond simple reads needs approval (`src/policy.ts`); so do schedule_task, task text edits, update_settings, register_group and install_skill (they would outlive the run)
+- **Taint rule**: after a run reads outside content (web, mail, calendar, browser, call results, external MCP), Bash beyond simple reads needs approval (`src/policy.ts`); so does anything that would outlive the run (`ownerOkIfTainted` in approvals.ts): schedule_task and its text edits, update_settings, register_group, install_skill, price watches, call setup, mail rules, and every deletion (schedules, integrations, skills, keys, vault entries, receipts, routines, memory rewrites)
 - **Untrusted fences**: all outside content goes through `untrustedBlock()` (security.ts), which defuses `[/UNTRUSTED` markers inside the body
 - **Mail triage** is a tool-less run on the fast model; output clamped to known uids/labels
 - **Document scan**: constrained run, `Read` only (or no tools for PDF text), fast model then strong; output parsed and sanitised field by field (`parseExtraction`); document text fenced as data

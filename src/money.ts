@@ -16,6 +16,7 @@ import type { Receipt } from './receipts.js';
 import { isSafeOutboundUrl, untrustedBlock } from './security.js';
 import { parseCronExpression, computeNextCronRun } from './cron.js';
 import type { RunState } from './types.js';
+import { ownerOkIfTainted } from './approvals.js';
 
 // --- Subscription audit ------------------------------------------------------------
 
@@ -235,6 +236,10 @@ export function moneyTools(state: RunState, chatId: string): Array<SdkMcpToolDef
         if (a.op === 'list') {
           const ws = listWatches();
           return text(ws.length ? ws.map(w => `#${w.id} ${w.item}${w.target ? ` · target ${w.target}` : ''}${w.lastPrice !== null ? ` · now ${w.lastPrice}${w.currency ? ` ${w.currency}` : ''}` : ''} · ${w.url}`).join('\n') : 'No price watches.');
+        }
+        if ((a.op === 'add' || a.op === 'remove') &&
+          !await ownerOkIfTainted(state, a.op === 'add' ? `Watch the price of ${a.item ?? '?'}` : `Stop price watch #${a.id ?? '?'}`, a.url ?? '')) {
+          return text('Not done: the owner did not approve.');
         }
         if (a.op === 'remove') return text(a.id && removeWatch(a.id) ? `Stopped watching #${a.id}.` : 'No watch with that id.');
         if (a.op === 'record') {

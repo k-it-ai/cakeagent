@@ -15,7 +15,7 @@ import { tool } from '@anthropic-ai/claude-agent-sdk';
 import type { SdkMcpToolDefinition } from '@anthropic-ai/claude-agent-sdk';
 import * as z from 'zod';
 import { getDb, getKv, setKv, logAudit } from './store.js';
-import { requestApproval } from './approvals.js';
+import { ownerOkIfTainted, requestApproval } from './approvals.js';
 import { untrustedBlock } from './security.js';
 import type { RunState } from './types.js';
 
@@ -159,7 +159,12 @@ export function routineTools(state: RunState): Array<SdkMcpToolDefinition<any>> 
           const rs = listRoutines();
           return text(rs.length ? rs.map(r => `#${r.id} ${r.sender}${r.subject ? ` · subject contains "${r.subject}"` : ''} → ${r.action}`).join('\n') : 'No mail routines.');
         }
-        if (a.op === 'remove') return text(a.id && removeRoutine(a.id) ? `Removed routine #${a.id}.` : 'No routine with that id.');
+        if (a.op === 'remove') {
+          if (!a.id || !listRoutines().some(r => r.id === a.id)) return text('No routine with that id.');
+          if (!await ownerOkIfTainted(state, `Remove mail routine #${a.id}`, '')) return text('Not done: the owner did not approve.');
+          removeRoutine(a.id);
+          return text(`Removed routine #${a.id}.`);
+        }
         if (!a.sender || !a.action) return text('add needs sender and action.');
         const sender = normSender(a.sender);
         if (!sender) return text('sender must be an address (anna@example.com) or a domain (@example.com).');

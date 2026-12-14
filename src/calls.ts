@@ -16,7 +16,7 @@ import type { SdkMcpToolDefinition } from '@anthropic-ai/claude-agent-sdk';
 import * as z from 'zod';
 import { getDb, getKv, setKv, logAudit, loadSettings, checkRateLimit } from './store.js';
 import { configValue, getSecret } from './secrets.js';
-import { requestApproval } from './approvals.js';
+import { ownerOkIfTainted, requestApproval } from './approvals.js';
 import { log } from './logger.js';
 import type { RunState } from './types.js';
 
@@ -339,6 +339,10 @@ export function callSetupTools(state: RunState): Array<SdkMcpToolDefinition<any>
           return text('Step 1: the owner needs a Vapi account (vapi.ai, free to start, no card needed for sign-up). ' +
             'Offer to sign them up with the browser (create_login, then their mail for the confirmation link), or let them do it. ' +
             'Then get the private API key: capture_secret from dashboard → API Keys, or ask_secret name "vapi_api_key".');
+        }
+        if (a.action !== 'status' && a.action !== 'test_call' &&
+          !await ownerOkIfTainted(state, `Phone setup: ${a.action}`, [a.number, a.number_id, a.preset ?? a.server, a.username].filter(Boolean).join(' · '))) {
+          return text('Not done: the owner did not approve.');
         }
         try {
           switch (a.action) {

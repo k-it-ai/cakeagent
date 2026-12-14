@@ -28,7 +28,7 @@ const DONE_KEY = 'restore:done';
 const PRE_DAYS = 7;
 /** Top-level entries of data/ a restore leaves alone. */
 const KEEP_DATA = new Set([
-  'backup', 'rclone', 'tmp', 'downloads', 'models', 'browser', '.restic-cache',
+  'backup', 'rclone', 'tmp', 'downloads', 'models', 'browser', 'persona', '.restic-cache',
   'vault.key', 'store.db', 'store.db-wal', 'store.db-shm', '.restore', '.pre-restore', '.pre-update',
 ]);
 /** Settings carried over from the running server into the restored database. */
