@@ -36,7 +36,7 @@ export function isExternalMcpTool(toolName: string): boolean {
 }
 
 const SIMPLE_READ_COMMAND = /^(ls|cat|head|tail|wc|grep|find|echo|date|pwd|df|du|free|uptime|whoami|stat|file|sort|uniq|jq|which)(\s|$)/;
-const SHELL_META = /[|;&`<>]|\$\(/;
+const SHELL_META = /[|;&`<>$]/;
 
 export function isSimpleReadCommand(command: string): boolean {
   const c = normalizeCommand(command);

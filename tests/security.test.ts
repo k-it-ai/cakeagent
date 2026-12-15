@@ -677,3 +677,15 @@ test('adversarial: no environment of another process, no persistent git config',
     assert.equal(findBashDeny(c), null, c);
   }
 });
+
+test('adversarial: the model key in the inherited environment cannot be printed', () => {
+  for (const c of ['echo $ANTHROPIC_AUTH_TOKEN', 'echo "${#ANTHROPIC_API_KEY}"', 'echo $OPENROUTER_API_KEY', 'echo ${!ANTH*}', 'v=X; echo ${!v}',
+    'set', '(set)', 'bash -c set', 'export -p', 'declare -x', 'typeset -p', 'compgen -v', 'env -0', '/usr/bin/env', 'command env', 'busybox env',
+    'cat /proc/self/env*', 'grep -a . /proc/self/en[v]iron', 'awk "BEGIN{for(k in ENVIRON)print ENVIRON[k]}"', 'jq -n env', 'jq -n "$ENV"']) {
+    assert.ok(findBashDeny(c), c);
+  }
+  for (const c of ['set -euo pipefail', 'export FOO=bar && echo $FOO', 'env NODE_ENV=production npm run build', 'npm run env',
+    'echo $USER $HOME', 'cat /proc/meminfo', 'jq .name package.json', 'grep -r token notes/']) {
+    assert.equal(findBashDeny(c), null, c);
+  }
+});

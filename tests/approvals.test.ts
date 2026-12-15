@@ -42,6 +42,8 @@ test('policy: after outside content, only simple reads run without approval', ()
   assert.ok(bashApproval('ls; rm -rf ~', s));
   assert.ok(!isSimpleReadCommand('find . -delete'));
   assert.ok(!isSimpleReadCommand('cat $(echo x)'));
+  // A tainted run must not print the environment without a card
+  assert.ok(!isSimpleReadCommand('echo $ANTHROPIC_AUTH_TOKEN'));
 });
 
 test('policy: integration reads are free, changes ask', () => {

@@ -284,8 +284,19 @@ const BASH_DENY = [
   // Secret access — block reading sensitive files via common viewers
   /\b(cat|less|more|head|tail|grep|rg|awk|sed)\b.*(\.(env|pem)\b|\/etc\/(shadow|passwd|gshadow|group)|id_(rsa|ed25519|ecdsa|dsa)|\.ssh\/|credentials\/|\.claude\/|\.aws\/|\.kube\/|\.config\/gcloud\/|\.mcp\.json|settings\.json|store\.db|memory\.md)/,
   /\bsed\b.*\.env/,
-  /^\s*env\s*($|\|)/,                       // bare env or env piped (dumps all environment variables)
+  // env with no command dumps every variable (also via a path or wrapper)
+  /(?:^|[;&|(`]\s*|\b(?:command|exec|busybox|nohup|sudo)\s+)(?:\/usr)?(?:\/bin\/)?env(?:\s+(?:-u\s+\S+|-\S+))*\s*(?:$|[;&|)>`])/,
+  /\bjq\b.*(?:\benv\b|\$ENV\b)/,
   /\bprintenv\b/,                            // printenv (any form — no legitimate agent use)
+  // The model key lives in Claude Code's environment, which Bash inherits:
+  // no credential-named expansions, no indirect or prefix expansion
+  // (${!v}, ${!ANTH*}), no builtins that list variables.
+  /\$\{?[#!]?[A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|AUTH|CREDENTIAL)[A-Z0-9_]*/,
+  /\$\{!/,
+  /(?:^|[;&|(`]\s*)(?:set|export|readonly|declare|typeset)\s*(?:$|[;&|)>`])/,
+  /\b(?:export|readonly)\s+-p\b/,
+  /\b(?:declare|typeset)\s+-[a-zA-Z]*[pxF]/,
+  /\bcompgen\s+-[a-zA-Z]*[ve]/,
 
   // Critical system files — block all access via Bash (reads, writes, redirects)
   // Agent can still configure nginx, mysql, letsencrypt, systemd services, sysctl.d, sources.list.d
@@ -364,7 +375,8 @@ const BASH_DENY = [
   /\/proc\/(self|\d+)\/environ/,
   // Another process's environment (Claude Code's own holds the model key):
   // any mention, a pid from a variable or glob, or `ps e`.
-  /\benviron\b/,
+  /\benviron\b/i,
+  /\/proc\/\S*[*?[{]/,
   // Persistent git config reaches the install repo (groups/ is inside it) or
   // ~/.gitconfig: core.hooksPath / core.fsmonitor would run code during /update.
   /\bgit\b(?:\s+-[cC]\s+\S+)*\s+config\b(?!\s+(?:--get(?:-all|-regexp)?|--list|-l)\b)/,
