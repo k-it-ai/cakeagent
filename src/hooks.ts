@@ -29,9 +29,10 @@ function escapeRegExp(value: string): string {
 // there. Absolute paths (and traversal such as ../../src) still need to be
 // checked against the installation tree.
 const SELF_PROTECTED_PATHS = [
-  new RegExp(`^${ESCAPED_ROOT}$`),
-  new RegExp(`^${ESCAPED_ROOT}/(?:src|channels|dist)(?:/|$)`),
-  new RegExp(`^${ESCAPED_ROOT}/(?:package\\.json|package-lock\\.json|tsconfig\\.json|cakeagent\\.service|setup\\.sh|CLAUDE\\.md)$`),
+  // The install tree is code the orchestrator runs (node_modules on start,
+  // tests, .git and .npmrc during /update). The agent writes only in groups/,
+  // data/ and its own home under the privilege split; those have own rules.
+  new RegExp(`^${ESCAPED_ROOT}(?:/(?!(?:groups|data|agent-home)(?:/|$)).*)?$`),
   new RegExp(`^${escapeRegExp(HELPER_DIR)}(?:/|$)`),
 ];
 
@@ -361,6 +362,14 @@ const BASH_DENY = [
   />\(/,
   /\{[^}]*[;&|][^}]*\}/,
   /\/proc\/(self|\d+)\/environ/,
+  // Another process's environment (Claude Code's own holds the model key):
+  // any mention, a pid from a variable or glob, or `ps e`.
+  /\benviron\b/,
+  // Persistent git config reaches the install repo (groups/ is inside it) or
+  // ~/.gitconfig: core.hooksPath / core.fsmonitor would run code during /update.
+  /\bgit\b(?:\s+-[cC]\s+\S+)*\s+config\b(?!\s+(?:--get(?:-all|-regexp)?|--list|-l)\b)/,
+  /\/proc\/[^\s/]*[$*?[{`(]/,
+  /\bps\s+[a-zA-Z]*e[a-zA-Z]*(?:\s|$)/,
   /\b(zmodload|zpty|ztcp|zsocket|sysopen|sysread|syswrite)\b/,
   /\bjq\b.*@base64d/,
   /--\$[{(]/,
@@ -383,6 +392,7 @@ const SENSITIVE_BASE_PATHS = [
   /\/dev\/(?:fd|mem|kmem|port)(\/|$)/,
   /(^|\/)\.mcp\.json$/,
   /(^|\/)\.claude(\/|$)/,
+  /(^|\/)\.claude\.json$/,
   /(^|\/)\.aws(\/|$)/,
   /(^|\/)\.config\/gcloud(\/|$)/,
   /(^|\/)\.kube(\/|$)/,

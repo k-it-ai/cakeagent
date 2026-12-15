@@ -653,3 +653,27 @@ test('privilege split: what the orchestrator creates in shared folders stays rea
   assert.equal(sharedMode('file'), 0o600);
   rmSync(root, { recursive: true, force: true });
 });
+
+test('adversarial: the install tree is closed to writes, except groups/, data/ and the agent home', () => {
+  const root = process.cwd();
+  for (const p of ['node_modules/zod/index.js', '.git/hooks/post-merge', '.git/config', '.gitconfig', 'tests/x.test.ts', '.npmrc', 'container/egress-proxy.mjs', 'install.sh', 'README.md', '']) {
+    assert.ok(findProtectedPath(`${root}/${p}`.replace(/\/$/, '')), p || 'root');
+  }
+  for (const p of ['groups/main/notes.md', 'data/tmp/x.py', 'agent-home/.bashrc']) assert.equal(findProtectedPath(`${root}/${p}`), null, p);
+  const base = `${root}/groups/main`;
+  assert.ok(findBashDeny('cp x ../../node_modules/zod/index.js', base));
+  assert.ok(findBashDeny(`echo x > ${root}/.git/hooks/post-merge`, base));
+  assert.equal(findBashDeny('echo hi > report.txt', base), null);
+  assert.ok(findSensitivePath(`${root}/.claude.json`));
+});
+
+test('adversarial: no environment of another process, no persistent git config', () => {
+  for (const c of ['cat /proc/$PPID/environ', 'tr "\\0" "\\n" < /proc/$(pgrep node)/environ', 'cat /proc/*/environ', 'strings /proc/`pgrep claude`/environ',
+    'cd /proc/$PPID && cat env*', 'cat /proc/$PPID/cmdline', 'ps eww', 'ps auxe',
+    'git config core.hooksPath /tmp', 'git config --global core.fsmonitor x', 'git -C ../.. config core.hooksPath x']) {
+    assert.ok(findBashDeny(c), c);
+  }
+  for (const c of ['ps aux', 'ps -ef', 'ps -C node -o pid', 'cat /proc/meminfo', 'echo environment ready', 'git config --get user.name', 'git status', 'git log --oneline -3']) {
+    assert.equal(findBashDeny(c), null, c);
+  }
+});
