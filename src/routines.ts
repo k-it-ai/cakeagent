@@ -17,6 +17,7 @@ import * as z from 'zod';
 import { getDb, getKv, setKv, logAudit } from './store.js';
 import { ownerOkIfTainted, requestApproval } from './approvals.js';
 import { untrustedBlock } from './security.js';
+import { configValue } from './secrets.js';
 import type { RunState } from './types.js';
 
 export interface Routine {
@@ -103,6 +104,26 @@ export function authenticatedSender(authResults: string | undefined, sender: str
   return false;
 }
 
+/** The authserv-id that starts an Authentication-Results value ("" when there is none, as with Microsoft). */
+export function authservId(value: string): string {
+  const first = value.split(';')[0]!.trim().toLowerCase();
+  return first.includes('=') ? '' : (first.split(/\s+/)[0] ?? '');
+}
+
+/**
+ * The id our provider stamps on incoming mail, from the topmost header of the
+ * newest inbox mails: most carry one and all carry the same. Without that a
+ * topmost header could be the sender's own, so routines stay off.
+ */
+export function learnAuthserv(tops: Array<string | undefined>): string | null {
+  const present = tops.filter((t): t is string => !!t);
+  if (present.length < 3 || present.length < tops.length * 0.8) return null;
+  const ids = new Set(present.map(authservId));
+  return ids.size === 1 ? [...ids][0]! : null;
+}
+
+const authservKey = () => `mail_authserv:${(configValue('MAIL_IMAP_HOST') ?? '').toLowerCase()}`;
+
 export function routineMatches(r: Routine, sender: string, subject: string): boolean {
   const s = sender.toLowerCase();
   const who = r.sender.startsWith('@') ? s.endsWith(r.sender) || aligned(domainOf(s), r.sender.slice(1)) : s === r.sender;
@@ -113,7 +134,9 @@ export function routineMatches(r: Routine, sender: string, subject: string): boo
 export function routinesFor(m: { sender: string; subject: string; headers: Record<string, string> }, now = new Date()): Routine[] {
   const hits = listRoutines().filter(r => routineMatches(r, m.sender, m.subject));
   if (!hits.length) return [];
-  if (!authenticatedSender(m.headers['authentication-results'], m.sender)) {
+  const top = m.headers['authentication-results'];
+  const ours = getKv(authservKey());
+  if (ours === null || !top || authservId(top) !== ours || !authenticatedSender(top, m.sender)) {
     logAudit('routine_unauthenticated', `${m.sender} — not run`);
     return [];
   }
@@ -168,6 +191,15 @@ export function routineTools(state: RunState): Array<SdkMcpToolDefinition<any>> 
         if (!a.sender || !a.action) return text('add needs sender and action.');
         const sender = normSender(a.sender);
         if (!sender) return text('sender must be an address (anna@example.com) or a domain (@example.com).');
+        if (getKv(authservKey()) === null) {
+          const { recentAuthResults } = await import('./connectors/mail.js');
+          const id = learnAuthserv(await recentAuthResults().catch(() => []));
+          if (id === null) {
+            return text('Not saved: routines need the mail provider to mark verified senders on incoming mail (an Authentication-Results header), ' +
+              'and the newest inbox mails do not show that consistently. Try again once a few new mails have arrived.');
+          }
+          setKv(authservKey(), id);
+        }
         const d = await requestApproval({
           title: `New mail routine for ${sender}${a.subject ? ` (subject contains "${a.subject}")` : ''}`,
           detail: a.action,

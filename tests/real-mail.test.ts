@@ -185,6 +185,10 @@ test('mail: login test, read, search, attachments, move, drafts, watcher, routin
   const { addRoutine, routinesFor } = await import('../src/routines.js');
   const { DEFAULT_SETTINGS } = await import('../src/types.js');
   addRoutine({ sender: '@bank.test', action: 'File the invoice and add a task to pay it' });
+  // The provider's own stamp, read from the inbox oldest first (the sale mail
+  // was archived above). Too few to learn from, so set it as learning would.
+  assert.deepEqual((await mail.recentAuthResults()).map(v => v?.split(';')[0]), [undefined, 'mx.example.test']);
+  store.setKv('mail_authserv:127.0.0.1', 'mx.example.test');
   const pushed: string[] = []; const invoices: string[] = []; const routed: string[] = []; let triaged = 0;
   const w = new MailWatcher({
     send: async () => {}, sendButtons: async (t) => { pushed.push(t); return 1; },
@@ -206,8 +210,12 @@ test('mail: login test, read, search, attachments, move, drafts, watcher, routin
   assert.match(pushed[0]!, /❗ \*Bank\*: Invoice 2027-01\nPay by the 15th/);
   assert.deepEqual(invoices, ['Invoice 2027-01']);
   assert.deepEqual(routed, ['Invoice 2027-01'], 'verified bank mail starts the routine');
-  // A forged From (no authentication) does not.
+  // A forged From (no authentication) does not, nor a "pass" stamped by another server.
   await mail.withImap(c => c.append('INBOX', raw({ From: 'Bank <billing@bank.test>', To: 'owner@example.test', Subject: 'Urgent: confirm your account', 'Message-ID': '<m5@evil.test>' }, 'click here')));
+  await until(() => batch() === 1);
+  await w.flush();
+  await mail.withImap(c => c.append('INBOX', raw({ 'Authentication-Results': 'mx.evil.test; dmarc=pass header.from=bank.test',
+    From: 'Bank <billing@bank.test>', To: 'owner@example.test', Subject: 'Invoice 2027-02', 'Message-ID': '<m6@evil.test>' }, 'pay here')));
   await until(() => batch() === 1);
   await w.flush();
   assert.deepEqual(routed, ['Invoice 2027-01']);

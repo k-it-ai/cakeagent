@@ -3,8 +3,8 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { initDb, closeDb } from '../src/store.js';
-import { addRoutine, listRoutines, removeRoutine, normSender, authenticatedSender, routineMatches, routinesFor, routinePrompt, routineTools, MAX_PER_DAY, ROUTINE_MARK } from '../src/routines.js';
+import { initDb, closeDb, setKv } from '../src/store.js';
+import { addRoutine, listRoutines, removeRoutine, normSender, authenticatedSender, routineMatches, routinesFor, routinePrompt, routineTools, MAX_PER_DAY, ROUTINE_MARK, authservId, learnAuthserv } from '../src/routines.js';
 import type { RunState } from '../src/types.js';
 
 let tmp: string;
@@ -47,7 +47,24 @@ test('routines: add, match, list, remove', () => {
   assert.equal(listRoutines().length, 1);
 });
 
+test('routines: the provider\'s authserv-id is learned from recent mail', () => {
+  assert.equal(authservId('mx.google.com; dkim=pass header.i=@bank.de'), 'mx.google.com');
+  assert.equal(authservId('mx.example.test 1; spf=pass'), 'mx.example.test');
+  assert.equal(authservId('spf=pass (sender IP is 1.2.3.4) smtp.mailfrom=bank.de; dmarc=pass'), '', 'Microsoft writes none');
+  const g = 'mx.google.com; dmarc=pass header.from=x.de';
+  assert.equal(learnAuthserv([g, g, g, g, undefined]), 'mx.google.com');
+  assert.equal(learnAuthserv([g, g]), null, 'too few');
+  assert.equal(learnAuthserv([g, g, g, undefined, undefined]), null, 'many mails without one: the provider does not stamp');
+  assert.equal(learnAuthserv([g, g, 'evil.test; dmarc=pass header.from=x.de', g]), null, 'mixed ids');
+  assert.equal(learnAuthserv([]), null);
+});
+
 test('routines: fire only on verified mail, capped per day', () => {
+  const blank = { sender: 'noreply@bank.de', subject: 'Kontoauszug', headers: { 'authentication-results': 'mx; dmarc=pass header.from=bank.de' } };
+  assert.equal(routinesFor(blank, new Date('2026-12-13T10:00:00Z')).length, 0, 'nothing learned yet: off');
+  setKv('mail_authserv:', 'mx');
+  const otherServer = { ...blank, headers: { 'authentication-results': 'evil.test; dmarc=pass header.from=bank.de' } };
+  assert.equal(routinesFor(otherServer, new Date('2026-12-13T10:00:00Z')).length, 0, 'a pass from another server');
   const ok = { sender: 'noreply@bank.de', subject: 'Kontoauszug', headers: { 'authentication-results': 'mx; dmarc=pass header.from=bank.de' } };
   const forged = { ...ok, headers: { 'authentication-results': 'mx; dmarc=fail header.from=bank.de' } };
   const now = new Date('2026-12-14T10:00:00Z');

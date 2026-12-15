@@ -66,6 +66,20 @@ export async function withImap<T>(fn: (client: ImapFlow) => Promise<T>): Promise
   }
 }
 
+/** The topmost Authentication-Results of the newest inbox mails (undefined where a mail has none). */
+export async function recentAuthResults(n = 10): Promise<Array<string | undefined>> {
+  return withImap(async client => {
+    const box = await client.mailboxOpen('INBOX', { readOnly: true });
+    if (!box.exists) return [];
+    const out: Array<string | undefined> = [];
+    for await (const m of client.fetch(`${Math.max(1, box.exists - n + 1)}:*`, { headers: ['authentication-results'] })) {
+      const text = (m.headers?.toString('utf-8') ?? '').replace(/\r?\n[ \t]+/g, ' ');
+      out.push(/^authentication-results:\s*(.*)$/im.exec(text)?.[1]?.trim());
+    }
+    return out;
+  });
+}
+
 /** Mailbox path for a special-use folder (\Drafts, \Archive, \Sent, \Junk). */
 async function specialFolder(client: ImapFlow, use: string, fallbacks: string[]): Promise<string | null> {
   const boxes = await client.list();
