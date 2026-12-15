@@ -40,11 +40,6 @@ function childEnv(): Record<string, string | undefined> {
   // calls. Our hooks resolve relative paths against the group directory, so a
   // persisted subdirectory cwd would let relative writes bypass that policy.
   out.CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR = '1';
-  // The model key stays with Claude Code: its Bash and MCP subprocesses get
-  // no Anthropic/cloud credentials (`echo $ANTHROPIC_AUTH_TOKEN`, `set`).
-  // This also forces permission mode "default", which changes nothing here:
-  // the built-in tools are pre-allowed and the hooks decide.
-  out.CLAUDE_CODE_SUBPROCESS_ENV_SCRUB = '1';
   return out;
 }
 
