@@ -564,10 +564,15 @@ test('bash: installation root and standalone destructive rm are protected', () =
 
 
 test('mcp install: dangerous container and interpreter arguments are rejected', () => {
-  assert.equal(isDangerousMcpInvocation('docker', ['run', '-v', '/etc:/host', 'image']), true);
-  assert.equal(isDangerousMcpInvocation('docker', ['run', '--volume=/var:/host', 'image']), true);
-  assert.equal(isDangerousMcpInvocation('docker', ['run', '--mount', 'type=bind,source=/etc,target=/x', 'image']), true);
-  assert.equal(isDangerousMcpInvocation('docker', ['run', '--env-file', '/opt/cakeagent/.env', 'image']), true);
+  assert.equal(isDangerousMcpInvocation('podman', ['run', '-v', '/etc:/host', 'image']), true);
+  assert.equal(isDangerousMcpInvocation('podman', ['run', '--volume=/var:/host', 'image']), true);
+  assert.equal(isDangerousMcpInvocation('podman', ['run', '--mount', 'type=bind,source=/etc,target=/x', 'image']), true);
+  assert.equal(isDangerousMcpInvocation('podman', ['run', '--env-file', '/opt/cakeagent/.env', 'image']), true);
+  for (const a of [['exec', 'cakeagent-browser', 'sh'], ['cp', 'x:/a', '/b'], ['rm', '-f', 'x'], ['run', '--network=container:cakeagent-browser', 'i'],
+    ['run', '--net', 'container:x', 'i'], ['run', '--pod', 'p', 'i'], ['run', '--cgroupns=host', 'i'], ['run', '--rootfs', '/', 'sh']]) {
+    assert.equal(isDangerousMcpInvocation('podman', a), true, a.join(' '));
+  }
+  assert.equal(isDangerousMcpInvocation('podman', ['run', '-i', '--rm', 'ghcr.io/example/mcp-server:1.2']), false);
   assert.equal(isDangerousMcpInvocation('node', ['-e', 'process.exit()']), true);
   assert.equal(isDangerousMcpInvocation('npx', ['-y', '@modelcontextprotocol/server-filesystem', '/tmp']), false);
 });

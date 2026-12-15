@@ -22,7 +22,8 @@ import { ownerOkIfTainted, requestApproval } from './approvals.js';
 export { isSafeOutboundUrl } from './security.js';
 
 const MCP_JSON_PATH = resolve('.mcp.json');
-const ALLOWED_COMMANDS = new Set(['npx', 'node', 'python', 'python3', 'uvx', 'docker']);
+// Containers through rootless podman only: docker needs the root-equivalent docker group.
+const ALLOWED_COMMANDS = new Set(['npx', 'node', 'python', 'python3', 'uvx', 'podman']);
 const DANGEROUS_MCP_ENV = new Set([
   'NODE_OPTIONS', 'NODE_PATH', 'NODE_REPL_EXTERNAL_MODULE', 'LD_PRELOAD', 'LD_LIBRARY_PATH',
   'PYTHONPATH', 'PYTHONHOME', 'PYTHONSTARTUP', 'BASH_ENV', 'ENV', 'RUBYOPT', 'PERL5OPT',
@@ -35,7 +36,9 @@ const DANGEROUS_ARG_PATTERNS = [
   /--eval\b/, /-e(\s|$)/, /-c(\s|$)/, /\$\(/, /`/, /\|\s*(ba)?sh\b/, /;\s*rm/,
   // Container flags that turn an MCP subprocess into host access.
   /--privileged\b/, /--pid[=\s]+host\b/, /--network[=\s]+host\b/, /--net[=\s]+host\b/,
-  /--ipc[=\s]+host\b/, /--uts[=\s]+host\b/, /--userns[=\s]+host\b/,
+  /--ipc[=\s]+host\b/, /--uts[=\s]+host\b/, /--userns[=\s]+host\b/, /--cgroupns[=\s]+host\b/,
+  // Another container's namespaces (the browser runs as the same user).
+  /--(?:network|net|ipc|pid|uts)[=\s]+container:/, /--pod(?:=|\s)/, /--rootfs\b/,
   /--cap-add\b/, /--device\b/, /--security-opt\b/, /--volumes-from\b/,
   /--env-file(?:=|\s)/, /\.env\b/,
   /(?:^|\s)-v(?:=|\s)/, /--volume(?:=|\s)/, /--mount(?:=|\s)/,
@@ -43,6 +46,8 @@ const DANGEROUS_ARG_PATTERNS = [
 
 /** Pure validation used by install_tool and its regression tests. */
 export function isDangerousMcpInvocation(command: string, args: string[]): boolean {
+  // podman may only start a new container: exec/cp/rm/... reach existing ones.
+  if (command === 'podman' && args[0] !== 'run') return true;
   const joined = [command, ...args].join(' ');
   return DANGEROUS_ARG_PATTERNS.some(p => p.test(joined));
 }
@@ -563,7 +568,7 @@ export function createTools(
         'Install an MCP server by adding it to .mcp.json. Only install servers found via search_mcp_registry. The owner approves it on a card (it runs third-party code).',
         {
           name: z.string().describe('Server name (key in .mcp.json)'),
-          command: z.string().describe('Command to run the server (npx, node, python, python3, uvx, docker)'),
+          command: z.string().describe('Command to run the server (npx, node, python, python3, uvx, podman run)'),
           args: z.array(z.string()).describe('Command arguments'),
           env: z.record(z.string(), z.string()).optional().describe('Environment variables for the server'),
         },

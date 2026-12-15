@@ -343,7 +343,7 @@ Additional hooks: **SubagentStart** logs all subagent launches to audit. **PreCo
 
 Prompt-injection behaviour has its own regression tests (`tests/injection.test.ts`).
 
-**Known limits.** The agent's main-chat shell is powerful by design; approvals and the taint rule reduce, not remove, the risk of a hostile page talking it into something.
+**Known limits.** The agent's main-chat shell is powerful by design; approvals and the taint rule reduce, not remove, the risk of a hostile page talking it into something. Taint lasts for one task: the conversation keeps what the agent read, so a later task you start yourself is not tainted even if it builds on that earlier answer. Anything lasting or risky still asks or is refused (see above), and the shell rules apply to every task.
 
 Every tool call is logged to the SQLite `audit_log` table. Injection attempts are logged with sender and content.
 

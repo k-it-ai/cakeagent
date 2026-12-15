@@ -624,6 +624,10 @@ ensure_mcp_user() {
   fi
   if [ -L "$MCP_HOME" ]; then echo "   ❌ $MCP_HOME is a symlink — refusing." >&2; return 1; fi
   install -d -m 0700 -o "$MCP_USER" -g "$MCP_USER" "$MCP_HOME"
+  # Rootless podman (MCP servers run with `podman run`) needs its own ID range.
+  if ! grep -q "^${MCP_USER}:" /etc/subuid 2>/dev/null; then
+    usermod --add-subuids 300000-365535 --add-subgids 300000-365535 "$MCP_USER" || return 1
+  fi
   # Its tokens live in .mcp.json: closed to the agent user (same group).
   local cfg="$INSTALL_DIR/.mcp.json" env_file="$INSTALL_DIR/.env"
   if [ -f "$cfg" ] && [ ! -L "$cfg" ]; then chmod 600 "$cfg"; fi
