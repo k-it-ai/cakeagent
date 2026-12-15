@@ -18,7 +18,7 @@ import * as z from 'zod';
 import { execFile } from 'node:child_process';
 import { closeSync, constants, fstatSync, mkdirSync, openSync, readSync, rmSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
-import { isSafeOutboundUrl, writeNewFile } from './security.js';
+import { ensureSharedDir, isSafeOutboundUrl, sharedMode, writeNewFile } from './security.js';
 import { getKv, logAudit, setKv } from './store.js';
 import { requestApproval } from './approvals.js';
 import type { RunState } from './types.js';
@@ -210,9 +210,9 @@ async function screenshot(dataDir: string): Promise<string> {
     const png = readRegularFile(copied, 10 * 1024 * 1024);
     if (!png.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) throw new Error('not a PNG');
     const dir = join(dataDir, 'tmp');
-    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    ensureSharedDir(dir);
     const out = join(dir, `browser-${Date.now()}.png`);
-    writeNewFile(out, png);
+    writeNewFile(out, png, sharedMode('file'));
     return out;
   } finally {
     rmSync(copied, { force: true, recursive: true });

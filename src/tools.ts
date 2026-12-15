@@ -1,7 +1,7 @@
 import { createSdkMcpServer, tool } from '@anthropic-ai/claude-agent-sdk';
 import type { SdkMcpToolDefinition } from '@anthropic-ai/claude-agent-sdk';
 import * as z from 'zod';
-import { readFileSync, existsSync, mkdirSync, unlinkSync, statSync, lstatSync, chmodSync } from 'node:fs';
+import { readFileSync, existsSync, mkdirSync, unlinkSync, statSync, lstatSync } from 'node:fs';
 import { lookup } from 'node:dns/promises';
 import { isIP, type LookupFunction } from 'node:net';
 import { join, resolve } from 'node:path';
@@ -15,7 +15,7 @@ import {
   VALID_TTS_VOICE_RE, VALID_STT_MODEL_RE, MAX_SKILL_BYTES, MAX_SCHEDULE_INTERVAL_MS, sanitizeMemory,
 } from './types.js';
 import { parseCronExpression, computeNextCronRun, cronToHuman } from './cron.js';
-import { isPathInside, canonicalPath, isSafeOutboundUrl, isPublicIpAddress, untrustedBlock } from './security.js';
+import { isPathInside, canonicalPath, ensureSharedDir, isSafeOutboundUrl, isPublicIpAddress, sharedMode, untrustedBlock } from './security.js';
 import { log } from './logger.js';
 import { ownerOkIfTainted, requestApproval } from './approvals.js';
 
@@ -810,14 +810,14 @@ export function createTools(
           } catch (err) {
             return { content: [{ type: 'text' as const, text: `Cannot register group: ${(err as Error).message}` }] };
           }
-          mkdirSync(groupDir, { recursive: true, mode: 0o700 });
-          try { chmodSync(groupDir, 0o700); } catch { /* best effort */ }
+          ensureSharedDir(groupDir);
           if (!existsSync(join(groupDir, 'CLAUDE.md'))) {
             const identity = store.loadSettings().assistantName;
             const displayName = args.name.replace(/[\r\n"`\\]/g, '').slice(0, 100);
             const trigger = args.trigger.replace(/[\r\n"`\\]/g, '').slice(0, 100);
             writeAtomic(join(groupDir, 'CLAUDE.md'),
               `# ${identity} — Group: ${displayName}\n\nYou are ${identity} in the "${displayName}" group chat.\nOnly respond when triggered with "${trigger}".\nRespond in the language of the message.\nBe concise.\n\nYou are group-scoped: do not use administrative commands (the shell is disabled here), do not access other groups, and do not change global settings or integrations. Those actions belong to the owner's main chat.\n`,
+              sharedMode('readonly'),
             );
           }
           store.logAudit('group_registered', `${args.name} (${args.chatId})`);

@@ -4,10 +4,9 @@
 // calendars is marked as untrusted content.
 
 import { tool } from '@anthropic-ai/claude-agent-sdk';
-import { untrustedBlock, writeNewFile } from '../security.js';
+import { ensureSharedDir, sharedMode, untrustedBlock, writeNewFile } from '../security.js';
 import type { SdkMcpToolDefinition } from '@anthropic-ai/claude-agent-sdk';
 import * as z from 'zod';
-import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import * as store from '../store.js';
 import type { RunState } from '../types.js';
@@ -44,7 +43,7 @@ export function connectorTools(ctx: ConnectorContext) {
   };
   const downloadDir = () => {
     const d = join(dataDir, 'downloads', 'main', `${Date.now()}`);
-    mkdirSync(d, { recursive: true, mode: 0o700 });
+    ensureSharedDir(d);
     return d;
   };
 
@@ -186,7 +185,7 @@ export function connectorTools(ctx: ConnectorContext) {
             if (!att) return text('Attachment not found.');
             const safe = att.filename.replace(/[^\w.\- ]/g, '_').slice(0, 120) || 'attachment';
             const path = join(downloadDir(), safe);
-            writeNewFile(path, att.data);
+            writeNewFile(path, att.data, sharedMode('file'));
             return text(`Saved to ${path} (${att.contentType}, ${att.data.length} bytes).`);
           } catch (err) { return fail('Downloading the attachment', err); }
         },

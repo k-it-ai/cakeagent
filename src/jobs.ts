@@ -142,7 +142,7 @@ export function jobTools(state: RunState, chatId: string, send: (chatId: string,
         }
         logAudit('server_job', a.job);
         watchPendingJob(send);
-        return text(`Started "${a.job}". It runs on its own; the result will appear in the chat. Tell the owner briefly.`);
+        return text(`Started "${a.job}" (the owner already approved it). It runs on its own; the result will appear in the chat. Tell the owner briefly.`);
       },
     ),
   ];

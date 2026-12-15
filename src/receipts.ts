@@ -12,7 +12,7 @@ import { tool } from '@anthropic-ai/claude-agent-sdk';
 import type { SdkMcpToolDefinition } from '@anthropic-ai/claude-agent-sdk';
 import * as z from 'zod';
 import { copyFileSync, existsSync, mkdirSync, unlinkSync } from 'node:fs';
-import { writeNewFile } from './security.js';
+import { ensureSharedDir, sharedMode, writeNewFile } from './security.js';
 import { ownerOkIfTainted } from './approvals.js';
 import { extname, join } from 'node:path';
 import { getDb, getKv, setKv, logAudit, loadSettings } from './store.js';
@@ -446,9 +446,9 @@ export function receiptTools(ctx: {
         if (!validDate(a.from) || !validDate(a.to)) return text('Dates must be YYYY-MM-DD.');
         const rows = listReceipts({ ...a, limit: 100_000 });
         const dir = join(dataDir, 'tmp');
-        mkdirSync(dir, { recursive: true, mode: 0o700 });
+        ensureSharedDir(dir);
         const path = join(dir, `receipts_${a.from}_${a.to}${a.category ? `_${a.category}` : ''}.csv`);
-        writeNewFile(path, toCsv(rows));
+        writeNewFile(path, toCsv(rows), sharedMode('file'));
         return text(`Wrote ${rows.length} rows to ${path}.\n${totals(rows)}`);
       },
     ),

@@ -621,3 +621,35 @@ test('writeNewFile: never writes through a planted symlink or a symlinked folder
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('privilege split: what the orchestrator creates in shared folders stays readable for the agent group', async (t) => {
+  const { execFileSync } = await import('node:child_process');
+  try { execFileSync('setfacl', ['--version'], { stdio: 'ignore' }); } catch { t.skip('setfacl missing'); return; }
+  const { ensureSharedDir, sharedMode, writeNewFile } = await import('../src/security.js');
+  const { mkdtempSync, mkdirSync, statSync } = await import('node:fs');
+  const root = mkdtempSync(join(tmpdir(), 'cakeagent-share-'));
+  const shared = join(root, 'downloads');
+  mkdirSync(shared);
+  // What `setup.sh privsep` sets on the shared trees.
+  const gid = String(process.getgid?.() ?? 0);
+  execFileSync('setfacl', ['-m', `g:${gid}:rwx,d:g:${gid}:rwx`, shared]);
+  const prev = process.env.CAKEAGENT_AGENT_USER;
+  process.env.CAKEAGENT_AGENT_USER = 'cakeagent-agent';
+  const effective = (p: string) => execFileSync('getfacl', ['-cp', p], { encoding: 'utf-8' });
+  try {
+    const dir = join(shared, 'main');
+    ensureSharedDir(dir);
+    ensureSharedDir(dir); // again on an existing folder
+    writeNewFile(join(dir, 'photo.jpg'), 'x', sharedMode('file'));
+    assert.match(effective(dir), /^mask::rwx$/m);
+    assert.match(effective(join(dir, 'photo.jpg')), /^mask::rw-$/m);
+    assert.equal(statSync(dir).mode & 0o7777, 0o2770);
+    assert.equal(sharedMode('readonly'), 0o640);
+  } finally {
+    if (prev === undefined) delete process.env.CAKEAGENT_AGENT_USER; else process.env.CAKEAGENT_AGENT_USER = prev;
+  }
+  // Without the split nothing is shared.
+  assert.equal(sharedMode('dir'), 0o700);
+  assert.equal(sharedMode('file'), 0o600);
+  rmSync(root, { recursive: true, force: true });
+});

@@ -1,6 +1,7 @@
-import { realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { isIP } from 'node:net';
 import { basename, dirname, join, resolve, sep } from 'node:path';
+import { agentUser } from './privsep.js';
 
 // Returns a human-readable reason when an IPv4 address is not safe to fetch.
 // Exported through isPublicIpAddress for DNS-resolution checks.
@@ -119,9 +120,26 @@ export function untrustedBlock(label: string, body: string): string {
  * tmp, group folders): never through a symlink planted at the name or in
  * place of the folder, and never over another file.
  */
-export function writeNewFile(path: string, data: string | Uint8Array): void {
+/**
+ * Modes for the folders the agent works in (groups/, data/tmp,
+ * data/downloads) and what the orchestrator puts there. Under the privilege
+ * split those trees carry a default ACL for the shared group, but an explicit
+ * mode still caps the ACL mask: it has to grant the group too. Without the
+ * split everything stays private.
+ */
+export function sharedMode(kind: 'dir' | 'file' | 'readonly'): number {
+  if (!agentUser()) return kind === 'dir' ? 0o700 : 0o600;
+  return kind === 'dir' ? 0o2770 : kind === 'file' ? 0o660 : 0o640;
+}
+
+export function ensureSharedDir(dir: string): void {
+  mkdirSync(dir, { recursive: true, mode: sharedMode('dir') });
+  chmodSync(dir, sharedMode('dir'));
+}
+
+export function writeNewFile(path: string, data: string | Uint8Array, mode = 0o600): void {
   const dir = dirname(resolve(path));
   if (canonicalPath(dir) !== dir) throw new Error(`Refusing to write through a symlinked folder: ${dir}`);
   rmSync(path, { force: true });
-  writeFileSync(path, data, { mode: 0o600, flag: 'wx' });
+  writeFileSync(path, data, { mode, flag: 'wx' });
 }

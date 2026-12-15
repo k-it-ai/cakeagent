@@ -25,7 +25,8 @@ import { secretTools, initSecretCapture, interceptSecret, cancelAllCaptures } fr
 import { initVoice, transcribeAudio, synthesizeSpeech, checkVoiceDeps, edgeTtsPath } from './voice.js';
 import { createTelegramChannel, acquireTelegramLock } from '../channels/telegram.js';
 import { log } from './logger.js';
-import { untrustedBlock, writeNewFile } from './security.js';
+import { ensureSharedDir, sharedMode, untrustedBlock, writeNewFile } from './security.js';
+import { agentUser } from './privsep.js';
 import { startWatchdog } from './watchdog.js';
 import { existsSync, writeFileSync, readFileSync, mkdirSync, statSync, chmodSync, lstatSync } from 'node:fs';
 import { execFile } from 'node:child_process';
@@ -139,13 +140,13 @@ const settings = store.loadSettings();
 const groupsDir = resolve(config.groupsDir);
 
 const mainDir = join(groupsDir, 'main');
-mkdirSync(mainDir, { recursive: true, mode: 0o700 });
+mkdirSync(mainDir, { recursive: true, mode: sharedMode('dir') });
 try {
   const st = lstatSync(mainDir);
   if (st.isSymbolicLink() || !st.isDirectory()) {
     throw new Error('groups/main must be a real directory, not a symlink');
   }
-  chmodSync(mainDir, 0o700);
+  chmodSync(mainDir, sharedMode('dir'));
 } catch (err) {
   log.error({ context: 'security', err: (err as Error).message }, 'Could not secure main group folder');
   process.exit(1);
@@ -175,7 +176,8 @@ function validateStartup(): void {
   // File permission auto-fix
   const permChecks: Array<[string, string, number]> = [
     [resolve('.env'), '600', 0o600],
-    [config.dataDir, '700', 0o700],
+    // Under the privilege split the agent user passes through to tmp/ and downloads/.
+    agentUser() ? [config.dataDir, '710', 0o710] : [config.dataDir, '700', 0o700],
     [join(config.dataDir, 'store.db'), '600', 0o600],
     [resolve('.mcp.json'), '600', 0o600],
     [resolve('credentials'), '700', 0o700],
@@ -1506,13 +1508,13 @@ const scanDeps = { extract: extractDocument, pdfText: pdfTextLayer, dataDir: con
 // then filed silently in the background.
 async function fileInvoiceFromMail(m: MailCandidate): Promise<void> {
   const dir = join(config.dataDir, 'downloads', 'main');
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  ensureSharedDir(dir);
   for (const part of m.docParts ?? []) {
     const att = await downloadAttachment(m.uid, part.part);
     if (!att) continue;
     const ext = part.type === 'application/pdf' ? '.pdf' : part.type === 'image/png' ? '.png' : '.jpg';
     const path = join(dir, `mail-${m.uid}-${part.part.replace(/[^0-9.]/g, '')}${ext}`);
-    writeNewFile(path, att.data);
+    writeNewFile(path, att.data, sharedMode('file'));
     const r = await scanDocument(scanDeps, path);
     const from = m.from.replace(/\s*<.*>$/, '');
     if (r.status === 'filed' && !r.carded) await telegram.send(config.telegramChatId, `${confirmationLine(r.receipt!)}\n_Filed from mail (${from})._`, { silent: true });
@@ -1799,10 +1801,9 @@ async function handleUpdate(update: TelegramUpdate, lastProcessed: Map<string, n
       const ext = rawExt.replace(/[^a-z0-9]/gi, '').slice(0, 8) || 'bin';
       const filename = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}.${ext}`;
       const downloadDir = join(config.dataDir, 'downloads', groupFolder);
-      mkdirSync(downloadDir, { recursive: true, mode: 0o700 });
-      try { chmodSync(downloadDir, 0o700); } catch { /* best effort */ }
+      ensureSharedDir(downloadDir);
       const filePath = join(downloadDir, filename);
-      writeNewFile(filePath, await telegram.downloadFile(fileId));
+      writeNewFile(filePath, await telegram.downloadFile(fileId), sharedMode('file'));
       const label = msg.photoFileId ? 'Photo' : `Document: ${msg.documentName ?? 'file'}`;
       msg.text = `${msg.text ?? ''}\n[${label} saved to ${filePath} — use Read tool to view it]`.trim();
     } catch (err) {
@@ -1886,10 +1887,10 @@ function queueLongTranscription(msg: IncomingMessage, groupFolder: string, lastP
       return;
     }
     const dir = join(config.dataDir, 'downloads', groupFolder);
-    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    ensureSharedDir(dir);
     const stamp = new Date(msg.timestamp).toISOString().slice(0, 16).replace(/[-:T]/g, '').replace(/^(\d{8})(\d{4})$/, '$1-$2');
     const path = join(dir, `recording-${stamp}.txt`);
-    writeNewFile(path, text + '\n');
+    writeNewFile(path, text + '\n', sharedMode('file'));
     const MAX = 40_000;
     const body = text.length > MAX ? `${text.slice(0, MAX)}\n…(cut — Read ${path} for the rest)` : text;
     const min = msg.audioSeconds ? `, ${Math.round(msg.audioSeconds / 60)} min` : '';
