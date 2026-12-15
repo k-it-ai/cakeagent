@@ -21,7 +21,7 @@ src/index.ts        — Orchestrator: poll loop, routing, debounce, cron schedul
 src/agent.ts        — Agent SDK wrapper: query(), session resume, streaming
 src/tools.ts        — In-process MCP server: core tools (schedule/skills/MCP/memory/search/audit/web_fetch) + feature tools via extraTools
 src/cron.ts         — 5-field cron parser + @nicknames + cronToHuman()
-src/hooks.ts        — Security hooks: 9 PreToolUse matcher groups + SubagentStart + PreCompact; Bash disabled in groups
+src/hooks.ts        — Security hooks: 8 PreToolUse matcher groups + PostToolUse (taint) + SubagentStart + PreCompact; Bash disabled in groups
 src/store.ts        — SQLite CRUD (messages, schedules, groups, sessions, audit, skills); monotonic message_seq
 src/voice.ts        — STT (whisper-cli) + TTS (edge-tts); temp files in a private 0700 folder per job
 src/types.ts        — Shared types + validation constants
@@ -107,9 +107,10 @@ npm test             # Run test suite (tsx)
 - `setup.sh harden-sshd` — installs fixed known-safe `/etc/ssh/sshd_config.d/99-cakeagent-hardening.conf` (no user input — prevents foot-gun directives), validates via `sshd -t`, reverts on failure, reloads sshd. Arbitrary sshd_config writes never allowed. **Checks for existing `authorized_keys` before disabling password auth to prevent lockout.**
 - Podman (rootless) is the container runtime, not Docker — the agent never joins the `docker` group (root-equivalent) and never runs a privileged daemon.
 - `systemctl reload ssh` allowed — ssh.service ExecReload runs `sshd -t` before HUP. `stop`/`restart`/`disable`/`enable`/`mask` on ssh/sshd/networking blocked. `systemctl * ssh.socket` also blocked.
-- 9 PreToolUse matcher groups + SubagentStart + PreCompact:
+- 8 PreToolUse matcher groups + PostToolUse (taint) + SubagentStart + PreCompact:
   - Global allowlist for constrained runs (memory extraction, system tasks)
-  - Bash: main chat only; groups get **no Bash at all** (hooks + SDK allowlist). Main: ~125 deny patterns covering shell injection, sensitive reads, destructive writes, systemctl/networking abuse, firewall tampering, `/proc`/`/dev` secrets, Unicode/control-char bypasses. Commands normalized (quotes/backslashes removed, newlines folded).
+  - Bash: main chat only; groups get **no Bash at all** (hooks + SDK allowlist). Main: ~200 deny patterns covering shell injection, sensitive reads, destructive writes, systemctl/networking abuse, firewall tampering, `/proc`/`/dev` secrets, Unicode/control-char bypasses. Commands normalized (quotes/backslashes removed, newlines folded).
+  - External MCP (`mcp__`): owner rules (block/ask/allow), reads free, changes need an approval card
   - Read: sensitive paths + cross-group escape + data-root (except downloads/tmp)
   - Grep/Glob: search root restricted to group folder + `data/downloads/<group>` + `data/tmp`; sensitive glob patterns + unsafe globs (`..`, `~`, `$`, absolute) blocked
   - Write/Edit/MultiEdit/NotebookEdit: protected paths + cross-group escape
