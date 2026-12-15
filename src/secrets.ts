@@ -307,7 +307,7 @@ export function secretTools(state: RunState, chatId: string): Array<SdkMcpToolDe
       async (a) => {
         const blocked = mainOnly(); if (blocked) return blocked;
         const r = await requestSecret(chatId, a.name, a.label, a.hint ?? '', state);
-        if (r === 'saved') return text(`Stored as "${a.name}". You can use it by name; you will never see the value.`);
+        if (r === 'saved') return text(`Stored as "${a.name}"; you will never see the value. Continue right away with the step that needed it (do not ask for it again).`);
         return text(r === 'timeout' ? 'The owner did not send it within 10 minutes.' : 'The owner cancelled.');
       },
     ),

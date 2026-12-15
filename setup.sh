@@ -139,14 +139,21 @@ UNIT
 }
 valid_job() { case " $JOBS " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
 
+# apt-get install that also works on a fresh server: a new machine (or an
+# image) may have no package lists yet, or stale ones. Retries once after an
+# update. Quiet; the exit status tells.
+apt_install() {
+  DEBIAN_FRONTEND=noninteractive apt-get install -y -q "$@" >/dev/null 2>&1 && return 0
+  apt-get update -q >/dev/null 2>&1 && DEBIAN_FRONTEND=noninteractive apt-get install -y -q "$@" >/dev/null 2>&1
+}
+
 # Small tools the bot relies on; installed at setup and refreshed on update.
 ensure_packages() {
   local missing=()
   command -v rsvg-convert &>/dev/null || missing+=(librsvg2-bin)
   command -v pdftotext &>/dev/null || missing+=(poppler-utils)
   if [ ${#missing[@]} -gt 0 ]; then
-    DEBIAN_FRONTEND=noninteractive apt-get install -y -q "${missing[@]}" >/dev/null 2>&1 ||
-      echo "   ⚠️  Could not install: ${missing[*]}"
+    apt_install "${missing[@]}" || echo "   ⚠️  Could not install: ${missing[*]}"
   fi
   ensure_doc_tools
 }
@@ -164,8 +171,7 @@ _ensure_doc_tools() {
   local missing=() p
   for p in "${pkgs[@]}"; do dpkg -s "$p" &>/dev/null || missing+=("$p"); done
   if [ ${#missing[@]} -gt 0 ]; then
-    DEBIAN_FRONTEND=noninteractive apt-get install -y -q "${missing[@]}" >/dev/null 2>&1 ||
-      { echo "   ⚠️  Could not install document tools: ${missing[*]}"; return 0; }
+    apt_install "${missing[@]}" || { echo "   ⚠️  Could not install document tools: ${missing[*]}"; return 0; }
   fi
   if [ ! -x "$DOCS_VENV/bin/python" ] || ! "$DOCS_VENV/bin/python" -I -c 'import pptx, docx, openpyxl, pypdf, reportlab' &>/dev/null; then
     rm -rf "$DOCS_VENV"
@@ -531,7 +537,7 @@ fi
 # official release is installed, checked against rclone's SHA256SUMS.
 if [ "${1:-}" = "cloudtools" ]; then
   echo "🍰 Installing cloud tools..."
-  DEBIAN_FRONTEND=noninteractive apt-get install -y -q restic curl >/dev/null
+  apt_install restic curl
   CUR=$(rclone version 2>/dev/null | sed -n 's/^rclone v\([0-9]*\.[0-9]*\).*/\1/p' | head -1)
   if [ -z "$CUR" ] || [ "$(printf '%s\n1.69\n' "$CUR" | sort -V | head -1)" != "1.69" ]; then
     ARCH=$(dpkg --print-architecture)
@@ -557,7 +563,7 @@ fi
 
 if [ "${1:-}" = "browser" ]; then
   echo "🍰 Setting up the isolated browser..."
-  apt-get install -y -q podman uidmap slirp4netns >/dev/null
+  apt_install podman uidmap slirp4netns
   if ! grep -q "^${SERVICE_USER}:" /etc/subuid 2>/dev/null; then
     usermod --add-subuids 200000-265535 --add-subgids 200000-265535 "$SERVICE_USER"
   fi
@@ -632,7 +638,7 @@ ensure_mcp_user() {
 # data/ is closed to the agent except data/tmp and data/downloads.
 if [ "${1:-}" = "privsep" ]; then
   echo "🍰 Enabling the privilege split..."
-  command -v setfacl &>/dev/null || apt-get install -y -q acl >/dev/null
+  command -v setfacl &>/dev/null || apt_install acl
   # Root changes owners/modes inside trees the service user can write. Stop
   # everything running as that user first, and never follow a symlink: a
   # planted link (e.g. groups -> /etc/sudoers.d) must not get group write.
@@ -719,7 +725,7 @@ if [ "${1:-}" = "update" ]; then
   NODE_DIR=$(dirname "$(command -v node)")
   NODE_BIN=$(command -v node)
   npm_as_svc() { as_svc bash -c "export PATH='$NODE_DIR':\$PATH && $1"; }
-  rebuild() { npm_as_svc "npm ci --no-fund --no-audit && npm run build"; }
+  rebuild() { npm_as_svc "npm ci --ignore-scripts --no-fund --no-audit && npm run build"; }
   rollback() {
     echo "   ↩️  Rolling back to ${BEFORE:0:7}"
     as_svc git reset --hard --quiet "$BEFORE"
@@ -1300,7 +1306,7 @@ echo "4️⃣  Installing dependencies..."
 NPM_BIN=$(command -v npm)
 NODE_DIR=$(dirname "$(command -v node)")
 
-sudo -u "$SERVICE_USER" bash -c "export PATH='$NODE_DIR':\$PATH && cd '$INSTALL_DIR' && '$NPM_BIN' ci --no-fund --no-audit 2>&1" | tail -3
+sudo -u "$SERVICE_USER" bash -c "export PATH='$NODE_DIR':\$PATH && cd '$INSTALL_DIR' && '$NPM_BIN' ci --ignore-scripts --no-fund --no-audit 2>&1" | tail -3
 echo "   Building..."
 sudo -u "$SERVICE_USER" bash -c "export PATH='$NODE_DIR':\$PATH && cd '$INSTALL_DIR' && '$NPM_BIN' run build" || {
   echo "   ❌ Build failed"

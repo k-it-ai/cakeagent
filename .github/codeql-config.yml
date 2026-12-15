@@ -5,21 +5,13 @@ queries:
   - uses: security-and-quality
 
 paths-ignore:
-  - "node_modules"
-  - "dist"
-  - "coverage"
-  - "tests"
-  - "*.test.ts"
-  - "setup.sh"
-  - "whisper.cpp"
+  - node_modules
+  - dist
+  - tests
 
-# Custom rules to reduce noise
-rule-paths:
-  - .
-
-# Disable rules that are too noisy for this codebase
-disable-rules:
-  - id: "js/redundant-assignment"
-    reason: "Common in TypeScript"
-  - id: "js/useless-comparison"
-    reason: "Defensive coding patterns"
+# Quality rules that only flag defensive TypeScript patterns here.
+query-filters:
+  - exclude:
+      id: js/redundant-assignment
+  - exclude:
+      id: js/useless-comparison

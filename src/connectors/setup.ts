@@ -82,7 +82,7 @@ export function connectionTools(state: RunState, onChanged: () => void): Array<S
         if (!validHost(imap) || !validHost(smtp)) return text('Those server names do not look valid.');
         if (!a.confirm) {
           return text(`Settings: IMAP ${imap}:993, SMTP ${smtp}:${smtpPort}. ${preset?.note ?? 'Most providers need an app password for mail apps.'}\n` +
-            'Next: explain this to the owner in one or two lines, then ask_secret name "mail_password", then call connect_mail again with confirm=true.');
+            'Next: ask_secret name "mail_password" with this note as its hint (no separate message), then call connect_mail again with the same settings and confirm=true.');
         }
         const pass = getSecret('mail_password');
         if (!pass) return text('No password yet: ask_secret name "mail_password" first.');

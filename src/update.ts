@@ -100,7 +100,7 @@ export async function safeUpdate(run: Run, opts: { signersFile?: string } = {}):
   }
 
   const build = async () => {
-    await run('npm', ['ci', '--no-fund', '--no-audit'], { timeout: 900_000 });
+    await run('npm', ['ci', '--ignore-scripts', '--no-fund', '--no-audit'], { timeout: 900_000 });
     await run('npm', ['run', 'build'], { timeout: 600_000 });
   };
   try {

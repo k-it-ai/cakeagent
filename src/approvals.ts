@@ -55,7 +55,7 @@ function card(req: ApprovalRequest, label?: string): string {
   const who = label && label !== 'chat' ? ` (${label})` : '';
   const lines = [`🔐 *Approval needed*${who}`, req.title];
   if (req.detail) lines.push('```\n' + req.detail.slice(0, 2500) + '\n```');
-  if (req.reason) lines.push(`_${req.reason}_`);
+  if (req.reason) lines.push(`*${req.reason}*`);
   return lines.join('\n');
 }
 

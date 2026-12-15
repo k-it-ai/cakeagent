@@ -1,41 +1,33 @@
 name: Build
 
-on: [push, pull_request]
+# Pull requests, plus main after merge: one run per commit, not two.
+on:
+  push:
+    branches: [main]
+  pull_request:
 
 permissions:
   contents: read
 
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
-    name: Build & Test
+    name: Typecheck, test, shellcheck, audit
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
-      - run: npm install
+          cache: npm
+      - run: npm ci --ignore-scripts
       - run: npm run typecheck
       - run: npm test
-
-  lint:
-    name: Shellcheck (setup.sh, install.sh)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install shellcheck
-        run: sudo apt-get update && sudo apt-get install -y shellcheck
-      - name: Run shellcheck
-        run: shellcheck setup.sh install.sh
-
-  audit:
-    name: npm audit (production)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-      - run: npm install
-      - name: Audit production dependencies
-        run: npm audit --omit=dev --audit-level=high
+      - run: shellcheck setup.sh install.sh
+      - run: npm audit --omit=dev --audit-level=high

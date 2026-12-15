@@ -195,3 +195,15 @@ test('telegram lock: a live holder blocks, a stale lock is taken over', async ()
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('agent: a failed model call becomes one plain sentence the owner can act on', async () => {
+  const { apiErrorText } = await import('../src/agent.js');
+  assert.match(apiErrorText('billing_error', 'openrouter'), /OpenRouter credit is too low.*openrouter\.ai\/settings\/credits/);
+  assert.match(apiErrorText('billing_error', 'api'), /Anthropic API credit/);
+  assert.match(apiErrorText('rate_limit', 'subscription'), /Claude is busy or rate-limited/);
+  assert.match(apiErrorText('authentication_failed', 'openrouter'), /OpenRouter refused the key.*setup\.sh secret anthropic_auth_token$/);
+  assert.match(apiErrorText('authentication_failed', 'subscription'), /secret claude_code_oauth_token$/);
+  assert.match(apiErrorText('model_not_found', 'openrouter'), /\/settings/);
+  assert.match(apiErrorText('something_new', 'api'), /model call failed \(Anthropic API\)/);
+  for (const k of ['billing_error', 'rate_limit', 'authentication_failed', 'unknown']) assert.doesNotMatch(apiErrorText(k), /API Error|\d{3}/);
+});

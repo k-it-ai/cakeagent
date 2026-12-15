@@ -81,6 +81,38 @@ export interface RunUsage {
   outputTokens: number;
 }
 
+/**
+ * A failed model call in words the owner can act on. Claude Code reports it
+ * as an assistant message with an `error` kind (and the raw API text).
+ */
+export function apiErrorText(kind: string, provider = detectProvider()): string {
+  const where = provider === 'openrouter' ? 'OpenRouter' : provider === 'api' ? 'Anthropic API' : 'Claude';
+  switch (kind) {
+    case 'billing_error':
+      return provider === 'openrouter'
+        ? 'Your OpenRouter credit is too low for this request. Top it up at openrouter.ai/settings/credits, or pick a cheaper model in /settings.'
+        : provider === 'api'
+          ? 'Your Anthropic API credit is used up. Top it up at console.anthropic.com, or pick a cheaper model in /settings.'
+          : 'Your Claude plan cannot be used right now (billing). Check your plan at claude.ai/settings.';
+    case 'rate_limit':
+    case 'overloaded':
+      return `${where} is busy or rate-limited right now. Try again in a minute.`;
+    case 'authentication_failed':
+    case 'oauth_org_not_allowed':
+    case 'account_on_hold':
+    case 'verification_required':
+    case 'cloud_credential_error':
+      return `${where} refused the key or token. Renew it on the server: sudo bash /opt/cakeagent/setup.sh secret ${
+        provider === 'openrouter' ? 'anthropic_auth_token' : provider === 'api' ? 'anthropic_api_key' : 'claude_code_oauth_token'}`;
+    case 'model_not_found':
+      return 'The chosen model is not available. Pick another one in /settings.';
+    case 'max_output_tokens':
+      return 'The answer got too long and was cut off. Ask for a shorter answer or split the task.';
+    default:
+      return `The model call failed (${where}). Try again in a minute.`;
+  }
+}
+
 export async function runAgent(
   params: AgentRunParams,
   deps: AgentDeps,
@@ -121,6 +153,7 @@ export async function runAgent(
   let result = '';
   let lastStreamedText = '';
   let timedOut = false;
+  let apiError: string | undefined;
 
   const controller = new AbortController();
   const started = Date.now();
@@ -194,7 +227,7 @@ export async function runAgent(
         result?: string; errors?: string[];
         total_cost_usd?: number;
         modelUsage?: Record<string, { inputTokens?: number; outputTokens?: number; cacheReadInputTokens?: number; cacheCreationInputTokens?: number }>;
-        rate_limit_info?: RateLimitInfo };
+        rate_limit_info?: RateLimitInfo; error?: string };
 
       if (msg.type === 'rate_limit_event' && msg.rate_limit_info && deps.onRateLimit) {
         try { deps.onRateLimit(msg.rate_limit_info); } catch (err) {
@@ -204,6 +237,13 @@ export async function runAgent(
 
       if (msg.type === 'system' && msg.subtype === 'init') {
         sessionId = msg.session_id ?? sessionId;
+      }
+
+      // A failed API call arrives as an assistant message carrying the raw
+      // error text: never forward that to the chat.
+      if (msg.type === 'assistant' && msg.error) {
+        apiError = msg.error;
+        continue;
       }
 
       if (msg.type === 'assistant' && onText && Array.isArray(msg.message?.content)) {
@@ -238,6 +278,7 @@ export async function runAgent(
         }
       }
     }
+    if (apiError) throw new Error(apiErrorText(apiError));
   } catch (err) {
     // If streaming/delivery failed (or any consumer error escaped), make sure
     // the SDK subprocess is torn down rather than left running unsupervised.
@@ -245,6 +286,10 @@ export async function runAgent(
     if (deps.signal?.aborted) throw new StoppedError();
     if (timedOut) {
       throw new Error(`Agent timed out after ${Math.round(deps.settings.agentTimeoutMs / 1000)}s`);
+    }
+    if (apiError) {
+      log.warn({ context: 'agent', kind: apiError, err: (err as Error).message }, 'Model call failed');
+      throw new Error(apiErrorText(apiError), { cause: err });
     }
     throw err;
   } finally {
