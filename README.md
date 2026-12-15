@@ -102,7 +102,7 @@ Admin steps that need root run as short-lived systemd jobs (`cakeagent-job@<name
 sudo bash /opt/cakeagent/setup.sh uninstall
 ```
 
-Removes the systemd service, the `cakeagent` user, the sudoers entry, and `/opt/cakeagent` entirely.
+Removes the service and root jobs, the `cakeagent` users, the sudoers entry, the vault key, the update mirror and `/opt/cakeagent` entirely (data included; restore from a backup if you reinstall). System packages stay.
 
 ---
 
