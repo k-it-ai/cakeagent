@@ -725,7 +725,7 @@ if [ "${1:-}" = "update" ]; then
   NODE_DIR=$(dirname "$(command -v node)")
   NODE_BIN=$(command -v node)
   npm_as_svc() { as_svc bash -c "export PATH='$NODE_DIR':\$PATH && $1"; }
-  rebuild() { npm_as_svc "npm ci --ignore-scripts --no-fund --no-audit && npm run build"; }
+  rebuild() { npm_as_svc "npm ci --ignore-scripts --no-fund --no-audit && npm run --silent build"; }
   rollback() {
     echo "   ↩️  Rolling back to ${BEFORE:0:7}"
     as_svc git reset --hard --quiet "$BEFORE"
