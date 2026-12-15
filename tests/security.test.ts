@@ -703,3 +703,14 @@ test('bash: ~ and $HOME are the agent home under the privilege split, the instal
     if (saved.user === undefined) delete process.env.CAKEAGENT_AGENT_USER; else process.env.CAKEAGENT_AGENT_USER = saved.user;
   }
 });
+
+test('bash: deny rules stay fast on hostile input; overlong commands are refused', () => {
+  for (const evil of ['env ' + '-u -! '.repeat(3000) + 'x', '/proc/'.repeat(3000), 'jq '.repeat(6000), 'cat '.repeat(4000)]) {
+    const t = Date.now();
+    findBashDeny(evil);
+    assert.ok(Date.now() - t < 1000, evil.slice(0, 20));
+  }
+  assert.ok(findBashDeny('echo ' + 'a'.repeat(20_001)));
+  for (const c of ['env -0', 'env -u FOO', 'env -u FOO -0']) assert.ok(findBashDeny(c), c);
+  for (const c of ['env -u FOO npm test', 'env NODE_ENV=production npm run build']) assert.equal(findBashDeny(c), null, c);
+});

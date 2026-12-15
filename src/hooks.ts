@@ -209,13 +209,17 @@ function findBashPathAccess(cmd: string, baseDir: string, dataDir: string): RegE
   return null;
 }
 
-/** Test helper: returns the first deny rule matching `cmd`, or null. */
+// The deny rules scan the whole command; a bound keeps every scan short.
+const MAX_BASH_COMMAND = 20_000;
+
+/** Returns the first deny rule matching `cmd`, or null. */
 export function findBashDeny(
   cmd: string,
   baseDir = join(PROJECT_ROOT, 'groups', 'main'),
   dataDir = DEFAULT_DATA_DIR,
   groupsDir = join(PROJECT_ROOT, 'groups'),
 ): RegExp | null {
+  if (cmd.length > MAX_BASH_COMMAND) return /too-long/;
   const normalized = normalizeCommand(cmd);
   return BASH_DENY.find(p => p.test(normalized)) ??
     findBashSelfWrite(normalized, baseDir) ??
@@ -292,7 +296,7 @@ const BASH_DENY = [
   /\b(cat|less|more|head|tail|grep|rg|awk|sed)\b.*(\.(env|pem)\b|\/etc\/(shadow|passwd|gshadow|group)|id_(rsa|ed25519|ecdsa|dsa)|\.ssh\/|credentials\/|\.claude\/|\.aws\/|\.kube\/|\.config\/gcloud\/|\.mcp\.json|settings\.json|store\.db|memory\.md)/,
   /\bsed\b.*\.env/,
   // env with no command dumps every variable (also via a path or wrapper)
-  /(?:^|[;&|(`]\s*|\b(?:command|exec|busybox|nohup|sudo)\s+)(?:\/usr)?(?:\/bin\/)?env(?:\s+(?:-u\s+\S+|-\S+))*\s*(?:$|[;&|)>`])/,
+  /(?:^|[;&|(`]\s*|\b(?:command|exec|busybox|nohup|sudo)\s+)(?:\/usr)?(?:\/bin\/)?env(?:\s+(?:-u\s+[^\s;&|)>`]+|-(?!u\s)[^\s;&|)>`]+))*\s*(?:$|[;&|)>`])/,
   /\bjq\b.*(?:\benv\b|\$ENV\b)/,
   /\bprintenv\b/,                            // printenv (any form — no legitimate agent use)
   // The model key lives in Claude Code's environment, which Bash inherits:
@@ -557,7 +561,6 @@ export function createHooks(state: RunState, groupsDir = './groups', dataDir = D
         hooks: [async (input: HookInput) => {
           const ti = 'tool_input' in input ? input.tool_input as { command?: string } : null;
           const command: string = ti?.command ?? '';
-          const normalized = normalizeCommand(command);
           // Group chats are conversation scopes, not administrative shells.
           // A static command filter cannot contain `sudo` invoked from a
           // script/interpreter (awk, sed, a downloaded CLI, etc.), so groups
@@ -566,10 +569,11 @@ export function createHooks(state: RunState, groupsDir = './groups', dataDir = D
             logAudit('bash_denied', `bash disabled in group: ${command.slice(0, 300)}`);
             return deny('Bash is only available in the main chat');
           }
-          const denied = BASH_DENY.find(p => p.test(normalized)) ??
-            findBashSelfWrite(normalized, baseDir) ??
-            findBashPathAccess(normalized, baseDir, dataDir) ??
-            (bashGroupEscape(normalized, baseDir, groupsDir) ? /group-isolation/ : null);
+          if (command.length > MAX_BASH_COMMAND) {
+            logAudit('bash_denied', `too long (${command.length}): ${command.slice(0, 200)}`);
+            return deny('Command too long: write the script to a file with Write, then run that file');
+          }
+          const denied = findBashDeny(command, baseDir, dataDir, groupsDir);
           if (denied) {
             logAudit('bash_denied', command.slice(0, 500));
             return deny('Command matches a blocked pattern');

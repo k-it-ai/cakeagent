@@ -90,6 +90,8 @@ export function isPathInside(parent: string, child: string): boolean {
 // when several trailing directories do not exist yet.
 export function canonicalPath(filePath: string): string {
   const absolute = resolve(filePath);
+  // Longer than PATH_MAX: no syscall can open it, and walking it is slow.
+  if (absolute.length >= 4096) return absolute;
   let current = absolute;
   const missing: string[] = [];
 
