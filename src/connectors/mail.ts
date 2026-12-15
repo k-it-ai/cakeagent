@@ -7,6 +7,7 @@ import nodemailer from 'nodemailer';
 import MailComposer from 'nodemailer/lib/mail-composer/index.js';
 import { htmlToText } from '../tools.js';
 import { configValue } from '../secrets.js';
+import { log } from '../logger.js';
 
 export interface MailSummary {
   uid: number;
@@ -300,7 +301,16 @@ export async function testMailLogin(c: MailConfig): Promise<void> {
 export async function sendMail(m: OutgoingMail): Promise<string> {
   const c = cfg();
   if (!c.smtpHost) throw new Error('No SMTP server configured');
-  const transport = smtpTransport(c);
-  const info = await transport.sendMail(mailOptions(m));
-  return info.messageId;
+  const node = new MailComposer(mailOptions(m)).compile();
+  const raw = await node.build();
+  await smtpTransport(c).sendMail({ envelope: node.getEnvelope(), raw });
+  // Gmail files SMTP mail in Sent itself; elsewhere keep the same bytes there,
+  // so the owner sees in their mail app what went out.
+  if (!/(^|\.)gmail\.com$/i.test(c.imapHost)) {
+    await withImap(async client => {
+      const sent = await specialFolder(client, '\\Sent', ['Sent', 'Sent Messages', 'Sent Items', 'Gesendet', 'INBOX.Sent']);
+      if (sent) await client.append(sent, raw, ['\\Seen']);
+    }).catch(err => log.warn({ context: 'mail', err: (err as Error).message }, 'Sent, but no copy saved in the Sent folder'));
+  }
+  return node.messageId();
 }

@@ -82,6 +82,18 @@ export interface RunUsage {
 }
 
 /**
+ * Claude Code files some provider errors under a generic kind (OpenRouter's
+ * 402 "not enough credits" arrives as "unknown"): read the HTTP status too.
+ */
+export function errorKind(kind: string, raw: string): string {
+  if (kind !== 'unknown' && kind !== 'invalid_request' && kind !== 'server_error') return kind;
+  if (/\bAPI Error: 402\b/.test(raw)) return 'billing_error';
+  if (/\bAPI Error: 429\b/.test(raw)) return 'rate_limit';
+  if (/\bAPI Error: 401\b/.test(raw)) return 'authentication_failed';
+  return kind;
+}
+
+/**
  * A failed model call in words the owner can act on. Claude Code reports it
  * as an assistant message with an `error` kind (and the raw API text).
  */
@@ -242,7 +254,8 @@ export async function runAgent(
       // A failed API call arrives as an assistant message carrying the raw
       // error text: never forward that to the chat.
       if (msg.type === 'assistant' && msg.error) {
-        apiError = msg.error;
+        const raw = (msg.message?.content ?? []).map(b => (b.type === 'text' && b.text) || '').join(' ');
+        apiError = errorKind(msg.error, raw);
         continue;
       }
 

@@ -89,6 +89,10 @@ namespace inbox {
     special_use = \\Junk
     auto = create
   }
+  mailbox Sent {
+    special_use = \\Sent
+    auto = create
+  }
 }
 `);
   procs.push(spawn('dovecot', ['-F', '-c', join(D, 'dovecot.conf')], { stdio: 'ignore' }));
@@ -222,6 +226,12 @@ test('mail: login test, read, search, attachments, move, drafts, watcher, routin
   const ics = qp.slice(qp.indexOf('BEGIN:VCALENDAR'), qp.indexOf('END:VCALENDAR') + 13);
   assert.ok(ics.split('\r\n').every(l => Buffer.byteLength(l, 'latin1') <= 75), 'ICS lines folded at 75 octets');
   assert.match(ics.replace(/\r\n /g, ''), /ATTENDEE;ROLE=REQ-PARTICIPANT;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:anna@friends\.test/);
+  // The owner's Sent folder keeps exactly what went out.
+  const copies = await mail.withImap(async c => {
+    const lock = await c.getMailboxLock('Sent');
+    try { return (await c.search({ all: true }, { uid: true })) || []; } finally { lock.release(); }
+  });
+  assert.equal(copies.length, 2);
 
   // A wrong SMTP password is refused by the server.
   process.env.MAIL_PASSWORD = 'bad';

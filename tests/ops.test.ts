@@ -206,4 +206,11 @@ test('agent: a failed model call becomes one plain sentence the owner can act on
   assert.match(apiErrorText('model_not_found', 'openrouter'), /\/settings/);
   assert.match(apiErrorText('something_new', 'api'), /model call failed \(Anthropic API\)/);
   for (const k of ['billing_error', 'rate_limit', 'authentication_failed', 'unknown']) assert.doesNotMatch(apiErrorText(k), /API Error|\d{3}/);
+  // OpenRouter's 402 arrives as kind "unknown" (seen live): the status decides.
+  const { errorKind } = await import('../src/agent.js');
+  assert.equal(errorKind('unknown', 'API Error: 402 This request requires more credits, or fewer max_tokens.'), 'billing_error');
+  assert.equal(errorKind('unknown', 'API Error: 429 Too many requests'), 'rate_limit');
+  assert.equal(errorKind('server_error', 'API Error: 401 No auth credentials found'), 'authentication_failed');
+  assert.equal(errorKind('unknown', 'API Error: 403 flagged by moderation'), 'unknown');
+  assert.equal(errorKind('rate_limit', 'API Error: 402'), 'rate_limit', 'a specific kind from Claude Code is kept');
 });
