@@ -7,7 +7,18 @@ import { DEFAULT_SETTINGS } from './types.js';
 import { log } from './logger.js';
 
 let DATA_DIR = '';
-const WHISPER_LOCAL = resolve(process.env.WHISPER_CLI || 'whisper.cpp/build/bin/whisper-cli');
+// Built and owned by root (setup.sh voice), so the bot never runs a binary
+// that the agent could have replaced. WHISPER_CLI is for development.
+export const WHISPER_DIR = '/opt/cakeagent-whisper';
+const WHISPER_LOCAL = resolve(process.env.WHISPER_CLI || join(WHISPER_DIR, 'bin', 'whisper-cli'));
+
+/** The speech model file: the voice job's copy, else one in data/models (development). */
+export function whisperModelPath(settings: CakeSettings): { name: string; path: string } {
+  const name = /^[a-z0-9.-]{1,32}$/.test(settings.voiceSttModel) ? settings.voiceSttModel : 'base';
+  const file = `ggml-${name}.bin`;
+  const system = join(WHISPER_DIR, 'models', file);
+  return { name, path: existsSync(system) ? system : join(DATA_DIR || resolve('data'), 'models', file) };
+}
 
 // Edge TTS is installed into a virtualenv under the data directory. The
 // service runs with ProtectHome=true, so a ~/.local install would be visible
@@ -67,8 +78,7 @@ export async function transcribeAudio(
     writeFileSync(oggFile, audio, { mode: 0o600, flag: 'wx' });
     await execAsync('ffmpeg', ['-loglevel', 'error', '-i', oggFile, '-ar', '16000', '-ac', '1', '-f', 'wav', '-y', wavFile], opts.long ? 10 * 60_000 : 60_000);
 
-    const modelName = /^[a-z0-9-]{1,32}$/.test(settings.voiceSttModel) ? settings.voiceSttModel : 'base';
-    const modelPath = join(DATA_DIR || resolve('data'), 'models', `ggml-${modelName}.bin`);
+    const { path: modelPath } = whisperModelPath(settings);
     if (!existsSync(modelPath)) {
       log.warn({ context: 'voice', modelPath }, 'Model not found');
       return null;
@@ -131,8 +141,7 @@ export async function checkVoiceDeps(
   settings: CakeSettings = DEFAULT_SETTINGS,
 ): Promise<{ stt: boolean; tts: boolean; missing: string[] }> {
   const missing: string[] = [];
-  const modelName = /^[a-z0-9-]{1,32}$/.test(settings.voiceSttModel) ? settings.voiceSttModel : 'base';
-  const modelPath = join(DATA_DIR || resolve('data'), 'models', `ggml-${modelName}.bin`);
+  const { name: modelName, path: modelPath } = whisperModelPath(settings);
 
   const whisper = existsSync(WHISPER_LOCAL);
   const model = existsSync(modelPath);
@@ -143,7 +152,7 @@ export async function checkVoiceDeps(
   } catch { missing.push('ffmpeg (required for audio conversion)'); }
 
   const stt = whisper && model && ffmpeg;
-  if (!whisper) missing.push('whisper-cli (install whisper.cpp for STT)');
+  if (!whisper) missing.push('whisper-cli (voice setup in /settings)');
   if (!model) missing.push(`whisper model ggml-${modelName}.bin`);
 
   const edgeTts = edgeTtsPath();

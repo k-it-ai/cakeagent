@@ -5,7 +5,7 @@ set -euo pipefail
 # Skip for non-interactive modes (update, uninstall, install-config, remove-config, certbot, harden-sshd,
 # systemctl, apt, apt-get, nft, iptables, ip6tables, ufw, firewall-cmd, fail2ban-client, netfilter-persistent)
 if [ "${1:-}" != "update" ] && [ "${1:-}" != "uninstall" ] && [ "${1:-}" != "browser" ] && [ "${1:-}" != "privsep" ] && [ "${1:-}" != "secret" ] && \
-   [ "${1:-}" != "job" ] && [ "${1:-}" != "run-job" ] && [ "${1:-}" != "cloudtools" ] && \
+   [ "${1:-}" != "job" ] && [ "${1:-}" != "run-job" ] && [ "${1:-}" != "cloudtools" ] && [ "${1:-}" != "voice" ] && \
    [ "${1:-}" != "install-config" ] && [ "${1:-}" != "remove-config" ] && \
    [ "${1:-}" != "certbot" ] && [ "${1:-}" != "harden-sshd" ] && \
    [ "${1:-}" != "systemctl" ] && [ "${1:-}" != "apt" ] && [ "${1:-}" != "apt-get" ] && \
@@ -122,7 +122,7 @@ install_helper() {
 # inside the bot's sandbox. The bot may only *start* a job from a fixed list
 # (sudo setup.sh run-job <name>); what a job does is fixed in the root-owned
 # helper, and the agent's own shell cannot start jobs (Bash hook).
-JOBS="update browser privsep cloudtools"
+JOBS="update browser privsep cloudtools voice"
 JOB_DIR="/run/cakeagent-jobs"
 install_job_unit() {
   cat > /etc/systemd/system/cakeagent-job@.service <<UNIT
@@ -156,6 +156,8 @@ ensure_packages() {
     apt_install "${missing[@]}" || echo "   ⚠️  Could not install: ${missing[*]}"
   fi
   ensure_doc_tools
+  # A newer pinned whisper.cpp reaches servers that already have voice.
+  if [ -d "$WHISPER_DIR" ]; then ensure_whisper || echo "   ⚠️  Could not update whisper.cpp (voice keeps the old build)"; fi
 }
 
 # Documents (Word, Excel, PowerPoint, PDF, PDF forms): distro packages, plus
@@ -189,6 +191,79 @@ REQ
     rm -f "$req"
     chown -R root:root "$DOCS_VENV" && chmod -R go-w "$DOCS_VENV"
   fi
+}
+
+# --- Voice: whisper.cpp built from a pinned commit, speech model by sha256 ----
+# Root-owned, so neither the agent nor the bot can swap the binary the bot runs.
+WHISPER_DIR="/opt/cakeagent-whisper"
+WHISPER_TAG="v1.9.6"
+WHISPER_COMMIT="96ec4d9823e9d0211944172da35f9f29134af990"
+# The models the bot offers (STT_MODELS in src/types.ts), with the sha256
+# Hugging Face lists for each file.
+whisper_model_sha() {
+  case "$1" in
+    tiny)           echo be07e048e1e599ad46341c8d2a135645097a538221678b7acdd1b1919c6e1b21 ;;
+    base)           echo 60ed5bc3dd14eea856493d334349b405782ddcaf0028d4b5df4088345fba2efe ;;
+    small)          echo 1be3a9b2063867b937e64e2ec7483364a79917e157fa98c5d94b5c1fffea987b ;;
+    medium)         echo 6c14d5adee5f86394037b4e4e8b59f1673b6cee10e3cf0b11bbdbee79c156208 ;;
+    large-v3-turbo) echo 1fc70f774d38eb169993ac391eea357ef47c88757ef72ee5943879b7e8e2bc69 ;;
+    large-v3)       echo 64d182b440b98d5203c4f9bd541544d84c605196c4f7b845dfa11fb23594d1e2 ;;
+    *) return 1 ;;
+  esac
+}
+ensure_whisper() {
+  if [ -x "$WHISPER_DIR/bin/whisper-cli" ] && [ "$(cat "$WHISPER_DIR/COMMIT" 2>/dev/null)" = "$WHISPER_COMMIT" ]; then return 0; fi
+  echo "   Building whisper.cpp $WHISPER_TAG (a few minutes)..."
+  local src rc=1
+  src=$(mktemp -d /root/.cakeagent-whisper.XXXXXX)
+  if ( cd "$src" && build_whisper ); then
+    install -d -m 0755 -o root -g root "$WHISPER_DIR" "$WHISPER_DIR/bin"
+    install -m 0755 -o root -g root "$src/build/bin/whisper-cli" "$WHISPER_DIR/bin/whisper-cli"
+    echo "$WHISPER_COMMIT" > "$WHISPER_DIR/COMMIT"
+    rc=0
+  fi
+  rm -rf "$src"
+  return $rc
+}
+# Runs in a fresh root-only folder; ignores any git config but its own.
+build_whisper() {
+  export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0
+  git init -q . || return 1
+  if ! git fetch -q --depth 1 https://github.com/ggml-org/whisper.cpp.git "$WHISPER_COMMIT"; then
+    echo "❌ Could not download whisper.cpp" >&2; return 1
+  fi
+  if [ "$(git rev-parse 'FETCH_HEAD^{commit}')" != "$WHISPER_COMMIT" ]; then
+    echo "❌ whisper.cpp download is not the expected commit" >&2; return 1
+  fi
+  git -c advice.detachedHead=false checkout -q FETCH_HEAD || return 1
+  # Static: the binary needs no libraries from the build folder.
+  cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF \
+    -DWHISPER_BUILD_TESTS=OFF -DWHISPER_BUILD_SERVER=OFF >build.log 2>&1 &&
+    cmake --build build --config Release --target whisper-cli -j "$(nproc)" >>build.log 2>&1 && return 0
+  tail -n 20 build.log >&2
+  echo "❌ Building whisper.cpp failed" >&2
+  return 1
+}
+# The model named in the bot's settings (only names with a pinned hash).
+ensure_whisper_model() {
+  local m="" sha f tmp settings="$INSTALL_DIR/data/settings.json"
+  if [ -f "$settings" ] && [ ! -L "$settings" ]; then
+    m=$(grep -o '"voiceSttModel" *: *"[a-z0-9.-]*"' "$settings" | head -1 | sed 's/.*"\([^"]*\)"$/\1/')
+  fi
+  sha=$(whisper_model_sha "${m:-base}") || { m=base; sha=$(whisper_model_sha base); }
+  m=${m:-base}
+  f="$WHISPER_DIR/models/ggml-$m.bin"
+  if [ -f "$f" ] && echo "$sha  $f" | sha256sum -c --status -; then echo "   Speech model: $m"; return 0; fi
+  echo "   Downloading the speech model ($m)..."
+  install -d -m 0755 -o root -g root "$WHISPER_DIR/models"
+  tmp=$(mktemp "$WHISPER_DIR/models/.download.XXXXXX")
+  if ! curl -fsSL --proto '=https' --proto-redir '=https' --max-time 3600 -o "$tmp" \
+       "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-$m.bin" \
+     || ! echo "$sha  $tmp" | sha256sum -c --status -; then
+    rm -f "$tmp"; echo "❌ The speech model did not download or did not match its checksum" >&2; return 1
+  fi
+  chmod 0644 "$tmp" && mv -f "$tmp" "$f"
+  echo "   Speech model: $m"
 }
 
 # --- Release mirror ------------------------------------------------------------
@@ -561,6 +636,16 @@ if [ "${1:-}" = "cloudtools" ]; then
   exit 0
 fi
 
+# --- Voice: ffmpeg + whisper.cpp + speech model (edge-tts is the bot's own venv)
+if [ "${1:-}" = "voice" ]; then
+  echo "🍰 Setting up voice..."
+  apt_install ffmpeg cmake g++ git curl ca-certificates python3-venv || { echo "❌ Could not install ffmpeg and the build tools" >&2; exit 1; }
+  ensure_whisper || exit 1
+  ensure_whisper_model || exit 1
+  echo "✅ Voice: whisper.cpp $WHISPER_TAG, $(ffmpeg -version | head -1 | cut -d' ' -f1-3)"
+  exit 0
+fi
+
 if [ "${1:-}" = "browser" ]; then
   echo "🍰 Setting up the isolated browser..."
   apt_install podman uidmap slirp4netns
@@ -909,7 +994,7 @@ if [ "${1:-}" = "uninstall" ]; then
       echo "   ✅ User '$u' removed"
     fi
   done
-  sudo rm -rf "$MCP_HOME" "$DOCS_VENV"
+  sudo rm -rf "$MCP_HOME" "$DOCS_VENV" "$WHISPER_DIR"
   if id "$SERVICE_USER" &>/dev/null; then
     sudo userdel "$SERVICE_USER" 2>/dev/null || true
     echo "   ✅ User '$SERVICE_USER' removed"

@@ -16,7 +16,7 @@ import { requestApproval } from './approvals.js';
 import { log } from './logger.js';
 import type { RunState } from './types.js';
 
-export const JOBS = ['update', 'browser', 'privsep', 'cloudtools'] as const;
+export const JOBS = ['update', 'browser', 'privsep', 'cloudtools', 'voice'] as const;
 export type JobName = typeof JOBS[number];
 
 export const JOB_UNIT = '/etc/systemd/system/cakeagent-job@.service';
@@ -75,27 +75,34 @@ const DONE_TEXT: Record<JobName, [ok: string, failed: string]> = {
   browser: ['✅ The browser is set up. I can now open websites for you.', '❌ Setting up the browser failed.'],
   privsep: ['✅ Privilege split is on. My shell now runs as a separate, more limited user.', '❌ Turning on the privilege split failed.'],
   cloudtools: ['✅ Cloud tools are installed. We can connect your cloud drive now.', '❌ Installing the cloud tools failed.'],
+  voice: ['✅ Speech recognition is installed.', '❌ Setting up speech recognition failed.'],
 };
+
+// What the bot does itself once a job has finished (e.g. voice: the TTS
+// install and the setting). Registered at startup, so it runs after a restart too.
+const followUps = new Map<JobName, (ok: boolean, chatId: string) => Promise<void>>();
+export function onJobDone(name: JobName, fn: (ok: boolean, chatId: string) => Promise<void>): void { followUps.set(name, fn); }
 
 /**
  * Watch the pending job and report it once. Called after starting a job and
  * at startup (the update and privsep jobs restart the bot while they run).
  */
-export function watchPendingJob(send: (chatId: string, text: string) => Promise<void>, intervalMs = 5000): () => void {
+export function watchPendingJob(send: (chatId: string, text: string) => Promise<void>, intervalMs = 5000, dir = JOB_DIR): () => void {
   let timer: NodeJS.Timeout | null = null;
   const tick = async () => {
     const p = pendingJob();
     if (!p) { stop(); return; }
-    const statusPath = join(JOB_DIR, `${p.name}.json`);
+    const statusPath = join(dir, `${p.name}.json`);
     const r = existsSync(statusPath) ? parseJobResult(readFileSync(statusPath, 'utf-8'), p.requestedAt) : null;
     if (r?.state === 'done') {
       setKv(PENDING_KEY, '');
       stop();
       let tail = '';
-      try { tail = summarizeLog(readFileSync(join(JOB_DIR, `${p.name}.log`), 'utf-8')); } catch { /* no log */ }
+      try { tail = summarizeLog(readFileSync(join(dir, `${p.name}.log`), 'utf-8')); } catch { /* no log */ }
       const [ok, failed] = DONE_TEXT[p.name];
       const text = r.rc === 0 ? `${ok}${tail ? `\n\n${tail}` : ''}` : `${failed}\n\n${tail || '(no log)'}`;
       await send(p.chatId, text).catch(err => log.warn({ context: 'jobs', err: (err as Error).message }, 'Job report failed'));
+      await followUps.get(p.name)?.(r.rc === 0, p.chatId).catch(err => log.warn({ context: 'jobs', err: (err as Error).message }, 'Job follow-up failed'));
       return;
     }
     if (Date.now() / 1000 - p.requestedAt > GIVE_UP_MS / 1000) {
@@ -117,6 +124,7 @@ const JOB_CARD: Record<JobName, { title: string; detail: string }> = {
   browser: { title: '🌐 Set up the browser', detail: 'Installs Podman and builds the isolated browser container (a few minutes, ~500 MB).' },
   privsep: { title: '🔒 Turn on the privilege split', detail: 'My shell runs as a second, limited user that cannot read my keys or database. I restart; conversations start fresh, memory is kept.' },
   cloudtools: { title: '☁️ Install cloud tools', detail: 'Installs rclone (official release, checksum-verified) and restic, for your cloud drive and backups.' },
+  voice: { title: '🎙 Set up speech recognition', detail: 'Installs ffmpeg, builds whisper.cpp from a pinned release and downloads the speech model (checksum-verified). Audio stays on your server. A few minutes.' },
 };
 
 export function jobTools(state: RunState, chatId: string, send: (chatId: string, text: string) => Promise<void>): Array<SdkMcpToolDefinition<any>> { // eslint-disable-line @typescript-eslint/no-explicit-any
@@ -125,7 +133,8 @@ export function jobTools(state: RunState, chatId: string, send: (chatId: string,
     tool(
       'server_job',
       'Run an admin job on the server that needs root, when the owner asks: "update" (newest release incl. installer), ' +
-      '"browser" (set up the isolated browser), "privsep" (privilege split, more isolation), "cloudtools" (rclone + restic, needed before connect_drive/backup). ' +
+      '"browser" (set up the isolated browser), "privsep" (privilege split, more isolation), "cloudtools" (rclone + restic, needed before connect_drive/backup), ' +
+      '"voice" (speech recognition: whisper.cpp + the speech model in voiceSttModel; run it again after changing that setting). ' +
       'The owner confirms with a button. ' +
       'The result is reported in the chat automatically, also after a restart.',
       { job: z.enum(JOBS) },

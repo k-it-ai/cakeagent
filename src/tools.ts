@@ -12,7 +12,7 @@ import type { RunState, CakeSettings } from './types.js';
 import { isValidModel } from './provider.js';
 import {
   CakeSettingsSchema, DEFAULT_SETTINGS, VALID_MODELS, VALID_THINKING_LEVELS,
-  VALID_TTS_VOICE_RE, VALID_STT_MODEL_RE, MAX_SKILL_BYTES, MAX_SCHEDULE_INTERVAL_MS, sanitizeMemory,
+  VALID_TTS_VOICE_RE, STT_MODELS, MAX_SKILL_BYTES, MAX_SCHEDULE_INTERVAL_MS, sanitizeMemory,
 } from './types.js';
 import { parseCronExpression, computeNextCronRun, cronToHuman } from './cron.js';
 import { isPathInside, canonicalPath, ensureSharedDir, isSafeOutboundUrl, isPublicIpAddress, sharedMode, untrustedBlock } from './security.js';
@@ -763,8 +763,8 @@ export function createTools(
           if (k === 'voiceTtsVoice' && !VALID_TTS_VOICE_RE.test(parsed as string)) {
             return { content: [{ type: 'text' as const, text: 'Invalid TTS voice format. Expected: xx-XX-NameNeural (e.g., en-US-AriaNeural)' }] };
           }
-          if (k === 'voiceSttModel' && !VALID_STT_MODEL_RE.test(parsed as string)) {
-            return { content: [{ type: 'text' as const, text: 'Invalid STT model name. Use lowercase letters, numbers and hyphens.' }] };
+          if (k === 'voiceSttModel' && !STT_MODELS.has(parsed as string)) {
+            return { content: [{ type: 'text' as const, text: `Invalid STT model. Valid: ${[...STT_MODELS].join(', ')}` }] };
           }
 
           store.saveSettings(validation.data);

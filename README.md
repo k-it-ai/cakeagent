@@ -79,10 +79,10 @@ You do not need SSH again. Tell the agent what you want and it walks you through
 | "Connect my Google Drive" (or Dropbox, OneDrive, iCloud Drive/Photos, Nextcloud) | It sends you the sign-in link. After you sign in, the browser lands on a page that does not load — copy that address and send it back. iCloud asks for your regular Apple ID password (app-specific passwords do not work) and the code Apple sends; turn on *Access iCloud Data on the Web* first (iPhone: Settings → Apple Account → iCloud). Apple makes rclone sign in again every 30 days; the agent reminds you a few days before. iCloud Photos is read-only, so receipts and backups need one of the other drives (one drive at a time). |
 | "Turn on the backup" | Needs the drive. You make up a backup password in your password manager and send it once; the first backup starts right away. |
 | "Restore the backup" | Lists the snapshots; you pick one and confirm with a button. |
-| "Set up the browser" / "Turn on the privilege split" | Runs the installer step as root on the server after you tap ✅. |
+| "Set up the browser" / "Turn on the privilege split" / "Set up voice" | Runs the installer step as root on the server after you tap ✅. |
 | `/update` | Installs the newest release, including installer changes. |
 
-Admin steps that need root run as short-lived systemd jobs (`cakeagent-job@<name>`) from a fixed list — `update`, `browser`, `privsep`, `cloudtools`. The agent can only ask for one; you confirm each with a button, and the result appears in the chat, also after a restart.
+Admin steps that need root run as short-lived systemd jobs (`cakeagent-job@<name>`) from a fixed list — `update`, `browser`, `privsep`, `cloudtools`, `voice`. The agent can only ask for one; you confirm each with a button (turning voice on in `/settings` is that tap), and the result appears in the chat, also after a restart.
 
 ### Claude authentication
 
@@ -248,7 +248,7 @@ Addresses and similar details you want reused ("my home address", "the office") 
 
 ### Voice
 
-Two separate toggles in `/settings` — **Voice In** (speech-to-text) and **Voice Out** (text-to-speech). Dependencies are installed automatically on first enable.
+Two separate toggles in `/settings` — **Voice In** (speech-to-text) and **Voice Out** (text-to-speech). The first time, the server installs ffmpeg, builds whisper.cpp from a pinned release and downloads the speech model (checksum-checked) into a root-owned folder, `/opt/cakeagent-whisper`; this takes a few minutes. Speech models: `tiny`, `base` (default), `small`, `medium`, `large-v3-turbo`, `large-v3` — after changing `voiceSttModel`, ask "set up voice" again.
 
 | | Provider | Runs where |
 |---|---|---|

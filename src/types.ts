@@ -232,7 +232,8 @@ export { redactSecrets } from './logger.js';
 
 export const VALID_THINKING_LEVELS = new Set(['off', 'low', 'medium', 'high']);
 export const VALID_TTS_VOICE_RE = /^[a-z]{2,3}-[A-Z]{2,4}-\w+Neural$/;
-export const VALID_STT_MODEL_RE = /^[a-z0-9-]{1,32}$/;
+// Speech models the voice job can download (setup.sh pins a sha256 for each).
+export const STT_MODELS = new Set(['tiny', 'base', 'small', 'medium', 'large-v3-turbo', 'large-v3']);
 export const MAX_SKILL_BYTES = 50 * 1024;
 export const MAX_SCHEDULE_INTERVAL_MS = 365 * 24 * 60 * 60_000;
 
@@ -246,7 +247,7 @@ export const CakeSettingsSchema = z.object({
   thinkingLevel: z.string().refine(v => VALID_THINKING_LEVELS.has(v), 'unsupported thinking level'),
   voiceReceive: z.boolean(),
   voiceSend: z.boolean(),
-  voiceSttModel: z.string().regex(VALID_STT_MODEL_RE, 'invalid STT model name'),
+  voiceSttModel: z.string().refine(v => STT_MODELS.has(v), 'unsupported STT model'),
   voiceTtsVoice: z.string().regex(VALID_TTS_VOICE_RE, 'invalid TTS voice'),
   allowedSenders: z.array(z.string().trim().min(1).max(64).regex(/^[^\r\n]+$/, 'must be a single line')).max(1000),
   rateLimitMax: z.number().int().min(1).max(10_000),

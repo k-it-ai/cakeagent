@@ -1,13 +1,14 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync, mkdirSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { initDb, closeDb, setKv } from '../src/store.js';
 import { initVaultWithKey } from '../src/vault.js';
 import { configValue, setConfig, setSecret } from '../src/secrets.js';
-import { parseJobResult, summarizeLog, isJobName } from '../src/jobs.js';
+import { parseJobResult, summarizeLog, isJobName, onJobDone, watchPendingJob } from '../src/jobs.js';
+import { STT_MODELS } from '../src/types.js';
 import { mailPreset, validHost, validCaldavUrl } from '../src/connectors/setup.js';
 import { parseQuestion, canAutoAnswer, callbackQuery, versionAtLeast, remoteSection, rcloneError, driveReminder } from '../src/connectors/drivesetup.js';
 import { driveConfigured, driveWritable } from '../src/connectors/drive.js';
@@ -37,6 +38,28 @@ test('jobs: only known jobs; stale results ignored', () => {
   assert.equal(parseJobResult(JSON.stringify({ state: 'done', rc: 0, started: now - 3600 }), now), null, 'previous run');
   assert.equal(parseJobResult(JSON.stringify({ state: 'weird' }), now), null);
   assert.equal(parseJobResult('garbage', now), null);
+});
+
+test('jobs: the report is sent, then the bot\'s own follow-up runs', async () => {
+  const dir = join(tmp, 'jobs');
+  mkdirSync(dir);
+  const now = Math.floor(Date.now() / 1000);
+  setKv('job:pending', JSON.stringify({ name: 'voice', chatId: '42', requestedAt: now }));
+  writeFileSync(join(dir, 'voice.json'), JSON.stringify({ job: 'voice', state: 'done', rc: 0, finished: now + 1 }));
+  writeFileSync(join(dir, 'voice.log'), '✅ Voice: whisper.cpp\n');
+  const events: string[] = [];
+  const done = new Promise<void>(ok => onJobDone('voice', async (good, chatId) => { events.push(`follow-up ${good} ${chatId}`); ok(); }));
+  watchPendingJob(async (chatId, text) => { events.push(`sent ${chatId} ${text.split('\n')[0]}`); }, 5, dir);
+  await done;
+  assert.deepEqual(events, ['sent 42 ✅ Speech recognition is installed.', 'follow-up true 42']);
+});
+
+test('voice: the models offered are exactly those setup.sh has a checksum for', () => {
+  const src = readFileSync(new URL('../setup.sh', import.meta.url), 'utf-8');
+  const body = src.slice(src.indexOf('whisper_model_sha() {'), src.indexOf('*) return 1 ;;', src.indexOf('whisper_model_sha() {')));
+  const pinned = [...body.matchAll(/^\s+([a-z0-9.-]+)\)\s+echo ([0-9a-f]{64}) ;;$/gm)].map(m => m[1]);
+  assert.deepEqual(pinned.sort(), [...STT_MODELS].sort());
+  assert.match(src, /^WHISPER_COMMIT="[0-9a-f]{40}"$/m);
 });
 
 test('jobs: log summary drops colors and npm noise', () => {

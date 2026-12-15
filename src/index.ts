@@ -11,7 +11,7 @@ import {
 } from './usage.js';
 import type { Lane, RateLimitInfo, UsageAlert } from './usage.js';
 import { safeUpdate, savePendingUpdate, takePendingUpdate, writeHealthMarker, whatsNew, whatsNewText } from './update.js';
-import { jobTools, jobsAvailable, pendingJob, startJob, watchPendingJob } from './jobs.js';
+import { jobTools, jobsAvailable, onJobDone, pendingJob, startJob, watchPendingJob } from './jobs.js';
 import { connectionTools } from './connectors/setup.js';
 import { driveReminder, driveSetupTools } from './connectors/drivesetup.js';
 import { backupConfigured, backupDue, backupReport, backupRunning, checkDue, lastBackup, lastCheck, runBackup, runBackupCheck } from './backup.js';
@@ -572,54 +572,34 @@ async function selfUpdate(chatId: string): Promise<void> {
 }
 
 let voiceSetupInProgress = false;
+const VOICE_TOGGLE_KEY = 'voice:toggle';
 
+// Speech recognition needs root (ffmpeg, a whisper.cpp build, the model), so
+// it runs as the "voice" job; when it is done the bot installs edge-tts into
+// its own venv and turns the setting on (onJobDone in main).
 async function installVoiceDeps(chatId: string, toggleKey: 'voiceReceive' | 'voiceSend' = 'voiceReceive'): Promise<void> {
   if (voiceSetupInProgress) {
     await telegram.send(chatId, 'Voice setup is already running. Please wait for it to finish.');
     return;
   }
   voiceSetupInProgress = true;
-  const apt = (pkgs: string[]) => runCmd('sudo', ['apt-get', 'install', '-y', ...pkgs], {
-    env: { ...process.env, DEBIAN_FRONTEND: 'noninteractive' },
-  });
-
   try {
-    await runCmd('sudo', ['apt-get', 'install', '-f', '-y'], {
-      env: { ...process.env, DEBIAN_FRONTEND: 'noninteractive' },
-    });
-    await apt(['ffmpeg', 'cmake', 'g++', 'git']);
-
-    // STT: whisper model (match the configured model, not always `base`)
-    const modelsDir = join(config.dataDir, 'models');
-    mkdirSync(modelsDir, { recursive: true });
-    const modelName = store.loadSettings().voiceSttModel || 'base';
-    if (!/^[a-z0-9-]{1,32}$/.test(modelName)) throw new Error('Invalid STT model name in settings');
-    const modelPath = join(modelsDir, `ggml-${modelName}.bin`);
-    if (!existsSync(modelPath)) {
-      await telegram.send(chatId, `Downloading whisper model (${modelName})...`);
-      await runCmd('curl', ['-fL', '-o', modelPath,
-        `https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-${modelName}.bin`]);
-    }
-
-    // STT: whisper-cli
-    const whisperDir = resolve('whisper.cpp');
-    const whisperBin = join(whisperDir, 'build', 'bin', 'whisper-cli');
-    if (!existsSync(whisperBin)) {
-      if (!existsSync(join(whisperDir, 'CMakeLists.txt'))) {
-        await telegram.send(chatId, 'Cloning whisper.cpp...');
-        await runCmd('git', ['clone', '--depth', '1', 'https://github.com/ggerganov/whisper.cpp.git', whisperDir]);
+    if (!(await checkVoiceDeps(store.loadSettings())).stt) {
+      if (!jobsAvailable()) {
+        await telegram.send(chatId, 'Voice needs one step as root on the server: sudo bash /opt/cakeagent/setup.sh voice — then turn it on again.');
+        return;
       }
-      const buildDir = join(whisperDir, 'build');
-      mkdirSync(buildDir, { recursive: true });
-      await telegram.send(chatId, 'Building whisper-cli (this may take a few minutes)...');
-      await runCmd('cmake', ['-S', whisperDir, '-B', buildDir], { timeout: 120_000 });
-      await runCmd('cmake', ['--build', buildDir, '--config', 'Release', '-j4'], { timeout: 600_000 });
+      store.setKv(VOICE_TOGGLE_KEY, toggleKey);
+      await startJob('voice', chatId);
+      store.logAudit('server_job', 'voice');
+      watchPendingJob((c, t) => telegram.send(c, t));
+      await telegram.send(chatId, 'Installing speech recognition on the server (a few minutes). I will tell you when it is ready.');
+      return;
     }
 
     // TTS: Python edge-tts (the npm package is abandoned). Install into a
     // project-local virtualenv because the systemd unit sets ProtectHome=true,
     // which hides ~/.local from the running service.
-    await apt(['python3-venv']);
     const venvDir = join(config.dataDir, 'venv');
     if (!existsSync(join(venvDir, 'bin', 'python'))) {
       await runCmd('python3', ['-m', 'venv', venvDir], { timeout: 120_000 });
@@ -1614,6 +1594,11 @@ async function main() {
     if (pending) telegram.send(pending.chatId, `✅ Back up. ${pending.message}`).catch(() => {});
   }, 20_000).unref();
   // A root job (update, privsep) may have restarted us: report it when done.
+  onJobDone('voice', async (ok, chatId) => {
+    const key = store.getKv(VOICE_TOGGLE_KEY);
+    store.setKv(VOICE_TOGGLE_KEY, '');
+    if (ok && (key === 'voiceReceive' || key === 'voiceSend')) await installVoiceDeps(chatId, key);
+  });
   if (pendingJob()) watchPendingJob((c, t) => telegram.send(c, t));
   const restored = takeRestoreNote();
   if (restored) telegram.send(config.telegramChatId, restored).catch(() => {});

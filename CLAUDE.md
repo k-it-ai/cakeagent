@@ -11,7 +11,7 @@ Minimal, secure personal AI assistant built on the Claude Agent SDK. Connects to
 - **Telegram**: Raw `fetch()` — no framework, 0 deps
 - **Mail/Calendar**: `imapflow` (IMAP IDLE), `nodemailer` (SMTP + MailComposer), `tsdav` (CalDAV)
 - **External CLIs (optional)**: `rclone` (cloud files), `restic` (backup), `podman` + agent-browser (browser), `rsvg-convert` (avatar)
-- **Voice (optional)**: `edge-tts` for TTS, local `whisper-cli` for STT — no API keys
+- **Voice (optional)**: `edge-tts` for TTS (bot's venv), local `whisper-cli` for STT — built by the `voice` root job from a pinned whisper.cpp commit into root-owned `/opt/cakeagent-whisper`, model sha256-checked — no API keys
 - **Security**: `src/security.ts` (URL/IP validation), `src/scheduler.ts` (schedule advancement)
 
 ## Directory Layout
@@ -44,7 +44,7 @@ src/browser.ts      — agent-browser in rootless Podman; container/browser.Cont
 src/persona.ts      — SVG avatar check + render, set_persona
 src/backup.ts       — Nightly restic backup, monthly test read (check --read-data-subset=N/12), /backup
 src/restore.ts      — setup_backup / restore_backup tools; restore into data/.restore, vault re-encryption, swap, restart
-src/jobs.ts         — Root jobs (cakeagent-job@<name>: update, browser, privsep, cloudtools): server_job tool, status polling
+src/jobs.ts         — Root jobs (cakeagent-job@<name>: update, browser, privsep, cloudtools, voice): server_job tool, status polling, onJobDone follow-ups
 src/update.ts       — Safe update: signed tags (optional), tests, rollback, health marker
 src/privsep.ts      — Opt-in: spawn Claude Code as cakeagent-agent via sudo
 src/mcpproxy.ts     — Under privsep: external MCP servers run as cakeagent-mcp (sudo), relayed in-process (McpServer per run, pooled clients)
@@ -152,7 +152,7 @@ npm test             # Run test suite (tsx)
 - **Secret capture**: `ask_secret` arms a per-chat capture; the next main-chat message is intercepted in `handleUpdate` before storage/agent, deleted from Telegram, validated, stored in the vault. Any `/command` ends capture (`/cancel` swallowed, others still run). `setup.sh secret <name>` is the SSH alternative (.env, root 600)
 - **Logins**: `fill_secret` only types `login:<site>` when the page URL is https on that site; `capture_secret` needs an approval card; all browser output is scrubbed of stored secret values
 - **Browser**: rootless Podman, read-only, `--cap-drop=ALL`, no-new-privileges, host loopback blocked (LAN still reachable), Luhn card refusal
-- **Root jobs**: the agent can only *ask* for one of four fixed jobs via `server_job` (approval card). The orchestrator runs `sudo -n bash /usr/local/lib/cakeagent/setup.sh run-job <name>`, which only does `systemctl start --no-block cakeagent-job@<name>`; the job (root, oneshot) runs a private copy of the helper and writes `/run/cakeagent-jobs/<name>.{json,log}`. Bash hooks deny `run-job` and `setup.sh job`; the helper's systemctl subcommand refuses all `cakeagent*` units
+- **Root jobs**: the agent can only *ask* for one of five fixed jobs via `server_job` (approval card). The orchestrator runs `sudo -n bash /usr/local/lib/cakeagent/setup.sh run-job <name>`, which only does `systemctl start --no-block cakeagent-job@<name>`; the job (root, oneshot) runs a private copy of the helper and writes `/run/cakeagent-jobs/<name>.{json,log}`. Bash hooks deny `run-job` and `setup.sh job`; the helper's systemctl subcommand refuses all `cakeagent*` units
 - **Restore**: approval card; restic restores into `data/.restore` (0700, closed to the agent and excluded from backups); database integrity-checked and vault rows re-encrypted to this server's key before any file moves; drive login, backup settings, Telegram offset and group CLAUDE.md files are kept; replaced files go to `data/.pre-restore` (7 days)
 - **Privilege split (opt-in)**: `setup.sh privsep` + `CAKEAGENT_AGENT_USER` → Claude Code spawned via `sudo -u cakeagent-agent` (env names only in argv); data/ closed to it except tmp/downloads. Stops the service and both users' processes first, refuses symlinked top-level dirs, and changes ownership/ACLs with `find ! -type l` (no symlink following as root)
 - **Signed updates (optional)**: `/etc/cakeagent/allowed_signers` → only SSH-signed `v*` tags are installed. Trust decisions run as root in a root-only bare mirror (`/var/lib/cakeagent/release.git`) fetched from `/etc/cakeagent/upstream` (https only), with system/global config ignored, hooks off, replace refs off and `gpg.ssh.program` pinned; the verified commit reaches the checkout as a bundle, and the helper + unit are taken from the mirror, never from the agent-writable checkout
