@@ -685,7 +685,21 @@ test('adversarial: the model key in the inherited environment cannot be printed'
     assert.ok(findBashDeny(c), c);
   }
   for (const c of ['set -euo pipefail', 'export FOO=bar && echo $FOO', 'env NODE_ENV=production npm run build', 'npm run env',
-    'echo $USER $HOME', 'cat /proc/meminfo', 'jq .name package.json', 'grep -r token notes/']) {
+    'echo $USER $LANG', 'cat /proc/meminfo', 'jq .name package.json', 'grep -r token notes/']) {
     assert.equal(findBashDeny(c), null, c);
+  }
+});
+
+test('bash: ~ and $HOME are the agent home under the privilege split, the install root otherwise', () => {
+  const saved = { home: process.env.HOME, user: process.env.CAKEAGENT_AGENT_USER };
+  try {
+    process.env.HOME = process.cwd(); // the service user's home is the install root
+    delete process.env.CAKEAGENT_AGENT_USER;
+    for (const c of ['echo $HOME', 'touch ~/.npmrc', 'ls $HOME/node_modules']) assert.ok(findBashDeny(c), c);
+    process.env.CAKEAGENT_AGENT_USER = 'cakeagent-agent';
+    for (const c of ['echo $HOME', 'ls ~/.cache', 'mkdir -p $HOME/work']) assert.equal(findBashDeny(c), null, c);
+  } finally {
+    if (saved.home === undefined) delete process.env.HOME; else process.env.HOME = saved.home;
+    if (saved.user === undefined) delete process.env.CAKEAGENT_AGENT_USER; else process.env.CAKEAGENT_AGENT_USER = saved.user;
   }
 });

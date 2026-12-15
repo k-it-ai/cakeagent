@@ -7,6 +7,7 @@ import { requestApproval, DEFAULT_APPROVAL_TIMEOUT_MS } from './approvals.js';
 import { bashApproval, mcpApproval, taintSource } from './policy.js';
 import { neverAllow, ruleFor, setRule } from './rules.js';
 import { homedir } from 'node:os';
+import { agentUser } from './privsep.js';
 import { join, resolve, isAbsolute } from 'node:path';
 
 // Normalize command for pattern matching. Quotes and backslashes are removed
@@ -36,6 +37,12 @@ const SELF_PROTECTED_PATHS = [
   new RegExp(`^${escapeRegExp(HELPER_DIR)}(?:/|$)`),
 ];
 
+// The home Bash sees: under the privilege split sudo gives the agent user its
+// own (setup.sh: <install>/agent-home), otherwise it is the service user's.
+function agentHome(): string {
+  return agentUser() ? join(PROJECT_ROOT, 'agent-home') : homedir();
+}
+
 /** Split a normalized command into path-like tokens (redirections included). */
 function bashTokens(cmd: string): string[] {
   const tokens: string[] = [];
@@ -62,9 +69,9 @@ function tokenCandidates(token: string, baseDir: string, extraDirs: string[] = [
   // Expand the two shell variables whose values we actually know. Other
   // variables are left unresolved rather than guessed; the static hook cannot
   // be a sandbox for arbitrary interpreter code (see README security notes).
-  if (token === '$HOME' || token === '${HOME}') token = homedir();
-  else if (token.startsWith('$HOME/')) token = homedir() + token.slice(5);
-  else if (token.startsWith('${HOME}/')) token = homedir() + token.slice(7);
+  if (token === '$HOME' || token === '${HOME}') token = agentHome();
+  else if (token.startsWith('$HOME/')) token = agentHome() + token.slice(5);
+  else if (token.startsWith('${HOME}/')) token = agentHome() + token.slice(7);
   else if (token === '$PWD' || token === '${PWD}') token = baseDir;
   else if (token.startsWith('$PWD/')) token = baseDir + token.slice(4);
   else if (token.startsWith('${PWD}/')) token = baseDir + token.slice(6);
@@ -75,7 +82,7 @@ function tokenCandidates(token: string, baseDir: string, extraDirs: string[] = [
   };
 
   if (isAbsolute(token)) add(resolve(token));
-  else if (token.startsWith('~/')) add(resolve(homedir(), token.slice(2)));
+  else if (token.startsWith('~/')) add(resolve(agentHome(), token.slice(2)));
   else if (token.startsWith('~')) return [];
   else {
     add(resolve(baseDir, token));
