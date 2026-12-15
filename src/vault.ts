@@ -36,8 +36,14 @@ function readKeyFile(path: string): Buffer | null {
   }
 }
 
+const VAULT_TABLE = `CREATE TABLE IF NOT EXISTS vault (
+    name TEXT PRIMARY KEY, kind TEXT NOT NULL, iv BLOB NOT NULL, tag BLOB NOT NULL,
+    data BLOB NOT NULL, updated_at INTEGER NOT NULL)`;
+
 export function initVault(dataDir: string): boolean {
   const credDir = process.env.CREDENTIALS_DIRECTORY;
+  getDb().exec(VAULT_TABLE);
+  const sample = getDb().prepare('SELECT name FROM vault LIMIT 1').get() as { name: string } | undefined;
   try {
     // Read directly instead of checking first, so the file cannot change
     // between the check and the read.
@@ -46,33 +52,35 @@ export function initVault(dataDir: string): boolean {
       key = fromCred;
     } else {
       const devKey = join(dataDir, 'vault.key');
-      try {
-        writeFileSync(devKey, randomBytes(32), { mode: 0o600, flag: 'wx' });
-      } catch (err) {
-        if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+      // A new key only for an empty vault: entries without their key means
+      // the systemd credential did not load, and a fresh key would hide them.
+      if (!sample) {
+        try {
+          writeFileSync(devKey, randomBytes(32), { mode: 0o600, flag: 'wx' });
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+        }
       }
       key = readKeyFile(devKey);
-      if (!key) throw new Error('data/vault.key is not a regular file');
+      if (!key) throw new Error('the vault has entries but its key (systemd credential cakeagent-vault) did not load');
       log.warn({ context: 'vault' }, 'No systemd credential; using data/vault.key (development mode)');
     }
     if (key.length !== 32) throw new Error('vault key must be 32 bytes');
+    if (sample) {
+      try { vaultGet(sample.name); } catch { throw new Error('the vault key does not open the stored entries'); }
+    }
   } catch (err) {
     key = null;
     log.error({ context: 'vault', err: (err as Error).message }, 'Vault unavailable');
     return false;
   }
-  getDb().exec(`CREATE TABLE IF NOT EXISTS vault (
-    name TEXT PRIMARY KEY, kind TEXT NOT NULL, iv BLOB NOT NULL, tag BLOB NOT NULL,
-    data BLOB NOT NULL, updated_at INTEGER NOT NULL)`);
   return true;
 }
 
 /** For tests. */
 export function initVaultWithKey(k: Buffer): void {
   key = k;
-  getDb().exec(`CREATE TABLE IF NOT EXISTS vault (
-    name TEXT PRIMARY KEY, kind TEXT NOT NULL, iv BLOB NOT NULL, tag BLOB NOT NULL,
-    data BLOB NOT NULL, updated_at INTEGER NOT NULL)`);
+  getDb().exec(VAULT_TABLE);
 }
 
 function need(): Buffer {

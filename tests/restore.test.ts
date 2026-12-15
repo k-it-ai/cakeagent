@@ -181,3 +181,30 @@ test('restore: shared group folders get group access, symlinks untouched', () =>
     assert.equal(mode(join(t, 'outside')), 0o600, 'link target unchanged');
   } finally { rmSync(t, { recursive: true, force: true }); }
 });
+
+test('vault: no fresh key over existing entries; a wrong key is refused', () => {
+  const t = mkdtempSync(join(tmpdir(), 'cakeagent-vk-'));
+  const savedCred = process.env.CREDENTIALS_DIRECTORY;
+  try {
+    delete process.env.CREDENTIALS_DIRECTORY;
+    initDb(t);
+    assert.ok(initVault(t));
+    vaultSet('secret.mail_password', 'secret', 'pw1');
+    closeDb();
+    // The credential did not load and the dev key is gone: refuse, create nothing
+    rmSync(join(t, 'vault.key'));
+    initDb(t);
+    assert.equal(initVault(t), false);
+    assert.ok(!existsSync(join(t, 'vault.key')));
+    // A credential that is not this vault's key
+    const cred = join(t, 'cred');
+    mkdirSync(cred);
+    writeFileSync(join(cred, 'cakeagent-vault'), randomBytes(32));
+    process.env.CREDENTIALS_DIRECTORY = cred;
+    assert.equal(initVault(t), false);
+    closeDb();
+  } finally {
+    if (savedCred === undefined) delete process.env.CREDENTIALS_DIRECTORY; else process.env.CREDENTIALS_DIRECTORY = savedCred;
+    rmSync(t, { recursive: true, force: true });
+  }
+});

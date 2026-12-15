@@ -130,7 +130,7 @@ if (!Number.isFinite(nodeMajor) || nodeMajor < 22) {
 const config = loadConfig();
 store.initDb(config.dataDir);
 initVoice(config.dataDir);
-initVault(config.dataDir);
+const vaultOk = initVault(config.dataDir);
 store.registerGroup(
   { chatId: config.telegramChatId, name: 'Main', folder: 'main', trigger: '' },
   { allowFolderTakeover: true },
@@ -1617,6 +1617,10 @@ async function main() {
   if (pendingJob()) watchPendingJob((c, t) => telegram.send(c, t));
   const restored = takeRestoreNote();
   if (restored) telegram.send(config.telegramChatId, restored).catch(() => {});
+  if (!vaultOk) {
+    telegram.send(config.telegramChatId, '⚠️ My vault did not open, so stored passwords and keys are unavailable. ' +
+      'On the server: `journalctl -u cakeagent | grep -i vault`.').catch(() => {});
+  }
 
   for await (const update of telegram.poll(abortController.signal)) {
     try {
