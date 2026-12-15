@@ -130,6 +130,23 @@ export async function runAgent(
   deps: AgentDeps,
   onText?: (text: string) => Promise<void>,
 ): Promise<{ sessionId: string; result: string }> {
+  try {
+    return await runOnce(params, deps, onText);
+  } catch (err) {
+    // The stored session is gone (privilege split turned on: another home;
+    // a restore; a cleaned ~/.claude): start a fresh one instead of failing
+    // every message. Memory is not in the session, so nothing is lost.
+    if (!params.sessionId || !/No conversation found with session ID/.test((err as Error).message)) throw err;
+    log.warn({ context: 'agent', group: params.groupFolder }, 'Stored session not found; starting a new one');
+    return runOnce({ ...params, sessionId: undefined }, deps, onText);
+  }
+}
+
+async function runOnce(
+  params: AgentRunParams,
+  deps: AgentDeps,
+  onText?: (text: string) => Promise<void>,
+): Promise<{ sessionId: string; result: string }> {
   if (!/^[a-zA-Z0-9_-]{1,50}$/.test(params.groupFolder)) {
     throw new Error('Invalid group folder');
   }
