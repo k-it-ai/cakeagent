@@ -140,13 +140,21 @@ export async function proposeInvite(p: Omit<InvitePayload, 'kind'>): Promise<num
 
 // --- Buttons ----------------------------------------------------------------------
 
+// A second tap shows the card as the first one left it.
+const MAIL_DONE: Record<string, string> = {
+  sent: '✅ *Sent*',
+  discarded: '🗑 *Discarded*',
+  replaced: '✉️ *Replaced by a newer draft below*',
+};
+
 /** A tap on a draft or invite card. Returns the new card text (buttons gone). */
 export async function handleCardButton(data: string): Promise<{ text: string; toast: string; buttons?: Button[][] }> {
   const m = /^(dr|iv):(\d{1,9}):([sedx0-2])$/.exec(data);
   const c = m ? getCard(Number(m[2])) : null;
   if (!m || !c || !deps) return { text: 'This card is no longer open.', toast: 'No longer open' };
   if (c.status !== 'open' && c.status !== 'editing') {
-    return { text: c.payload.kind === 'mail' ? mailCardText(c.payload.mail, `✉️ *${c.status[0]!.toUpperCase()}${c.status.slice(1)}*`) : `${inviteCardText(c.payload)}\n\n_(${c.status})_`, toast: `Already ${c.status}` };
+    const label = MAIL_DONE[c.status] ?? `✉️ *${c.status[0]!.toUpperCase()}${c.status.slice(1)}*`;
+    return { text: c.payload.kind === 'mail' ? mailCardText(c.payload.mail, label) : `${inviteCardText(c.payload)}\n\n_(${c.status})_`, toast: `Already ${c.status}` };
   }
   if (c.payload.kind === 'mail' && m[1] === 'dr') {
     const mail = c.payload.mail;

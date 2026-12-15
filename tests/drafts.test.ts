@@ -49,6 +49,7 @@ test('draft card: send is the approval, exactly what was shown', async () => {
   assert.deepEqual(sent[0], mail);
   const again = await handleCardButton(`dr:${id}:s`);
   assert.equal(again.toast, 'Already sent');
+  assert.equal(again.text, ok.text, 'a second tap leaves the card as the first one did');
   assert.equal(sent.length, 1, 'a double tap sends once');
 });
 
