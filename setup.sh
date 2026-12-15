@@ -874,8 +874,9 @@ if [ "${1:-}" = "uninstall" ]; then
   echo "   - Stop and remove systemd service"
   echo "   - Delete $INSTALL_DIR (code, data, config, everything)"
   echo "   - Delete system user '$SERVICE_USER' and its home"
-  echo "   - Remove sudoers entry"
-  echo "   - Remove any packages the agent installed (ffmpeg, whisper.cpp, Python venv)"
+  echo "   - Remove sudoers entry, root helper, root jobs and the vault key"
+  echo "   - Remove the document libraries ($DOCS_VENV)"
+  echo "   System packages (ffmpeg, rclone, restic, podman, …) stay installed."
   echo ""
   read -rp "   Type 'yes' to confirm: " CONFIRM
   if [ "$CONFIRM" != "yes" ]; then
@@ -885,15 +886,17 @@ if [ "${1:-}" = "uninstall" ]; then
 
   echo ""
 
-  sudo systemctl stop "$SERVICE_NAME" 2>/dev/null || true
+  sudo systemctl stop "$SERVICE_NAME" 'cakeagent-job@*' 2>/dev/null || true
   sudo systemctl disable "$SERVICE_NAME" 2>/dev/null || true
-  sudo rm -f "/etc/systemd/system/${SERVICE_NAME}.service"
+  sudo rm -rf "/etc/systemd/system/${SERVICE_NAME}.service" "/etc/systemd/system/${SERVICE_NAME}.service.d" \
+    /etc/systemd/system/cakeagent-job@.service /etc/systemd/system/cakeagent-job@.service.d
   sudo systemctl daemon-reload 2>/dev/null || true
-  echo "   ✅ Service removed"
+  echo "   ✅ Service and root jobs removed"
 
   sudo rm -f "/etc/sudoers.d/$SERVICE_NAME"
-  sudo rm -rf "$HELPER_DIR"
-  echo "   ✅ Sudoers entry and root helper removed"
+  sudo rm -rf "$HELPER_DIR" "$JOB_DIR" /etc/cakeagent /var/lib/cakeagent
+  sudo rm -f /etc/credstore.encrypted/cakeagent-vault /etc/credstore/cakeagent-vault
+  echo "   ✅ Sudoers entry, root helper, update mirror and vault key removed"
 
   for u in "$MCP_USER" "$AGENT_USER"; do
     if id "$u" &>/dev/null; then
