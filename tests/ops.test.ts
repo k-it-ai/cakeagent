@@ -223,3 +223,14 @@ test('agent env: git in a group folder never reaches the install checkout; bot t
   assert.equal(env.TELEGRAM_BOT_TOKEN, undefined);
   delete process.env.TELEGRAM_BOT_TOKEN;
 });
+
+test('provider env: OpenRouter answers are capped at 32k tokens unless the owner set a cap', async () => {
+  const { providerEnv } = await import('../src/provider.js');
+  const saved = process.env.CLAUDE_CODE_MAX_OUTPUT_TOKENS;
+  delete process.env.CLAUDE_CODE_MAX_OUTPUT_TOKENS;
+  assert.equal(providerEnv('openrouter').CLAUDE_CODE_MAX_OUTPUT_TOKENS, '32000');
+  process.env.CLAUDE_CODE_MAX_OUTPUT_TOKENS = '8000';
+  assert.equal(providerEnv('openrouter').CLAUDE_CODE_MAX_OUTPUT_TOKENS, '8000');
+  assert.deepEqual(providerEnv('api'), {});
+  if (saved === undefined) delete process.env.CLAUDE_CODE_MAX_OUTPUT_TOKENS; else process.env.CLAUDE_CODE_MAX_OUTPUT_TOKENS = saved;
+});

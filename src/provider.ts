@@ -54,5 +54,9 @@ export function providerEnv(provider: Provider): Record<string, string> {
     ANTHROPIC_DEFAULT_HAIKU_MODEL: providerModelId(MODELS.haiku, provider),
     ANTHROPIC_DEFAULT_SONNET_MODEL: providerModelId(MODELS.sonnet, provider),
     ANTHROPIC_DEFAULT_OPUS_MODEL: providerModelId(MODELS.opus, provider),
+    // OpenRouter holds back credit for the whole max_tokens of every request
+    // in flight (Claude Code asks for up to 128k), so a modest balance refused
+    // short answers. 32k still fits any single answer we produce.
+    CLAUDE_CODE_MAX_OUTPUT_TOKENS: process.env.CLAUDE_CODE_MAX_OUTPUT_TOKENS || '32000',
   };
 }
