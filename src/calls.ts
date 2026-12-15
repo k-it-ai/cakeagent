@@ -15,7 +15,7 @@ import { untrustedBlock } from './security.js';
 import type { SdkMcpToolDefinition } from '@anthropic-ai/claude-agent-sdk';
 import * as z from 'zod';
 import { getDb, getKv, setKv, logAudit, loadSettings, checkRateLimit } from './store.js';
-import { configValue, getSecret } from './secrets.js';
+import { configValue } from './secrets.js';
 import { ownerOkIfTainted, requestApproval } from './approvals.js';
 import { log } from './logger.js';
 import type { RunState } from './types.js';
@@ -366,7 +366,7 @@ export function callSetupTools(state: RunState): Array<SdkMcpToolDefinition<any>
             }
             case 'import_twilio': {
               if (!a.number || !E164.test(a.number) || !a.account_sid) return text('Need number (+49…) and account_sid (AC…).');
-              const token = getSecret('twilio_auth_token');
+              const token = configValue('TWILIO_AUTH_TOKEN');
               if (!token) return text('First ask_secret name "twilio_auth_token" (Twilio Console → Account Info → Auth Token).');
               const n = await vapi('/phone-number', { method: 'POST', body: JSON.stringify(twilioImportBody(a.number, a.account_sid, token)) });
               setKv('calls:phone_number_id', String(n.id));
@@ -376,7 +376,7 @@ export function callSetupTools(state: RunState): Array<SdkMcpToolDefinition<any>
             case 'connect_sip': {
               const server = a.preset ? SIP_PRESETS[a.preset] : a.server;
               if (!a.number || !E164.test(a.number) || !a.username || !server) return text('Need number (+49…), username, and preset or server.');
-              const password = getSecret('sip_password');
+              const password = configValue('SIP_PASSWORD');
               if (!password) return text('First ask_secret name "sip_password" (the SIP password from the provider\'s settings).');
               const cred = await vapi('/credential', { method: 'POST', body: JSON.stringify(sipCredentialBody(server, a.username, password)) });
               const n = await vapi('/phone-number', { method: 'POST', body: JSON.stringify(sipNumberBody(a.number, String(cred.id))) });

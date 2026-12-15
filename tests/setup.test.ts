@@ -134,3 +134,21 @@ test('drive: iCloud Photos is read-only', () => {
   setConfig('RCLONE_READONLY', '');
   assert.equal(driveWritable({}), true);
 });
+
+test('mail setup: a password stored over SSH (.env) counts like one from the chat', async () => {
+  const { connectionTools } = await import('../src/connectors/setup.js');
+  const state = { currentGroupFolder: 'main' } as import('../src/types.js').RunState;
+  const connect = connectionTools(state, () => {}).find(t => t.name === 'connect_mail')!;
+  const call = async () => ((await connect.handler({ address: 'a@gmx.net', confirm: true }, {})) as { content: Array<{ text: string }> }).content[0]!.text;
+  const vaultFree = process.env.MAIL_PASSWORD;
+  try {
+    const { vaultDelete } = await import('../src/vault.js');
+    vaultDelete('secret.mail_password');
+    delete process.env.MAIL_PASSWORD;
+    assert.match(await call(), /No password yet/);
+    process.env.MAIL_PASSWORD = 'from-setup-sh';
+    assert.doesNotMatch(await call(), /No password yet/, 'goes on to the approval card');
+  } finally {
+    if (vaultFree === undefined) delete process.env.MAIL_PASSWORD; else process.env.MAIL_PASSWORD = vaultFree;
+  }
+});

@@ -7,7 +7,7 @@
 import { tool } from '@anthropic-ai/claude-agent-sdk';
 import type { SdkMcpToolDefinition } from '@anthropic-ai/claude-agent-sdk';
 import * as z from 'zod';
-import { configValue, getSecret, setConfig, setSecret } from '../secrets.js';
+import { configValue, setConfig, setSecret } from '../secrets.js';
 import { requestApproval } from '../approvals.js';
 import { logAudit } from '../store.js';
 import { testMailLogin } from './mail.js';
@@ -84,7 +84,7 @@ export function connectionTools(state: RunState, onChanged: () => void): Array<S
           return text(`Settings: IMAP ${imap}:993, SMTP ${smtp}:${smtpPort}. ${preset?.note ?? 'Most providers need an app password for mail apps.'}\n` +
             'Next: ask_secret name "mail_password" with this note as its hint (no separate message), then call connect_mail again with the same settings and confirm=true.');
         }
-        const pass = getSecret('mail_password');
+        const pass = configValue('MAIL_PASSWORD');
         if (!pass) return text('No password yet: ask_secret name "mail_password" first.');
         const ok = await requestApproval({
           title: `📬 Connect mail ${a.address}`,
@@ -127,7 +127,7 @@ export function connectionTools(state: RunState, onChanged: () => void): Array<S
         const url = a.url ?? presetUrl;
         if (!url || !username) return text('Need the CalDAV URL and the username (usually the email address).');
         if (!validCaldavUrl(url)) return text('The calendar URL must be an https address of a public server.');
-        const pass = a.same_as_mail ? getSecret('mail_password') : getSecret('caldav_password');
+        const pass = a.same_as_mail ? configValue('MAIL_PASSWORD') : configValue('CALDAV_PASSWORD');
         if (!pass) return text(a.same_as_mail ? 'No mail password stored.' : 'No password yet: ask_secret name "caldav_password" first.');
         const ok = await requestApproval({
           title: `📅 Connect calendar ${username}`,

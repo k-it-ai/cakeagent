@@ -108,7 +108,10 @@ export async function requestSecret(chatId: string, name: string, label: string,
   await notifier.send(chatId,
     `🔑 *Send me your ${label}* as the next message.\n${hint ? hint + '\n' : ''}` +
     `I store it encrypted and delete your message right away. It never goes into the chat history or to the AI model.\n` +
-    `/cancel to stop. Prefer a terminal? Run \`sudo bash /opt/cakeagent/setup.sh secret ${name}\` instead.`);
+    // The terminal route writes .env (read via configValue); a one-time
+    // pasted address has no business there.
+    (name === 'oauth_reply' ? '/cancel to stop.'
+      : `/cancel to stop. Prefer a terminal? Run \`sudo bash /opt/cakeagent/setup.sh secret ${name}\`, then tell me here.`));
   let timedOut = false;
   const saved = await new Promise<boolean>(resolve => {
     const timer = setTimeout(() => { timedOut = true; release(chatId, timer); resolve(false); }, timeoutMs);

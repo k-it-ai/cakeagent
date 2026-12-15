@@ -270,7 +270,7 @@ export function driveSetupTools(state: RunState, dataDir: string): Array<SdkMcpT
                   'Tell them: open it, allow access; the browser then shows an error page ("cannot connect") — that is expected. ' +
                   'Copy that page\'s address. Then ask_secret name "oauth_reply" (label "the address of that error page") and call action "finish". The link works for 15 minutes.');
               }
-              const pass = getSecret('drive_password');
+              const pass = configValue('DRIVE_PASSWORD');
               if (!pass) return text('First ask_secret name "drive_password" (for iCloud: the regular Apple ID password — app-specific passwords do not work; for WebDAV: an app password if the server offers one).');
               const fields: Array<[string, string]> = [['type', a.provider]];
               let where = '';
