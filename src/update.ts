@@ -9,6 +9,21 @@ import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 export const ALLOWED_SIGNERS = '/etc/cakeagent/allowed_signers';
+export const UPSTREAM_FILE = '/etc/cakeagent/upstream';
+
+export interface Source { url: string; branch: string }
+
+/**
+ * Where `setup.sh update` takes releases from ("<https url> [branch]",
+ * root-owned). The preview reads it too, so both name the same commit.
+ */
+export function readUpstream(file = UPSTREAM_FILE): Source | null {
+  let line: string;
+  try { line = readFileSync(file, 'utf-8'); } catch { return null; }
+  const [url = '', branch = 'main'] = line.trim().split(/\s+/);
+  if (!/^https:\/\/\S+$/.test(url) || !/^[A-Za-z0-9._/-]+$/.test(branch) || branch.startsWith('-')) return null;
+  return { url, branch };
+}
 
 export type Run = (cmd: string, args: string[], opts?: { timeout?: number }) => Promise<string>;
 
@@ -38,13 +53,17 @@ function verifyArgs(signers: string, tag: string): string[] {
 }
 
 /** Resolve the commit to move to. Throws with a user-facing reason. */
-export async function resolveTarget(git: (args: string[]) => Promise<string>, signers: string | null): Promise<{ ref: string; label: string }> {
+export async function resolveTarget(git: (args: string[]) => Promise<string>, signers: string | null, source: Source | null = null): Promise<{ ref: string; label: string }> {
+  if (!signers && source) {
+    await git(['fetch', '--quiet', '--no-tags', source.url, `refs/heads/${source.branch}`]);
+    return { ref: (await git(['rev-parse', 'FETCH_HEAD'])).trim(), label: source.branch };
+  }
   if (!signers) {
     await git(['fetch', '--quiet', 'origin']);
     const upstream = (await git(['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}'])).trim();
     return { ref: (await git(['rev-parse', upstream])).trim(), label: upstream };
   }
-  await git(['fetch', '--quiet', '--tags', '--force', 'origin']);
+  await git(['fetch', '--quiet', '--tags', '--force', source?.url ?? 'origin']);
   const tags = sortVersionTags((await git(['tag', '--list', 'v*'])).split('\n').map(t => t.trim()).filter(Boolean));
   for (const tag of tags) {
     try {
@@ -62,10 +81,10 @@ export async function resolveTarget(git: (args: string[]) => Promise<string>, si
  * and the commit subjects from here to there. Empty list = up to date.
  * Read-only apart from the fetch.
  */
-export async function whatsNew(run: Run, opts: { signersFile?: string } = {}): Promise<{ label: string; subjects: string[]; total: number }> {
+export async function whatsNew(run: Run, opts: { signersFile?: string; upstreamFile?: string } = {}): Promise<{ label: string; subjects: string[]; total: number }> {
   const git = (args: string[]) => run('git', args, { timeout: 120_000 });
   const signers = existsSync(opts.signersFile ?? ALLOWED_SIGNERS) ? (opts.signersFile ?? ALLOWED_SIGNERS) : null;
-  const target = await resolveTarget(git, signers);
+  const target = await resolveTarget(git, signers, readUpstream(opts.upstreamFile));
   const out = await git(['log', '--no-merges', '--format=%s', `HEAD..${target.ref}`]);
   const all = out.split('\n').map(l => l.replace(/[\u0000-\u001f\u007f]/g, '').trim()).filter(Boolean);
   return { label: target.label, subjects: all.slice(0, 12).map(l => l.slice(0, 120)), total: all.length };
@@ -78,7 +97,7 @@ export function whatsNewText(n: { label: string; subjects: string[]; total: numb
     'The update runs the tests first and rolls back if anything fails.';
 }
 
-export async function safeUpdate(run: Run, opts: { signersFile?: string } = {}): Promise<UpdateResult> {
+export async function safeUpdate(run: Run, opts: { signersFile?: string; upstreamFile?: string } = {}): Promise<UpdateResult> {
   const git = (args: string[]) => run('git', args, { timeout: 120_000 });
   const signers = existsSync(opts.signersFile ?? ALLOWED_SIGNERS) ? (opts.signersFile ?? ALLOWED_SIGNERS) : null;
 
@@ -88,7 +107,7 @@ export async function safeUpdate(run: Run, opts: { signersFile?: string } = {}):
   const before = (await git(['rev-parse', 'HEAD'])).trim();
   let target: { ref: string; label: string };
   try {
-    target = await resolveTarget(git, signers);
+    target = await resolveTarget(git, signers, readUpstream(opts.upstreamFile));
   } catch (err) {
     return { status: 'refused', message: `Update refused: ${(err as Error).message}`, before };
   }

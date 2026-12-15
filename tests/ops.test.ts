@@ -93,7 +93,7 @@ test('update: failing tests roll back to the previous commit and rebuild', async
     if (cmd === 'npm' && args[0] === 'test') throw new Error('1 failing');
     return '';
   };
-  const r = await safeUpdate(run, { signersFile: '/nonexistent' });
+  const r = await safeUpdate(run, { signersFile: '/nonexistent', upstreamFile: '/nonexistent' });
   assert.equal(r.status, 'failed');
   assert.match(r.message, /rolled back/);
   assert.equal(head, 'old');
@@ -102,7 +102,7 @@ test('update: failing tests roll back to the previous commit and rebuild', async
 });
 
 test('update: local changes and non-fast-forward targets are refused', async () => {
-  const dirty = await safeUpdate(async (cmd, args) => (cmd === 'git' && args[0] === 'status' ? ' M src/x.ts' : ''), { signersFile: '/nonexistent' });
+  const dirty = await safeUpdate(async (cmd, args) => (cmd === 'git' && args[0] === 'status' ? ' M src/x.ts' : ''), { signersFile: '/nonexistent', upstreamFile: '/nonexistent' });
   assert.equal(dirty.status, 'refused');
   const nonFf = await safeUpdate(async (cmd, args) => {
     if (args[0] === 'status') return '';
@@ -111,7 +111,7 @@ test('update: local changes and non-fast-forward targets are refused', async () 
     if (args[0] === 'rev-parse') return 'rewritten';
     if (args[0] === 'merge-base') throw new Error('not ancestor');
     return '';
-  }, { signersFile: '/nonexistent' });
+  }, { signersFile: '/nonexistent', upstreamFile: '/nonexistent' });
   assert.equal(nonFf.status, 'refused');
   assert.match(nonFf.message, /fast-forward/);
 });
@@ -161,10 +161,10 @@ test('update: a release that changes the installer says to run setup.sh update o
     if (args[0] === 'diff' && installerChanged) throw new Error('differs');
     return '';
   };
-  const changed = await safeUpdate(fake(true), { signersFile: '/nonexistent' });
+  const changed = await safeUpdate(fake(true), { signersFile: '/nonexistent', upstreamFile: '/nonexistent' });
   assert.equal(changed.status, 'updated');
   assert.match(changed.message, /setup\.sh update/);
-  const same = await safeUpdate(fake(false), { signersFile: '/nonexistent' });
+  const same = await safeUpdate(fake(false), { signersFile: '/nonexistent', upstreamFile: '/nonexistent' });
   assert.doesNotMatch(same.message, /setup\.sh/);
 });
 
