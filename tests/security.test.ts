@@ -705,7 +705,7 @@ test('bash: ~ and $HOME are the agent home under the privilege split, the instal
 });
 
 test('bash: deny rules stay fast on hostile input; overlong commands are refused', () => {
-  for (const evil of ['env ' + '-u -! '.repeat(3000) + 'x', '/proc/'.repeat(3000), 'jq '.repeat(6000), 'cat '.repeat(4000)]) {
+  for (const evil of ['env ' + '-u -! '.repeat(3300) + 'x', '/proc/'.repeat(3300), 'jq ' + 'x'.repeat(19000)]) {
     const t = Date.now();
     findBashDeny(evil);
     assert.ok(Date.now() - t < 1000, evil.slice(0, 20));

@@ -297,7 +297,7 @@ const BASH_DENY = [
   /\bsed\b.*\.env/,
   // env with no command dumps every variable (also via a path or wrapper)
   /(?:^|[;&|(`]\s*|\b(?:command|exec|busybox|nohup|sudo)\s+)(?:\/usr)?(?:\/bin\/)?env(?:\s+(?:-u\s+[^\s;&|)>`]+|-(?!u\s)[^\s;&|)>`]+))*\s*(?:$|[;&|)>`])/,
-  /\bjq\b.*(?:\benv\b|\$ENV\b)/,
+  /^(?:(?!\bjq\b).)*\bjq\b.*(?:\benv\b|\$ENV\b)/,  // anchored: one scan, not one per `jq`
   /\bprintenv\b/,                            // printenv (any form — no legitimate agent use)
   // The model key lives in Claude Code's environment, which Bash inherits:
   // no credential-named expansions, no indirect or prefix expansion
@@ -387,7 +387,7 @@ const BASH_DENY = [
   // Another process's environment (Claude Code's own holds the model key):
   // any mention, a pid from a variable or glob, or `ps e`.
   /\benviron\b/i,
-  /\/proc\/\S*[*?[{]/,
+  /(?:^|\s)(?=\S*\/proc\/)[^\s*?[{]*[*?[{]/,  // a /proc path with a glob (one scan per word)
   // Persistent git config reaches the install repo (groups/ is inside it) or
   // ~/.gitconfig: core.hooksPath / core.fsmonitor would run code during /update.
   /\bgit\b(?:\s+-[cC]\s+\S+)*\s+config\b(?!\s+(?:--get(?:-all|-regexp)?|--list|-l)\b)/,
