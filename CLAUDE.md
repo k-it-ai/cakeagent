@@ -28,6 +28,7 @@ src/types.ts        — Shared types + validation constants
 src/security.ts     — URL/IP validation, canonicalPath, safeFetch helpers
 src/scheduler.ts    — Extracted advanceScheduledTask for recurring/interval/cron
 src/provider.ts     — Auth provider detection (subscription / API key / OpenRouter), model ids, child env
+src/keyrelay.ts     — Loopback model-key relay: per-run token for Claude Code, real key added in the orchestrator
 src/usage.ts        — Usage log, rate-limit windows, 80% warn / 90% pause, /usage report, lanes type
 src/approvals.ts    — Telegram approval cards (ap:<id>:y|n), 10-min timeout, ask_owner tool
 src/policy.ts       — Taint sources, Bash/MCP approval rules
@@ -146,6 +147,7 @@ npm test             # Run test suite (tsx)
 - **Untrusted fences**: all outside content goes through `untrustedBlock()` (security.ts), which defuses `[/UNTRUSTED` markers inside the body
 - **Mail triage** is a tool-less run on the fast model; output clamped to known uids/labels
 - **Document scan**: constrained run, `Read` only (or no tools for PDF text), fast model then strong; output parsed and sanitised field by field (`parseExtraction`); document text fenced as data
+- **Model key relay**: Claude Code gets `ANTHROPIC_BASE_URL=http://127.0.0.1:<port>` and a random per-run token in the provider's credential variable; `src/keyrelay.ts` checks the token, swaps in the real key and streams the provider's answer. Tokens die with the run; only `HEAD /api/hello` is answered without one. Without privsep the same uid could still read the orchestrator's environ (hook rules block the obvious reads)
 - **Vault**: AES-256-GCM, key from `$CREDENTIALS_DIRECTORY/cakeagent-vault` (systemd-creds encrypted when available); addresses, API keys (`secret.<name>`) and website logins (`login.<site>`)
 - **Secret capture**: `ask_secret` arms a per-chat capture; the next main-chat message is intercepted in `handleUpdate` before storage/agent, deleted from Telegram, validated, stored in the vault. Any `/command` ends capture (`/cancel` swallowed, others still run). `setup.sh secret <name>` is the SSH alternative (.env, root 600)
 - **Logins**: `fill_secret` only types `login:<site>` when the page URL is https on that site; `capture_secret` needs an approval card; all browser output is scrubbed of stored secret values

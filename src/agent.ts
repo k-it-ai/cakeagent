@@ -7,6 +7,7 @@ import { resolve } from 'node:path';
 import { isPathInside } from './security.js';
 import type { AgentRunParams, CakeSettings } from './types.js';
 import { log } from './logger.js';
+import { leaseRelay, type RelayLease } from './keyrelay.js';
 import { detectProvider, providerEnv, providerModelId } from './provider.js';
 import type { RateLimitInfo } from './usage.js';
 
@@ -199,7 +200,9 @@ async function runOnce(
   if (deps.signal?.aborted) throw new StoppedError();
   deps.signal?.addEventListener('abort', onStop, { once: true });
 
+  let lease: RelayLease | null = null;
   try {
+    lease = await leaseRelay();
     for await (const message of query({
       prompt: `${nowLine()}\n${params.prompt}`,
       options: {
@@ -248,7 +251,7 @@ async function runOnce(
         } as Record<string, any>,
         hooks: deps.hooks,
         abortController: controller,
-        env: childEnv(),
+        env: { ...childEnv(), ...lease?.env },
         ...(agentUser() ? { spawnClaudeCodeProcess: makeSpawner(agentUser()!) } : {}),
       },
     })) {
@@ -326,6 +329,7 @@ async function runOnce(
     }
     throw err;
   } finally {
+    lease?.release();
     clearInterval(timeout);
     deps.signal?.removeEventListener('abort', onStop);
   }
