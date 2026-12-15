@@ -10,7 +10,7 @@ import * as z from 'zod';
 import { configValue, setConfig, setSecret } from '../secrets.js';
 import { requestApproval } from '../approvals.js';
 import { logAudit } from '../store.js';
-import { testMailLogin } from './mail.js';
+import { testMailLogin, MailLoginError } from './mail.js';
 import type { MailConfig } from './mail.js';
 import { resetCalendarClient, testCalendarLogin } from './calendar.js';
 import type { RunState } from '../types.js';
@@ -96,7 +96,10 @@ export function connectionTools(state: RunState, onChanged: () => void): Array<S
         try {
           await testMailLogin(cfg);
         } catch (err) {
-          return text(`${(err as Error).message.slice(0, 300)}\nCommon causes: normal password instead of an app password, IMAP access switched off, wrong server. Nothing was saved; the password stays stored for the next try (or ask_secret again).`);
+          const hint = err instanceof MailLoginError && !err.rejected
+            ? 'The password was not the problem: the server could not be reached or is busy. Check the server names, or try again in a few minutes.'
+            : 'Common causes: normal password instead of an app password, IMAP access switched off, wrong user name.';
+          return text(`${(err as Error).message.slice(0, 300)}\n${hint} Nothing was saved; the password stays stored for the next try (or ask_secret again).`);
         }
         setConfig('MAIL_ADDRESS', a.address);
         setConfig('MAIL_USERNAME', a.username && a.username !== a.address ? a.username : '');

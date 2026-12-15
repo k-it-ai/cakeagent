@@ -137,7 +137,11 @@ test('mail: login test, read, search, attachments, move, drafts, watcher, routin
 
   // Chat setup's login test: right and wrong password.
   await mail.testMailLogin(cfg);
-  await assert.rejects(mail.testMailLogin({ ...cfg, pass: 'nope' }), /IMAP login failed/);
+  await assert.rejects(mail.testMailLogin({ ...cfg, pass: 'nope' }),
+    (e: unknown) => e instanceof mail.MailLoginError && e.rejected && /IMAP login rejected/.test(e.message));
+  // A server that is not there is not a wrong password
+  await assert.rejects(mail.testMailLogin({ ...cfg, imapPort: 1 }),
+    (e: unknown) => e instanceof mail.MailLoginError && !e.rejected);
 
   // Three mails arrive.
   const pdf = Buffer.from('%PDF-1.4\n% test invoice\n').toString('base64');

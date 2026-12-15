@@ -284,17 +284,26 @@ function smtpTransport(c: MailConfig) {
 }
 
 /** Log in to IMAP and SMTP once with the given settings (chat setup). */
+/** A failed login test; `rejected` when the server refused the user name or password. */
+export class MailLoginError extends Error {
+  constructor(message: string, readonly rejected: boolean) { super(message); }
+}
+
 export async function testMailLogin(c: MailConfig): Promise<void> {
   const client = newImapClient(c);
   try {
     await client.connect();
   } catch (err) {
-    throw new Error(`IMAP login failed: ${(err as Error).message}`);
+    const rejected = (err as { authenticationFailed?: boolean }).authenticationFailed === true;
+    throw new MailLoginError(`IMAP ${rejected ? 'login rejected' : 'server not usable'}: ${(err as Error).message}`, rejected);
   } finally {
     await client.logout().catch(() => client.close());
   }
   if (c.smtpHost) {
-    try { await smtpTransport(c).verify(); } catch (err) { throw new Error(`SMTP login failed: ${(err as Error).message}`); }
+    try { await smtpTransport(c).verify(); } catch (err) {
+      const rejected = (err as { code?: string }).code === 'EAUTH';
+      throw new MailLoginError(`SMTP ${rejected ? 'login rejected' : 'server not usable'}: ${(err as Error).message}`, rejected);
+    }
   }
 }
 
