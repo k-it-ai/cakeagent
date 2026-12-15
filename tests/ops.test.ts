@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, writeFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { backupDue, backupExcludes } from '../src/backup.js';
 import { sortVersionTags, resolveTarget, safeUpdate, savePendingUpdate, takePendingUpdate } from '../src/update.js';
 import { agentUser, sudoArgs } from '../src/privsep.js';
@@ -213,4 +213,13 @@ test('agent: a failed model call becomes one plain sentence the owner can act on
   assert.equal(errorKind('server_error', 'API Error: 401 No auth credentials found'), 'authentication_failed');
   assert.equal(errorKind('unknown', 'API Error: 403 flagged by moderation'), 'unknown');
   assert.equal(errorKind('rate_limit', 'API Error: 402'), 'rate_limit', 'a specific kind from Claude Code is kept');
+});
+
+test('agent env: git in a group folder never reaches the install checkout; bot token stays out', async () => {
+  const { childEnv } = await import('../src/agent.js');
+  process.env.TELEGRAM_BOT_TOKEN = '123:abc';
+  const env = childEnv();
+  assert.equal(env.GIT_CEILING_DIRECTORIES, resolve(process.cwd()));
+  assert.equal(env.TELEGRAM_BOT_TOKEN, undefined);
+  delete process.env.TELEGRAM_BOT_TOKEN;
 });

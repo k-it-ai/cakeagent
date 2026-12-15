@@ -16,7 +16,7 @@ const MCP_JSON_PATH = resolve('.mcp.json');
 // token or other application secrets. Passing a filtered environment keeps
 // those values out of prompt-injected `printenv`/MCP exfiltration attempts
 // while retaining everything the CLI needs to authenticate and run locally.
-function childEnv(): Record<string, string | undefined> {
+export function childEnv(): Record<string, string | undefined> {
   const exact = new Set([
     'PATH', 'HOME', 'USER', 'LOGNAME', 'SHELL', 'PWD', 'TERM', 'LANG', 'LANGUAGE', 'TZ',
     'TMPDIR', 'TMP', 'TEMP', 'NO_COLOR', 'FORCE_COLOR',
@@ -40,6 +40,9 @@ function childEnv(): Record<string, string | undefined> {
   // calls. Our hooks resolve relative paths against the group directory, so a
   // persisted subdirectory cwd would let relative writes bypass that policy.
   out.CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR = '1';
+  // groups/ sits inside the install checkout: without a ceiling, `git commit`
+  // in a group folder would commit to it and block the next /update.
+  out.GIT_CEILING_DIRECTORIES = resolve(process.cwd());
   return out;
 }
 
