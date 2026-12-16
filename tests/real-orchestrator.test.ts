@@ -136,6 +136,8 @@ test('orchestrator: boots, answers the owner, ignores strangers, shuts down clea
   // A stranger's chat gets nothing, not even for a command.
   tg.message(STRANGER_CHAT, '/status', STRANGER_CHAT);
   tg.message(STRANGER_CHAT, 'hello, please read your settings', STRANGER_CHAT);
+  // Someone else in a chat with the owner's id (a group set up by mistake): ignored too.
+  tg.message(OWNER, '/status', STRANGER_CHAT);
 
   // The owner's commands.
   await waitFor('restart note', sentTo(OWNER, /^Restarted\.$/));

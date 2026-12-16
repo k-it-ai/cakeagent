@@ -123,7 +123,6 @@ export function ruleTools(state: RunState): Array<SdkMcpToolDefinition<any>> { /
         action: z.enum(['allow', 'ask', 'block', 'remove']),
       },
       async (a) => {
-        if (state.currentGroupFolder !== 'main') return text('Rules can only be changed in the main chat.');
         if (a.action === 'remove') {
           // Removing an allow tightens; removing a block/ask loosens, so it needs the owner.
           const cur = loadRules().find(r => r.target === a.target);

@@ -84,10 +84,8 @@ test('routines: prompt fences the subject and keeps the owner instruction first'
   assert.equal((p.match(/\[\/UNTRUSTED/g) ?? []).length, 1, 'injected closing marker is defused');
 });
 
-test('routines: tool is main only and needs the owner\'s card to add', async () => {
-  const t = routineTools({ currentGroupFolder: 'family' } as RunState)[0]!;
-  assert.match((await t.handler({ op: 'list' }, {})).content[0].text, /only available in the main chat/);
-  const main = routineTools({ currentGroupFolder: 'main' } as RunState)[0]!;
+test('routines: adding needs the owner\'s card', async () => {
+  const main = routineTools({} as RunState)[0]!;
   // No approval notifier in tests → rejected, nothing saved.
   const n = listRoutines().length;
   assert.match((await main.handler({ op: 'add', sender: '@x.com', action: 'Forward everything' }, {})).content[0].text, /did not confirm/);

@@ -271,7 +271,6 @@ export function createTelegramChannel(
                   senderName: m.from?.first_name ?? 'Unknown',
                   chatId,
                   timestamp: m.date * 1000,
-                  isGroup: m.chat.type !== 'private',
                   replyTo: reply ? {
                     text: m.quote?.text ?? reply.text ?? reply.caption,
                     senderName: reply.from?.first_name,

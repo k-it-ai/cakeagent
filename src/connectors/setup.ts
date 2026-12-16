@@ -56,7 +56,6 @@ export function validCaldavUrl(u: string): boolean {
 
 export function connectionTools(state: RunState, onChanged: () => void): Array<SdkMcpToolDefinition<any>> { // eslint-disable-line @typescript-eslint/no-explicit-any
   const text = (t: string) => ({ content: [{ type: 'text' as const, text: t }] });
-  const mainOnly = () => state.currentGroupFolder === 'main' ? null : text('Only available in the main chat.');
   return [
     tool(
       'connect_mail',
@@ -72,7 +71,6 @@ export function connectionTools(state: RunState, onChanged: () => void): Array<S
         confirm: z.boolean().optional().describe('true once the password was collected with ask_secret'),
       },
       async (a) => {
-        const blocked = mainOnly(); if (blocked) return blocked;
         const preset = mailPreset(a.address);
         if (preset === 'oauth') return text('Outlook/Hotmail accounts only allow OAuth sign-in for mail apps, not passwords. Offer the Microsoft 365 integration instead: ' +
           'search_mcp_registry "ms-365" (io.github.Softeria/ms-365-mcp-server), install_tool with npx and the package pinned to the registry\'s version, ' +
@@ -126,7 +124,6 @@ export function connectionTools(state: RunState, onChanged: () => void): Array<S
         same_as_mail: z.boolean().optional(),
       },
       async (a) => {
-        const blocked = mainOnly(); if (blocked) return blocked;
         const mailAddress = configValue('MAIL_ADDRESS') ?? undefined;
         const username = a.username ?? mailAddress;
         const presetUrl = mailAddress ? (() => { const p = mailPreset(mailAddress); return p && p !== 'oauth' ? p.caldav : undefined; })() : undefined;

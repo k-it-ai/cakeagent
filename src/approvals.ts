@@ -157,7 +157,6 @@ export function approvalTools(state: RunState): Array<SdkMcpToolDefinition<any>>
         detail: z.string().max(2500).optional().describe('Exact details the owner should check'),
       },
       async (a) => {
-        if (state.currentGroupFolder !== 'main') return { content: [{ type: 'text' as const, text: 'Only available in the main chat.' }] };
         const d = await requestApproval({ title: a.title, detail: a.detail }, state);
         const msg = d === 'approved' ? 'Approved — go ahead.' : d === 'rejected' ? 'Rejected — do not do it.' : 'No answer — do not do it; tell the owner it is waiting for them.';
         return { content: [{ type: 'text' as const, text: msg }] };

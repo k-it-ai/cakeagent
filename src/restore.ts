@@ -256,11 +256,10 @@ export function backupTools(
     tool(
       'setup_backup',
       'Turn on the encrypted nightly backup to the connected cloud drive (folder cakeagent-backup), ' +
-      'or find an existing backup there (new server → offer restore_backup). Main chat only. ' +
+      'or find an existing backup there (new server → offer restore_backup). ' +
       'Needs: connect_drive done, restic installed (server_job "cloudtools"), and the backup password stored with ask_secret "restic_password".',
       {},
       async () => {
-        if (state.currentGroupFolder !== 'main') return text('Only available in the main chat.');
         const remoteName = configValue('RCLONE_REMOTE');
         if (!remoteName) return text('Connect a cloud drive first (connect_drive).');
         if (configValue('RCLONE_READONLY') === '1') return text('The connected drive is iCloud Photos, which is read-only. Backups need a writable drive: connect iCloud Drive, Google Drive, Dropbox, OneDrive or Nextcloud instead (connect_drive; only one drive at a time).');
@@ -305,10 +304,9 @@ export function backupTools(
       'restore_backup',
       'Restore CakeAgent from the backup (memory, settings, chats, receipts, saved data; the cloud drive login and backup settings stay). ' +
       'Without snapshot: lists the snapshots to choose from. With snapshot: the owner confirms with a button, then the restore runs ' +
-      'in the background and CakeAgent restarts. Main chat only.',
+      'in the background and CakeAgent restarts.',
       { snapshot: z.string().regex(SNAPSHOT_RE).optional() },
       async (a) => {
-        if (state.currentGroupFolder !== 'main') return text('Only available in the main chat.');
         if (!backupConfigured()) return text('No backup is set up. Use setup_backup first (on a new server: connect_drive, then setup_backup with the old password).');
         let snaps: Snapshot[];
         try { snaps = await listSnapshots(rootDir, dataDir); } catch (err) { return text(`Could not read the backup: ${(err as Error).message.slice(0, 300)}`); }

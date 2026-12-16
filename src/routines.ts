@@ -177,7 +177,6 @@ export function routineTools(state: RunState): Array<SdkMcpToolDefinition<any>> 
         id: z.number().int().positive().optional().describe('For remove'),
       },
       async (a) => {
-        if (state.currentGroupFolder !== 'main') return text('Mail routines are only available in the main chat.');
         if (a.op === 'list') {
           const rs = listRoutines();
           return text(rs.length ? rs.map(r => `#${r.id} ${r.sender}${r.subject ? ` · subject contains "${r.subject}"` : ''} → ${r.action}`).join('\n') : 'No mail routines.');

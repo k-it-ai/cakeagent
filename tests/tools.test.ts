@@ -30,7 +30,6 @@ before(async () => {
       edit: async () => {},
     });
     const state = createRunState();
-    state.currentGroupFolder = 'main';
     if (tainted) state.tainted = tainted;
     const server = createTools(state, dir, join(dir, 'groups'));
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -50,7 +49,6 @@ before(async () => {
       edit: async () => {},
     });
     const state = createRunState();
-    state.currentGroupFolder = 'main';
     const server = createTools(state, dir, join(dir, 'groups'));
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const t = (server.instance as any)._registeredTools.install_tool;
@@ -87,9 +85,9 @@ test('schedule_task: after outside content the owner approves what gets schedule
 
 test('update_settings: tainted runs cannot change settings without the owner', async () => {
   const t = await toolIn('update_settings', false, 'an incoming mail');
-  assert.match(await t.call({ key: 'allowedSenders', value: '666' }), /did not approve/);
+  assert.match(await t.call({ key: 'voiceSend', value: 'true' }), /did not approve/);
   const { loadSettings } = await import('../src/store.js');
-  assert.deepEqual(loadSettings().allowedSenders, []);
+  assert.equal(loadSettings().voiceSend, false);
 });
 
 test('update_settings: model takes a known model or an OpenRouter id, nothing else', async () => {
@@ -113,16 +111,3 @@ test('delete_schedule: a tainted run cannot delete without the owner', async () 
   assert.equal(plain.cards(), 0);
 });
 
-test('memory: group chats can neither read nor change the owner\'s memory', async () => {
-  const { createTools } = await import('../src/tools.js');
-  const { createRunState } = await import('../src/types.js');
-  const state = createRunState();
-  state.currentGroupFolder = 'family';
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const tools = (createTools(state, dir, join(dir, 'groups')).instance as any)._registeredTools;
-  for (const [name, args] of [['read_memory', { topic: 'health' }], ['search_memory', { query: 'doctor' }],
-    ['update_memory', { topic: 'health', content: 'x' }], ['rewrite_memory', { topic: 'health', content: '' }]] as const) {
-    const out = (await tools[name].handler(args, {})).content[0].text as string;
-    assert.match(out, /only available in the main chat/, name);
-  }
-});

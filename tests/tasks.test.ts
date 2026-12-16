@@ -6,7 +6,6 @@ import { join } from 'node:path';
 import { initDb, closeDb } from '../src/store.js';
 import { addTask, listTasks, completeTask, updateTask, snoozeTask, tasksView, handleTaskButton, taskLine, validDay, taskTools } from '../src/tasks.js';
 import { fileReceipt, handleReceiptButton, cardButtons } from '../src/receipts.js';
-import type { RunState } from '../src/types.js';
 
 let tmp: string;
 before(() => { tmp = mkdtempSync(join(tmpdir(), 'cakeagent-tasks-')); initDb(tmp); });
@@ -68,12 +67,8 @@ test('tasks: /tasks view and buttons', () => {
   assert.equal(handleTaskButton('tk:abc:d'), 'Unknown action.');
 });
 
-test('tasks: tools are main-chat only', async () => {
-  const group: RunState = { currentGroupFolder: 'family' } as RunState;
-  const add = taskTools(group).find(t => t.name === 'task_add')!;
-  const r = await add.handler({ kind: 'todo', title: 'Buy milk' }, {});
-  assert.match(r.content[0].text, /only available in the main chat/);
-  const main = taskTools({ currentGroupFolder: 'main' } as RunState).find(t => t.name === 'task_add')!;
+test('tasks: task_add tracks a task', async () => {
+  const main = taskTools().find(t => t.name === 'task_add')!;
   const ok = await main.handler({ kind: 'todo', title: 'Buy milk' }, {});
   assert.match(ok.content[0].text, /^Tracked: ✅ #\d+ Buy milk/);
 });

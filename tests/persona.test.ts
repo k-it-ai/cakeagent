@@ -23,13 +23,10 @@ test('persona: rejects scripts, handlers, external references and entities', () 
 
 test('persona: three avatar drafts, owner picks one with a button; description set', { skip: spawnSync('rsvg-convert', ['--version']).status !== 0 && 'needs rsvg-convert' }, async () => {
   const { personaTools, pickAvatar } = await import('../src/persona.js');
-  const { createRunState } = await import('../src/types.js');
   const dir = mkdtempSync(join(tmpdir(), 'persona-'));
   initDb(dir);
-  const state = createRunState();
-  state.currentGroupFolder = 'main';
   const photos: string[] = []; let buttons: Array<Array<{ text: string; data: string }>> = []; let profile = ''; let desc: string[] = [];
-  const [t] = personaTools(state, dir, {
+  const [t] = personaTools(dir, {
     setName: async () => {}, setPhoto: async (p) => { profile = p; }, sendPhoto: async (p) => { photos.push(p); },
     sendButtons: async (_t, b) => { buttons = b; return 1; }, setDescription: async (d, s) => { desc = [d, s]; },
   });

@@ -26,7 +26,7 @@ function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-// The agent's cwd is normally groups/<folder>, so relative paths are resolved
+// The agent's cwd is the workspace (groups/main), so relative paths are resolved
 // there. Absolute paths (and traversal such as ../../src) still need to be
 // checked against the installation tree.
 const SELF_PROTECTED_PATHS = [
@@ -147,36 +147,13 @@ function commandWrites(cmd: string): boolean {
   return /(>>?|\bsed\s+-i\b|\b(tee|cp|mv|rm|rmdir|mkdir|touch|chmod|chown|ln|truncate|install|dd|patch|rsync|unlink)\b|\bgit\s+(?:apply|checkout|restore|clean|reset|stash|switch)\b|\b(?:curl|wget)\b.*(?:\s-[A-Za-z]*[oO]\b|--output(?:=|\s)))/.test(cmd);
 }
 
-/** True when a path resolves into a different group's private folder. */
-function escapesGroup(filePath: string, baseDir: string, groupsDir: string): boolean {
-  if (!filePath) return false;
-  const absolute = isAbsolute(filePath) ? resolve(filePath) : resolve(baseDir, filePath);
-  const real = canonicalPath(absolute);
-  const groupsRoot = canonicalPath(resolve(groupsDir));
-  return isPathInside(groupsRoot, real) && !isPathInside(canonicalPath(resolve(baseDir)), real);
-}
-
-function searchRootAllowed(searchPath: string, baseDir: string, dataDir: string, groupFolder = 'main'): boolean {
+function searchRootAllowed(searchPath: string, baseDir: string, dataDir: string): boolean {
   const absolute = isAbsolute(searchPath) ? resolve(searchPath) : resolve(baseDir, searchPath || '.');
   const real = canonicalPath(absolute);
-  const base = canonicalPath(resolve(baseDir));
   const data = canonicalPath(resolve(dataDir));
-  const downloads = groupFolder === 'main'
-    ? join(data, 'downloads')
-    : join(data, 'downloads', groupFolder);
-  return isPathInside(base, real) ||
-    isPathInside(downloads, real) ||
+  return isPathInside(canonicalPath(resolve(baseDir)), real) ||
+    isPathInside(join(data, 'downloads'), real) ||
     isPathInside(join(data, 'tmp'), real);
-}
-
-function bashGroupEscape(cmd: string, baseDir: string, groupsDir: string): boolean {
-  const cdTargets = bashCdTargets(cmd, baseDir);
-  for (const token of bashTokens(cmd)) {
-    for (const candidate of tokenCandidates(token, baseDir, cdTargets)) {
-      if (escapesGroup(candidate, baseDir, groupsDir)) return true;
-    }
-  }
-  return false;
 }
 
 // Bash can bypass Write/Edit/Read hooks, so apply the same path policy to every
@@ -217,24 +194,22 @@ export function findBashDeny(
   cmd: string,
   baseDir = join(PROJECT_ROOT, 'groups', 'main'),
   dataDir = DEFAULT_DATA_DIR,
-  groupsDir = join(PROJECT_ROOT, 'groups'),
 ): RegExp | null {
   if (cmd.length > MAX_BASH_COMMAND) return /too-long/;
   const normalized = normalizeCommand(cmd);
   return BASH_DENY.find(p => p.test(normalized)) ??
     findBashSelfWrite(normalized, baseDir) ??
-    findBashPathAccess(normalized, baseDir, dataDir) ??
-    (bashGroupEscape(normalized, baseDir, groupsDir) ? /group-isolation/ : null);
+    findBashPathAccess(normalized, baseDir, dataDir);
 }
 
 /** Test helper: returns the first sensitive-path pattern matching `p`, or null. */
-export function findSensitivePath(p: string, dataDir = DEFAULT_DATA_DIR, groupFolder = 'main'): RegExp | null {
-  return sensitivePaths(dataDir, groupFolder).find(r => r.test(p)) ?? null;
+export function findSensitivePath(p: string, dataDir = DEFAULT_DATA_DIR): RegExp | null {
+  return sensitivePaths(dataDir).find(r => r.test(p)) ?? null;
 }
 
 /** Test helper: returns the first protected-path pattern matching `p`, or null. */
-export function findProtectedPath(p: string, dataDir = DEFAULT_DATA_DIR, groupFolder = 'main'): RegExp | null {
-  return protectedPaths(dataDir, groupFolder).find(r => r.test(p)) ?? null;
+export function findProtectedPath(p: string, dataDir = DEFAULT_DATA_DIR): RegExp | null {
+  return protectedPaths(dataDir).find(r => r.test(p)) ?? null;
 }
 
 /** Reject glob patterns that can escape their search root. */
@@ -427,9 +402,9 @@ const SENSITIVE_BASE_PATHS = [
   /(^|\/)rclone\.conf$/,
 ];
 
-function sensitivePaths(dataDir: string, groupFolder = 'main'): RegExp[] {
+function sensitivePaths(dataDir: string): RegExp[] {
   const data = escapeRegExp(canonicalPath(resolve(dataDir)));
-  const patterns = [
+  return [
     ...SENSITIVE_BASE_PATHS,
     new RegExp(`^${data}/settings\\.json$`),
     new RegExp(`^${data}/store\\.db(?:-wal|-shm)?$`),
@@ -440,22 +415,15 @@ function sensitivePaths(dataDir: string, groupFolder = 'main'): RegExp[] {
     new RegExp(`^${data}(?:/(?!downloads(?:/|$)|tmp(?:/|$)).*)?$`),
     /^\/etc$/,
   ];
-  if (groupFolder !== 'main' && /^[a-zA-Z0-9_-]{1,50}$/.test(groupFolder)) {
-    // Incoming files are partitioned by group. A group may read its own
-    // downloads (and the shared tmp staging area), never another group's.
-    const downloads = escapeRegExp(join(data, 'downloads'));
-    patterns.push(new RegExp(`^${downloads}(?:/(?!${escapeRegExp(groupFolder)}(?:/|$)).*)?$`));
-  }
-  return patterns;
 }
 
 // Write/Edit is blocked for these paths. Install-tree protection is anchored
-// to this project root so an unrelated user project at groups/x/src remains
+// to this project root so a user project inside the workspace remains
 // editable — only CakeAgent's own source is off-limits.
-function protectedPaths(dataDir: string, groupFolder = 'main'): RegExp[] {
+function protectedPaths(dataDir: string): RegExp[] {
   const data = escapeRegExp(canonicalPath(resolve(dataDir)));
   return [
-    ...sensitivePaths(dataDir, groupFolder),
+    ...sensitivePaths(dataDir),
     ...SELF_PROTECTED_PATHS,
     /(^|\/)CLAUDE\.md$/i,
     /(^|\/)\.claude(\/|$)/,
@@ -489,7 +457,7 @@ function protectedPaths(dataDir: string, groupFolder = 'main'): RegExp[] {
 }
 
 // Resolve a user-supplied path through symlinks and compare to the protected
-// list. Relative paths are resolved against the agent's group folder, not the
+// list. Relative paths are resolved against the agent's workspace, not the
 // bot installer's process.cwd().
 function resolvedPathBlocked(filePath: string, patterns: RegExp[], baseDir: string): RegExp | null {
   if (!filePath) return null;
@@ -528,10 +496,9 @@ function allow() {
 const APPROVAL_HOOK_TIMEOUT_S = Math.ceil(DEFAULT_APPROVAL_TIMEOUT_MS / 1000) + 60;
 
 export function createHooks(state: RunState, groupsDir = './groups', dataDir = DEFAULT_DATA_DIR) {
-  const groupFolder = /^[a-zA-Z0-9_-]{1,50}$/.test(state.currentGroupFolder ?? '') ? state.currentGroupFolder! : 'main';
-  const baseDir = join(resolve(groupsDir), groupFolder);
-  const sensitive = sensitivePaths(dataDir, groupFolder);
-  const protectedFiles = protectedPaths(dataDir, groupFolder);
+  const baseDir = join(resolve(groupsDir), 'main');
+  const sensitive = sensitivePaths(dataDir);
+  const protectedFiles = protectedPaths(dataDir);
 
   return {
     PreToolUse: [
@@ -561,19 +528,11 @@ export function createHooks(state: RunState, groupsDir = './groups', dataDir = D
         hooks: [async (input: HookInput) => {
           const ti = 'tool_input' in input ? input.tool_input as { command?: string } : null;
           const command: string = ti?.command ?? '';
-          // Group chats are conversation scopes, not administrative shells.
-          // A static command filter cannot contain `sudo` invoked from a
-          // script/interpreter (awk, sed, a downloaded CLI, etc.), so groups
-          // get no Bash tool at all. The SDK allowlist enforces the same rule.
-          if (state.currentGroupFolder !== 'main') {
-            logAudit('bash_denied', `bash disabled in group: ${command.slice(0, 300)}`);
-            return deny('Bash is only available in the main chat');
-          }
           if (command.length > MAX_BASH_COMMAND) {
             logAudit('bash_denied', `too long (${command.length}): ${command.slice(0, 200)}`);
             return deny('Command too long: write the script to a file with Write, then run that file');
           }
-          const denied = findBashDeny(command, baseDir, dataDir, groupsDir);
+          const denied = findBashDeny(command, baseDir, dataDir);
           if (denied) {
             logAudit('bash_denied', command.slice(0, 500));
             return deny('Command matches a blocked pattern');
@@ -627,10 +586,9 @@ export function createHooks(state: RunState, groupsDir = './groups', dataDir = D
         matcher: '^Read$',
         hooks: [async (input: HookInput) => {
           const filePath: string = ('tool_input' in input ? (input.tool_input as { file_path?: string })?.file_path : '') ?? '';
-          if (resolvedPathBlocked(filePath, sensitive, baseDir) ||
-              escapesGroup(filePath, baseDir, groupsDir)) {
+          if (resolvedPathBlocked(filePath, sensitive, baseDir)) {
             logAudit('read_denied', filePath);
-            return deny('Sensitive file or another group\'s folder — access blocked');
+            return deny('Sensitive file — access blocked');
           }
           return allow();
         }],
@@ -642,11 +600,10 @@ export function createHooks(state: RunState, groupsDir = './groups', dataDir = D
           const searchPath = ti?.path ?? '';
           const glob = ti?.glob ?? ti?.pattern ?? '';
           if (resolvedPathBlocked(searchPath, sensitive, baseDir) ||
-              escapesGroup(searchPath, baseDir, groupsDir) ||
-              !searchRootAllowed(searchPath, baseDir, dataDir, groupFolder) ||
+              !searchRootAllowed(searchPath, baseDir, dataDir) ||
               isSensitiveGlob(glob) || isUnsafeGlob(glob)) {
             logAudit('grep_denied', `${searchPath} ${glob}`.trim());
-            return deny('Search root is restricted to this group and its download/tmp folders');
+            return deny('Search root is restricted to the workspace and the download/tmp folders');
           }
           return allow();
         }],
@@ -658,11 +615,10 @@ export function createHooks(state: RunState, groupsDir = './groups', dataDir = D
           const searchPath = ti?.path ?? '';
           const glob = ti?.pattern ?? '';
           if (resolvedPathBlocked(searchPath, sensitive, baseDir) ||
-              escapesGroup(searchPath, baseDir, groupsDir) ||
-              !searchRootAllowed(searchPath, baseDir, dataDir, groupFolder) ||
+              !searchRootAllowed(searchPath, baseDir, dataDir) ||
               isSensitiveGlob(glob) || isUnsafeGlob(glob)) {
             logAudit('glob_denied', `${searchPath} ${glob}`.trim());
-            return deny('Search root is restricted to this group and its download/tmp folders');
+            return deny('Search root is restricted to the workspace and the download/tmp folders');
           }
           return allow();
         }],
@@ -687,10 +643,9 @@ export function createHooks(state: RunState, groupsDir = './groups', dataDir = D
             ? input.tool_input as { file_path?: string; notebook_path?: string }
             : null;
           const filePath: string = ti?.file_path ?? ti?.notebook_path ?? '';
-          if (resolvedPathBlocked(filePath, protectedFiles, baseDir) ||
-              escapesGroup(filePath, baseDir, groupsDir)) {
+          if (resolvedPathBlocked(filePath, protectedFiles, baseDir)) {
             logAudit('file_denied', filePath);
-            return deny('Protected file or another group\'s folder — access blocked');
+            return deny('Protected file — access blocked');
           }
           return allow();
         }],
@@ -727,10 +682,8 @@ export function createHooks(state: RunState, groupsDir = './groups', dataDir = D
         hooks: [async (input: HookInput) => {
           try {
             const sessionId = input.session_id ?? 'unknown';
-            const rawGroup = state.currentGroupFolder ?? 'main';
-            const groupFolder = /^[a-zA-Z0-9_-]{1,50}$/.test(rawGroup) ? rawGroup : 'main';
             const chatId = state.currentChatId ?? '';
-            const archiveDir = join(resolve(groupsDir), groupFolder, 'conversations');
+            const archiveDir = join(baseDir, 'conversations');
             mkdirSync(archiveDir, { recursive: true });
             const date = new Date().toISOString().slice(0, 10);
             const safeSession = sessionId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 32) || 'unknown';
@@ -747,11 +700,11 @@ export function createHooks(state: RunState, groupsDir = './groups', dataDir = D
                 return `### ${iso} — ${m.sender_name}\n${(m.content ?? '').slice(0, 4000)}`;
               }).join('\n\n');
             }
-            const header = `# Conversation archived ${new Date().toISOString()}\nSession: ${sessionId}\nGroup: ${groupFolder}\nChat: ${chatId || '(unknown)'}\n\n`;
+            const header = `# Conversation archived ${new Date().toISOString()}\nSession: ${sessionId}\nChat: ${chatId || '(unknown)'}\n\n`;
             writeNewFile(archivePath, header + (body || '_(no transcript available — chat unknown)_\n'));
 
             // Signal this run to extract memory from the messages about to be lost.
-            state.pendingMemoryExtraction = { groupFolder, chatId };
+            state.pendingMemoryExtraction = { chatId };
             logAudit('precompact', `Archived session ${sessionId} (${body.length} chars)`);
           } catch (err) {
             logAudit('precompact_error', (err as Error).message.slice(0, 200));

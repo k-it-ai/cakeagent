@@ -289,8 +289,7 @@ CakeAgent:  Installed. Available now.
 | `install_tool` / `remove_tool` / `list_tools` | Manage MCP servers |
 | `install_skill` / `remove_skill` / `list_skills` / `read_skill` | Manage skills.sh integrations |
 | `update_settings` | Change settings (main only) |
-| `register_group` | Let the agent answer in a Telegram group chat (main only) |
-| `update_memory` / `read_memory` / `rewrite_memory` | Topic memory (main chat only; group chats never see it) |
+| `update_memory` / `read_memory` / `rewrite_memory` | Topic memory |
 | `search_messages` | Search past conversations |
 | `list_audit_events` | What was blocked, approved or installed (main only) |
 | `connect_mail` / `connect_calendar` / `connect_drive` | Connect mail, calendar and a cloud drive from the chat |
@@ -328,14 +327,14 @@ CakeAgent gives Claude real system access — it installs packages, manages serv
 | **OS sandbox** | Dedicated `cakeagent` user (nologin shell), systemd `ProtectSystem=strict`, `ProtectHome=true`, `PrivateTmp=true`, hang watchdog (restart after a 60 s stall) |
 | **Sudoers** | Passwordless sudo limited to `apt-get`, `apt`, `systemctl`, `nft`, `iptables`, `ip6tables`, `ufw`, `firewall-cmd`, `fail2ban-client`, `netfilter-persistent`, and `setup.sh` only — destructive verbs still blocked by the bash hook |
 | **PreToolUse hooks** | 8 hook groups validate every Bash, Read, Grep, Glob, Write, Edit, MultiEdit, NotebookEdit, WebFetch and external MCP call. ~200 Bash deny patterns cover shell injection, reverse shells, inline execution, destructive ops, secret access, critical system files, firewall mutations, source code writes, Unicode whitespace injection, control characters, IFS manipulation, process substitution, and zsh dangerous builtins. Commands are normalized (quotes/backslashes stripped, newlines folded) before pattern matching. |
-| **Agent controls** | `acceptEdits` permission mode, `maxTurns: 25`, sender allowlist, rate limiting |
+| **Agent controls** | `acceptEdits` permission mode, `maxTurns: 25`, owner-only chat (anyone else is ignored before anything is stored), rate limiting |
 | **Runtime checks** | Prompt injection detection, memory/skill content sanitization, startup permission auto-fix (`.env`, `data/`, `.mcp.json`, `credentials/`) |
 | **Structured logging** | JSON lines to stdout/stderr (`log.info/warn/error({fields}, message)`); `LOG_LEVEL` env var; secrets auto-redacted |
 | **Approvals** | Placing calls, uploading files, any `sudo` command, new mail routines, installing an integration, and write actions of external MCP tools show you a card with ✅ / ❌ and wait (10 min, then no). Mail and invitations are cards that stay until you tap 📤 Send or a time. |
 | **Approval rules** | `/rules`: per external tool or integration — *allow* (no card), *ask* (always a card, even for reads) or *block*. Cards offer ♾ Always / 🚫 Never. Paying, deleting, sending, sharing and permission changes can never be set to *allow*. |
 | **External tool servers** | Hosted servers are reached by the bot itself, through the address check, with their sign-ins kept in the vault. With the privilege split, installed MCP servers run as a third user, `cakeagent-mcp`, with its own home; they see neither the bot's data nor the agent's files. |
 | **Verified triggers** | Mail routines fire only for senders your provider authenticated (DMARC/DKIM, the topmost `Authentication-Results` header, which must carry your provider's own server name, learned from your newest mail when you add the first routine); a forged From: or a "pass" written by another server does nothing. If your provider marks no mail, routines are refused. |
-| **Taint rule** | Once a task has read outside content (web, mail, calendar, browser, external tools), every shell command beyond simple reads needs your OK, and so does anything that would last beyond the task: new scheduled tasks, settings changes, new group chats, skill installs, price watches, mail rules and every deletion. A web page cannot quietly make the agent run `curl … | sh`, plant a task for later, or wipe what you keep. |
+| **Taint rule** | Once a task has read outside content (web, mail, calendar, browser, external tools), every shell command beyond simple reads needs your OK, and so does anything that would last beyond the task: new scheduled tasks, settings changes, skill installs, price watches, mail rules and every deletion. A web page cannot quietly make the agent run `curl … | sh`, plant a task for later, or wipe what you keep. |
 | **Untrusted fences** | Outside content reaches the model wrapped in `[UNTRUSTED …]` markers; markers inside the content are defused so it cannot close its own fence. |
 | **Secrets** | Mail/backup/Vapi credentials stay in the orchestrator; the agent sees names and tools, never values. Keys sent in Telegram are deleted at once and never logged; browser output is scrubbed of stored passwords; a site password is only typed on its own site. Everything is encrypted at rest. |
 | **Model key** | Claude Code never gets your Anthropic/OpenRouter key. Each task gets a throwaway token for a relay inside the bot (local address only), which swaps in the real key; the token dies when the task ends. With the privilege split the shell cannot reach the real key at all. |
@@ -400,7 +399,7 @@ Without that file the server follows the `main` branch.
 
 ### Backup and restore
 
-Backups are encrypted with restic (the password is required; there is no unencrypted mode). Every night after 03:00 the agent snapshots the database, memory, receipts, settings, group folders and the key for saved details to `cakeagent-backup` on your cloud drive. It keeps 7 daily, 4 weekly and 6 monthly snapshots. Set it up in the chat ("turn on the backup").
+Backups are encrypted with restic (the password is required; there is no unencrypted mode). Every night after 03:00 the agent snapshots the database, memory, receipts, settings, the workspace folder and the key for saved details to `cakeagent-backup` on your cloud drive. It keeps 7 daily, 4 weekly and 6 monthly snapshots. Set it up in the chat ("turn on the backup").
 
 **Keep the backup password in your password manager.** Without it the backup cannot be read — by anyone, including you.
 
@@ -411,7 +410,7 @@ Backups are encrypted with restic (the password is required; there is no unencry
 1. On a new server: install CakeAgent and say yes to the cloud drive. In the chat, connect the same drive, then say "turn on the backup" and give the **old** backup password. The agent finds the existing backup.
 2. Say "restore the backup", pick a snapshot (usually the newest) and confirm with the button.
 
-The agent downloads the snapshot, checks the database and re-encrypts saved details to the new server's key, then swaps the files in and restarts. It keeps this server's drive login, backup settings and each group's `CLAUDE.md` (those ship with the code). The replaced files stay in `data/.pre-restore` for 7 days. With the privilege split on, run it once more afterwards ("turn on the privilege split") so restored folders get the right permissions. The restore needs free disk space for one extra copy of the data while it runs.
+The agent downloads the snapshot, checks the database and re-encrypts saved details to the new server's key, then swaps the files in and restarts. It keeps this server's drive login, backup settings and the agent's `CLAUDE.md` (it ships with the code). The replaced files stay in `data/.pre-restore` for 7 days. With the privilege split on, run it once more afterwards ("turn on the privilege split") so restored folders get the right permissions. The restore needs free disk space for one extra copy of the data while it runs.
 
 ---
 

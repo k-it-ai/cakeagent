@@ -356,7 +356,6 @@ export function receiptTools(ctx: {
 }): Array<SdkMcpToolDefinition<any>> { // eslint-disable-line @typescript-eslint/no-explicit-any
   const { state, dataDir } = ctx;
   const text = (t: string) => ({ content: [{ type: 'text' as const, text: t }] });
-  const mainOnly = () => state.currentGroupFolder === 'main' ? null : text('Receipts are only available in the main chat.');
 
   return [
     tool(
@@ -382,7 +381,6 @@ export function receiptTools(ctx: {
         allowDuplicate: z.boolean().optional().describe('Set true only after the owner confirmed a suspected duplicate'),
       },
       async (a) => {
-        const deny = mainOnly(); if (deny) return deny;
         const checked = ctx.isAllowedOutboundFile(a.sourcePath);
         if (!checked.ok) return text(`Cannot file: ${checked.reason}`);
         const { allowDuplicate, ...input } = a;
@@ -399,7 +397,6 @@ export function receiptTools(ctx: {
         allowDuplicate: z.boolean().optional().describe('Set true only after the owner confirmed a suspected duplicate'),
       },
       async (a) => {
-        const deny = mainOnly(); if (deny) return deny;
         const checked = ctx.isAllowedOutboundFile(a.path);
         if (!checked.ok) return text(`Cannot read: ${checked.reason}`);
         const r = await ctx.scan!(checked.path, { allowDuplicate: a.allowDuplicate });
@@ -428,7 +425,6 @@ export function receiptTools(ctx: {
         kind: z.enum(DOC_KINDS).optional(),
       },
       async (a) => {
-        const deny = mainOnly(); if (deny) return deny;
         if ((a.from && !validDate(a.from)) || (a.to && !validDate(a.to))) return text('Dates must be YYYY-MM-DD.');
         const rows = listReceipts(a);
         if (!rows.length) return text('Nothing filed for that filter.');
@@ -442,7 +438,6 @@ export function receiptTools(ctx: {
       'Export filed receipts as a CSV file (for taxes or an accountant). Send it with send_file afterwards.',
       { from: z.string(), to: z.string(), category: z.enum(CATEGORIES).optional() },
       async (a) => {
-        const deny = mainOnly(); if (deny) return deny;
         if (!validDate(a.from) || !validDate(a.to)) return text('Dates must be YYYY-MM-DD.');
         const rows = listReceipts({ ...a, limit: 100_000 });
         const dir = join(dataDir, 'tmp');
@@ -457,7 +452,6 @@ export function receiptTools(ctx: {
       'Remove a filed receipt (when the owner says it was wrong or a duplicate). Deletes the local copy, not the drive copy.',
       { id: z.number().int().positive() },
       async (a) => {
-        const deny = mainOnly(); if (deny) return deny;
         const found = getReceipt(a.id);
         if (!found) return text(`No receipt #${a.id}.`);
         if (!await ownerOkIfTainted(state, `Delete receipt #${a.id}`, confirmationLine(found))) return text('Not done: the owner did not approve.');

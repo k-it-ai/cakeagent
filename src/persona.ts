@@ -14,7 +14,6 @@ import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
 import { loadSettings, saveSettings, logAudit } from './store.js';
-import type { RunState } from './types.js';
 
 export function checkSvg(svg: string): string | null {
   if (Buffer.byteLength(svg, 'utf-8') > 100 * 1024) return 'SVG is larger than 100 KB.';
@@ -70,7 +69,7 @@ export async function pickAvatar(data: string): Promise<string> {
 const SHORT_RE = /^[^\r\n<>]{1,120}$/;
 const DESC_RE = /^[^<>]{1,512}$/;
 
-export function personaTools(state: RunState, dataDir: string, deps: PersonaDeps): Array<SdkMcpToolDefinition<any>> { // eslint-disable-line @typescript-eslint/no-explicit-any
+export function personaTools(dataDir: string, deps: PersonaDeps): Array<SdkMcpToolDefinition<any>> { // eslint-disable-line @typescript-eslint/no-explicit-any
   const text = (t: string) => ({ content: [{ type: 'text' as const, text: t }] });
   return [
     tool(
@@ -86,7 +85,6 @@ export function personaTools(state: RunState, dataDir: string, deps: PersonaDeps
         shortDescription: z.string().regex(SHORT_RE).optional(),
       },
       async (a) => {
-        if (state.currentGroupFolder !== 'main') return text('Only available in the main chat.');
         const done: string[] = [];
         if (a.name) {
           try {

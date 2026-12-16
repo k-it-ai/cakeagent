@@ -13,7 +13,7 @@ import {
   VALID_TTS_VOICE_RE, STT_MODELS, MAX_SKILL_BYTES, MAX_SCHEDULE_INTERVAL_MS, sanitizeMemory,
 } from './types.js';
 import { parseCronExpression, computeNextCronRun, cronToHuman } from './cron.js';
-import { isPathInside, canonicalPath, ensureSharedDir, isSafeOutboundUrl, safeFetch, sharedMode, untrustedBlock } from './security.js';
+import { isPathInside, canonicalPath, isSafeOutboundUrl, safeFetch, untrustedBlock } from './security.js';
 import { log } from './logger.js';
 import { ownerOkIfTainted, requestApproval } from './approvals.js';
 import { finishSignIn, forgetSignIn, hasSignIn, startSignIn } from './mcpauth.js';
@@ -91,9 +91,7 @@ const OUTBOUND_DENIED = [
 export function isAllowedOutboundFile(
   filePath: string,
   dataDir: string,
-  groupsDir: string,
-  baseDir = groupsDir,
-  groupFolder = 'main',
+  baseDir: string,
 ): { ok: true; path: string } | { ok: false; reason: string } {
   const absolute = canonicalPath(resolve(baseDir, filePath));
   const canonicalBase = canonicalPath(resolve(baseDir));
@@ -107,17 +105,12 @@ export function isAllowedOutboundFile(
   if (OUTBOUND_DENIED.some(p => p.test(absolute))) {
     return { ok: false, reason: 'sensitive file — not allowed to send' };
   }
-  const downloads = groupFolder === 'main'
-    ? join(canonicalData, 'downloads')
-    : /^[a-zA-Z0-9_-]{1,50}$/.test(groupFolder)
-      ? join(canonicalData, 'downloads', groupFolder)
-      : join(canonicalData, 'downloads', '__never__');
   const allowed = isPathInside(canonicalBase, absolute) ||
-    isPathInside(downloads, absolute) ||
+    isPathInside(join(canonicalData, 'downloads'), absolute) ||
     isPathInside(join(canonicalData, 'tmp'), absolute) ||
-    // Filed receipts/documents belong to the owner: main chat may send them back.
-    (groupFolder === 'main' && isPathInside(join(canonicalData, 'receipts'), absolute));
-  if (!allowed) return { ok: false, reason: 'file must be inside the group folder, data/downloads, or data/tmp' };
+    // Filed receipts/documents belong to the owner.
+    isPathInside(join(canonicalData, 'receipts'), absolute);
+  if (!allowed) return { ok: false, reason: 'file must be inside the workspace, data/downloads, data/receipts or data/tmp' };
   return { ok: true, path: absolute };
 }
 
@@ -246,11 +239,6 @@ export function createTools(
   groupsDir: string,
   deps: ToolDeps = {},
 ) {
-  const isMainGroup = () => state.currentGroupFolder === 'main';
-  const mainOnly = (what: string): { content: Array<{ type: 'text'; text: string }> } | null => {
-    if (isMainGroup()) return null;
-    return { content: [{ type: 'text' as const, text: `${what} is only available in the main chat.` }] };
-  };
   const confirmIfTainted = async (title: string, detail: string): Promise<{ content: Array<{ type: 'text'; text: string }> } | null> =>
     await ownerOkIfTainted(state, title, detail) ? null : { content: [{ type: 'text' as const, text: 'Not done: the owner did not approve.' }] };
 
@@ -277,8 +265,7 @@ export function createTools(
           caption: z.string().max(1024).optional().describe('Optional caption for the file'),
         },
         async (args) => {
-          const baseDir = join(groupsDir, state.currentGroupFolder ?? 'main');
-          const checked = isAllowedOutboundFile(args.filePath, dataDir, groupsDir, baseDir, state.currentGroupFolder ?? 'main');
+          const checked = isAllowedOutboundFile(args.filePath, dataDir, join(groupsDir, 'main'));
           if (!checked.ok) {
             store.logAudit('send_file_denied', `${args.filePath} (${checked.reason})`);
             return { content: [{ type: 'text' as const, text: `Cannot send file: ${checked.reason}` }] };
@@ -376,13 +363,10 @@ export function createTools(
 
       tool(
         'list_schedules',
-        'List scheduled tasks visible to this chat',
+        'List scheduled tasks',
         {},
         async () => {
-          const all = store.getAllSchedules();
-          const tasks = isMainGroup()
-            ? all
-            : all.filter(t => t.groupFolder === state.currentGroupFolder);
+          const tasks = store.getAllSchedules();
           if (tasks.length === 0) return { content: [{ type: 'text' as const, text: 'No scheduled tasks.' }] };
           const list = tasks.map(t => {
             const schedule = t.scheduleType === 'cron' ? cronToHuman(t.scheduleValue) : `${t.scheduleType}: ${t.scheduleValue}`;
@@ -399,7 +383,7 @@ export function createTools(
         { id: z.number().describe('Schedule ID to delete') },
         async (args) => {
           const task = store.getAllSchedules().find(t => t.id === args.id);
-          if (!task || (!isMainGroup() && task.groupFolder !== state.currentGroupFolder)) {
+          if (!task) {
             return { content: [{ type: 'text' as const, text: `Schedule #${args.id} not found.` }] };
           }
           if (task.system) {
@@ -425,7 +409,7 @@ export function createTools(
         },
         async (args) => {
           const task = store.getAllSchedules().find(t => t.id === args.id);
-          if (!task || (!isMainGroup() && task.groupFolder !== state.currentGroupFolder)) {
+          if (!task) {
             return { content: [{ type: 'text' as const, text: `Schedule #${args.id} not found.` }] };
           }
           if (task.system) {
@@ -537,8 +521,6 @@ export function createTools(
           env: z.record(z.string(), z.string()).optional().describe('Settings for the server. Keys and tokens: ask_secret <name> first, then pass "vault:<name>" — never a key in plain text'),
         },
         async (toolArgs) => {
-          const denied = mainOnly('Installing MCP servers');
-          if (denied) return denied;
           const th = throttle('install_tool', 5, 60_000);
           if (!th.ok) return { content: [{ type: 'text' as const, text: th.reason! }] };
           if (!/^[a-zA-Z0-9_-]{1,64}$/.test(toolArgs.name) || RESERVED_MCP_NAMES.has(toolArgs.name.toLowerCase())) {
@@ -610,8 +592,6 @@ export function createTools(
           transport: z.enum(['streamable-http', 'sse']).optional().describe('From the registry line; default streamable-http'),
         },
         async (a) => {
-          const denied = mainOnly('Connecting integrations');
-          if (denied) return denied;
           const text = (t: string) => ({ content: [{ type: 'text' as const, text: t }] });
           if (!/^[a-zA-Z0-9_-]{1,64}$/.test(a.name) || RESERVED_MCP_NAMES.has(a.name.toLowerCase())) return text('Invalid name: 1–64 letters, numbers, - or _.');
           if (mcpConfigIsSymlink()) return text('Denied: .mcp.json is a symlink.');
@@ -655,8 +635,6 @@ export function createTools(
         'Remove an MCP server from .mcp.json',
         { name: z.string().describe('Server name to remove') },
         async (args) => {
-          const denied = mainOnly('Removing MCP servers');
-          if (denied) return denied;
           if (!existsSync(MCP_JSON_PATH)) return { content: [{ type: 'text' as const, text: 'No .mcp.json found.' }] };
           if (mcpConfigIsSymlink()) return { content: [{ type: 'text' as const, text: 'Refusing to modify a symlinked .mcp.json.' }] };
           if (!/^[a-zA-Z0-9_-]{1,64}$/.test(args.name) || RESERVED_MCP_NAMES.has(args.name.toLowerCase())) {
@@ -687,8 +665,6 @@ export function createTools(
         'List all installed MCP servers from .mcp.json',
         {},
         async () => {
-          const denied = mainOnly('Listing MCP servers');
-          if (denied) return denied;
           if (!existsSync(MCP_JSON_PATH)) return { content: [{ type: 'text' as const, text: 'No .mcp.json found. No external tools installed.' }] };
           if (mcpConfigIsSymlink()) return { content: [{ type: 'text' as const, text: 'Refusing to read a symlinked .mcp.json.' }] };
           try {
@@ -715,12 +691,10 @@ export function createTools(
         'update_settings',
         'Update a cakeagent setting. Changes take effect on the next agent invocation.',
         {
-          key: z.string().max(100).describe('Setting key (e.g., "model", "assistantName", "triggerPattern", "voiceReceive", "voiceSend")'),
+          key: z.string().max(100).describe('Setting key (e.g., "model", "assistantName", "voiceReceive", "voiceSend")'),
           value: z.string().max(100_000).describe('New value (use "true"/"false" for booleans, numbers as strings)'),
         },
         async (args) => {
-          const denied = mainOnly('Changing settings');
-          if (denied) return denied;
           const settings = store.loadSettings();
           const k = args.key as keyof CakeSettings;
           if (!Object.prototype.hasOwnProperty.call(DEFAULT_SETTINGS, k)) {
@@ -739,20 +713,6 @@ export function createTools(
             const n = Number(args.value.trim());
             if (!Number.isFinite(n)) return { content: [{ type: 'text' as const, text: `Invalid number for ${args.key}: "${args.value}".` }] };
             parsed = n;
-          } else if (Array.isArray(current)) {
-            let values: unknown;
-            const raw = args.value.trim();
-            if (raw.startsWith('[')) {
-              try { values = JSON.parse(raw); } catch {
-                return { content: [{ type: 'text' as const, text: 'Invalid JSON array for allowedSenders.' }] };
-              }
-            } else {
-              values = raw ? raw.split(',').map(v => v.trim()).filter(Boolean) : [];
-            }
-            if (!Array.isArray(values) || values.some(v => typeof v !== 'string')) {
-              return { content: [{ type: 'text' as const, text: 'allowedSenders must be a JSON array or comma-separated list of strings.' }] };
-            }
-            parsed = [...new Set(values as string[])];
           } else {
             parsed = args.value;
           }
@@ -797,66 +757,12 @@ export function createTools(
       ),
 
       tool(
-        'register_group',
-        'Register a Telegram group chat so cakeagent responds when triggered. Creates a group folder with its own CLAUDE.md.',
-        {
-          chatId: z.string().regex(/^-?\d{1,20}$/, 'invalid Telegram chat ID').describe('Telegram group chat ID (e.g., "-1001234567890")'),
-          name: z.string().trim().min(1).max(100).regex(/^[^\r\n]+$/, 'must be a single line').describe('Human-readable group name'),
-          folder: z.string().describe('Folder name under groups/ (e.g., "family-chat")'),
-          trigger: z.string().max(100).regex(/^[^\r\n]*$/, 'must be a single line').describe('Trigger word to activate the agent in this group (e.g., "@Andy")'),
-        },
-        async (args) => {
-          const denied = mainOnly('Registering groups');
-          if (denied) return denied;
-          if (!/^[a-z0-9_-]{1,50}$/i.test(args.folder)) {
-            return { content: [{ type: 'text' as const, text: 'Invalid folder name. Use only letters, numbers, hyphens, underscores (max 50 chars).' }] };
-          }
-          const notOk = await confirmIfTainted(`Answer in another chat: ${args.name}`, `chat ${args.chatId}, trigger "${args.trigger}"`);
-          if (notOk) return notOk;
-          const groupDir = join(groupsDir, args.folder);
-          if (!isPathInside(groupsDir, groupDir)) {
-            return { content: [{ type: 'text' as const, text: 'Invalid folder path.' }] };
-          }
-          try {
-            const st = lstatSync(groupDir);
-            if (st.isSymbolicLink()) {
-              return { content: [{ type: 'text' as const, text: 'Group folder is a symlink — refusing to use it.' }] };
-            }
-            if (!st.isDirectory()) {
-              return { content: [{ type: 'text' as const, text: 'Group folder path exists and is not a directory.' }] };
-            }
-          } catch { /* folder does not exist yet */ }
-          try {
-            // Register first: a folder already claimed by another chat must not
-            // be touched, even if this call would otherwise create a CLAUDE.md.
-            store.registerGroup({ chatId: args.chatId, name: args.name, folder: args.folder, trigger: args.trigger });
-          } catch (err) {
-            return { content: [{ type: 'text' as const, text: `Cannot register group: ${(err as Error).message}` }] };
-          }
-          ensureSharedDir(groupDir);
-          if (!existsSync(join(groupDir, 'CLAUDE.md'))) {
-            const identity = store.loadSettings().assistantName;
-            const displayName = args.name.replace(/[\r\n"`\\]/g, '').slice(0, 100);
-            const trigger = args.trigger.replace(/[\r\n"`\\]/g, '').slice(0, 100);
-            writeAtomic(join(groupDir, 'CLAUDE.md'),
-              `# ${identity} — Group: ${displayName}\n\nYou are ${identity} in the "${displayName}" group chat.\nOnly respond when triggered with "${trigger}".\nRespond in the language of the message.\nBe concise.\n\nYou are group-scoped: do not use administrative commands (the shell is disabled here), do not access other groups, and do not change global settings or integrations. Those actions belong to the owner's main chat.\n`,
-              sharedMode('readonly'),
-            );
-          }
-          store.logAudit('group_registered', `${args.name} (${args.chatId})`);
-          return { content: [{ type: 'text' as const, text: `Registered group "${args.name}" with trigger "${args.trigger}".` }] };
-        },
-      ),
-
-      tool(
         'install_skill',
         'Install a skill from skills.sh. Skills provide knowledge and CLI tools for services like Gmail, Outlook, Slack. Browse https://skills.sh to find skills, then install by source identifier.',
         {
           source: z.string().max(300).describe('skills.sh identifier: "owner/repo/skill" (e.g., "dandcg/claude-skills/outlook")'),
         },
         async (args) => {
-          const denied = mainOnly('Installing skills');
-          if (denied) return denied;
           const parts = args.source.replace(/^https?:\/\/skills\.sh\//, '').split('/');
           if (parts.length < 3) {
             return { content: [{ type: 'text' as const, text: 'Invalid source. Use format: owner/repo/skill (e.g., "dandcg/claude-skills/outlook")' }] };
@@ -995,21 +901,14 @@ export function createTools(
 
       tool(
         'search_messages',
-        'Full-text search across stored message history. Defaults to the current chat; only the main chat may search another registered chat. Use for cross-session recall ("what did we discuss about X last month?").',
+        'Full-text search across stored message history. Use for cross-session recall ("what did we discuss about X last month?").',
         {
           query: z.string().min(1).max(500).describe('Search query. All words must match; quotes are treated as separators.'),
-          chatId: z.string().optional().describe('Search a specific registered chat (main chat only)'),
           sinceDays: z.number().optional().describe('Only messages newer than N days'),
           limit: z.number().optional().describe('Max results (default 20, max 200)'),
         },
         async (args) => {
-          // A group agent must not be able to read another chat's history just
-          // because it knows (or guesses) the chat ID. Only the main/admin
-          // group can search across chats.
-          if (args.chatId && args.chatId !== state.currentChatId && state.currentGroupFolder !== 'main') {
-            return { content: [{ type: 'text' as const, text: 'Cross-chat search is only available in the main chat. Omit chatId to search this chat.' }] };
-          }
-          const chatId = args.chatId ?? state.currentChatId;
+          const chatId = state.currentChatId;
           const since = args.sinceDays ? Date.now() - args.sinceDays * 86_400_000 : 0;
           const hits = store.searchMessages(args.query, { chatId, since, limit: args.limit });
           if (hits.length === 0) return { content: [{ type: 'text' as const, text: 'No matches.' }] };
@@ -1035,8 +934,6 @@ export function createTools(
           limit: z.number().optional().describe('Max results (default 50, max 500)'),
         },
         async (args) => {
-          const denied = mainOnly('Reviewing the global audit log');
-          if (denied) return denied;
           const since = args.sinceHours
             ? new Date(Date.now() - args.sinceHours * 3_600_000).toISOString().replace('T', ' ').slice(0, 19)
             : undefined;
@@ -1052,8 +949,6 @@ export function createTools(
         'Remove an installed skill',
         { name: z.string().describe('Skill name to remove') },
         async (args) => {
-          const denied = mainOnly('Removing skills');
-          if (denied) return denied;
           if (!/^[a-zA-Z0-9_-]{1,100}$/.test(args.name)) {
             return { content: [{ type: 'text' as const, text: 'Invalid skill name.' }] };
           }
@@ -1081,8 +976,6 @@ export function createTools(
           summary: z.string().max(120).optional().describe('One-line summary of the topic (required for a new topic)'),
         },
         async (args) => {
-          const denied = mainOnly('Memory');
-          if (denied) return denied;
           const r = memory.remember(dataDir, args.topic, args.content, args.summary);
           if (r.ok) store.logAudit('memory_updated', `${args.topic}: ${args.content.length} chars`);
           return { content: [{ type: 'text' as const, text: r.message }] };
@@ -1094,8 +987,6 @@ export function createTools(
         'Read everything remembered under a topic. The [MEMORY] block only lists topics; read the topic before relying on its details.',
         { topic: z.string().min(1).max(40).describe('Topic slug from the [MEMORY] index') },
         async (args) => {
-          const denied = mainOnly('Memory');
-          if (denied) return denied;
           const text = memory.readTopic(dataDir, args.topic);
           return { content: [{ type: 'text' as const, text: text ?? `No topic "${args.topic}".` }] };
         },
@@ -1107,8 +998,6 @@ export function createTools(
         'Use it before saying you do not know something about the owner.',
         { query: z.string().min(2).max(200) },
         async (args) => {
-          const denied = mainOnly('Memory');
-          if (denied) return denied;
           const hits = memory.searchMemory(dataDir, args.query);
           return { content: [{ type: 'text' as const, text: hits.length ? hits.join('\n') : `Nothing remembered about "${args.query}".` }] };
         },
@@ -1123,8 +1012,6 @@ export function createTools(
           summary: z.string().max(120).optional().describe('New one-line summary (keeps the old one if omitted)'),
         },
         async (args) => {
-          const denied = mainOnly('Memory');
-          if (denied) return denied;
           const notOk = await confirmIfTainted(`${args.content.trim() ? 'Rewrite' : 'Forget'} memory topic "${args.topic}"`, args.content.slice(0, 1500));
           if (notOk) return notOk;
           const r = memory.rewriteTopic(dataDir, args.topic, args.content, args.summary);

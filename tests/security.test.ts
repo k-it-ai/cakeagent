@@ -451,25 +451,23 @@ test('bash deny: recursive search roots that contain protected state', () => {
   assert.equal(findBashDeny(`cat ${join(process.cwd(), 'data', 'downloads', 'file.txt')}`), null);
 });
 
-test('bash deny: cross-group reads and traversal', () => {
+test('bash deny: traversal from the workspace into protected data', () => {
   const root = mkdtempSync(join(tmpdir(), 'cakeagent-groups-'));
-  const groups = join(root, 'groups');
-  const main = join(groups, 'main');
-  const other = join(groups, 'other');
+  const main = join(root, 'groups', 'main');
+  const data = join(root, 'data');
   mkdirSync(main, { recursive: true });
-  mkdirSync(other, { recursive: true });
-  writeFileSync(join(other, 'secret.txt'), 'secret');
+  mkdirSync(data, { recursive: true });
+  writeFileSync(join(data, 'settings.json'), 'secret');
   writeFileSync(join(main, 'notes.txt'), 'notes');
   try {
-    assert.ok(findBashDeny(`cat ${join(other, 'secret.txt')}`, main, join(root, 'data'), groups));
-    assert.ok(findBashDeny('cat ../other/secret.txt', main, join(root, 'data'), groups));
-    assert.ok(findBashDeny('cd .. && ls', main, join(root, 'data'), groups));
-    assert.equal(findBashDeny(`cat ${join(main, 'notes.txt')}`, main, join(root, 'data'), groups), null);
+    assert.ok(findBashDeny(`cat ${join(data, 'settings.json')}`, main, data));
+    assert.ok(findBashDeny('cat ../../data/settings.json', main, data));
+    assert.ok(findBashDeny('cd ../../data && cat settings.json', main, data));
+    assert.equal(findBashDeny(`cat ${join(main, 'notes.txt')}`, main, data), null);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
 });
-
 test('ssrf: DNS result ranges are rejected', () => {
   for (const ip of ['127.0.0.1', '10.0.0.1', '172.16.0.1', '192.168.1.1', '169.254.169.254', '100.64.0.1', '198.18.0.1', '203.0.113.1', '192.0.2.1', '0.0.0.0', '224.0.0.1']) {
     assert.equal(isPublicIpAddress(ip), false, ip);
@@ -491,12 +489,12 @@ test('ssrf: trailing-dot loopback and IPv6 literal URLs are rejected', () => {
   assert.equal(isSafeOutboundUrl('https://user:pass@example.com/x').ok, false);
 });
 
-test('outbound file: only group and download/tmp files are eligible; symlinks resolve', () => {
+test('outbound file: only workspace, download/tmp and receipt files are eligible; symlinks resolve', () => {
   const root = mkdtempSync(join(tmpdir(), 'cakeagent-outbound-'));
   const data = join(root, 'data');
   const groups = join(root, 'groups');
   const base = join(groups, 'main');
-  const other = join(groups, 'other');
+  const other = join(root, 'elsewhere');
   mkdirSync(base, { recursive: true });
   mkdirSync(other, { recursive: true });
   mkdirSync(join(data, 'downloads'), { recursive: true });
@@ -508,12 +506,12 @@ test('outbound file: only group and download/tmp files are eligible; symlinks re
   writeFileSync(join(data, 'tmp', 'staged.conf'), 'config');
   symlinkSync(join(data, 'settings.json'), join(base, 'leak.txt'));
   try {
-    assert.equal(isAllowedOutboundFile(join(base, 'note.txt'), data, groups, base).ok, true);
-    assert.equal(isAllowedOutboundFile(join(data, 'downloads', 'photo.jpg'), data, groups, base).ok, true);
-    assert.equal(isAllowedOutboundFile(join(data, 'tmp', 'staged.conf'), data, groups, base).ok, true);
-    assert.equal(isAllowedOutboundFile(join(data, 'settings.json'), data, groups, base).ok, false);
-    assert.equal(isAllowedOutboundFile(join(other, 'secret.txt'), data, groups, base).ok, false);
-    assert.equal(isAllowedOutboundFile(join(base, 'leak.txt'), data, groups, base).ok, false);
+    assert.equal(isAllowedOutboundFile(join(base, 'note.txt'), data, base).ok, true);
+    assert.equal(isAllowedOutboundFile(join(data, 'downloads', 'photo.jpg'), data, base).ok, true);
+    assert.equal(isAllowedOutboundFile(join(data, 'tmp', 'staged.conf'), data, base).ok, true);
+    assert.equal(isAllowedOutboundFile(join(data, 'settings.json'), data, base).ok, false);
+    assert.equal(isAllowedOutboundFile(join(other, 'secret.txt'), data, base).ok, false);
+    assert.equal(isAllowedOutboundFile(join(base, 'leak.txt'), data, base).ok, false);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -528,31 +526,6 @@ test('glob: path patterns cannot escape their search root', () => {
   assert.equal(isUnsafeGlob('$HOME/**'), true);
   assert.equal(isUnsafeGlob('**/*.md'), false);
   assert.equal(isUnsafeGlob('notes-2026.txt'), false);
-});
-
-test('downloads: groups can only read/send their own incoming files', () => {
-  const root = mkdtempSync(join(tmpdir(), 'cakeagent-downloads-'));
-  const data = join(root, 'data');
-  const groups = join(root, 'groups');
-  const a = join(groups, 'family');
-  const b = join(groups, 'work');
-  mkdirSync(a, { recursive: true });
-  mkdirSync(b, { recursive: true });
-  mkdirSync(join(data, 'downloads', 'family'), { recursive: true });
-  mkdirSync(join(data, 'downloads', 'work'), { recursive: true });
-  writeFileSync(join(data, 'downloads', 'family', 'a.jpg'), 'a');
-  writeFileSync(join(data, 'downloads', 'work', 'b.jpg'), 'b');
-  try {
-    assert.equal(isAllowedOutboundFile(join(data, 'downloads', 'family', 'a.jpg'), data, groups, a, 'family').ok, true);
-    assert.equal(isAllowedOutboundFile(join(data, 'downloads', 'work', 'b.jpg'), data, groups, a, 'family').ok, false);
-    assert.equal(isAllowedOutboundFile(join(data, 'downloads', 'a.jpg'), data, groups, a, 'family').ok, false);
-    assert.equal(isAllowedOutboundFile(join(data, 'downloads', 'b.jpg'), data, groups, a, 'main').ok, false);
-    assert.ok(findSensitivePath(canonicalPath(join(data, 'downloads', 'work', 'b.jpg')), data, 'family'));
-    assert.equal(findSensitivePath(canonicalPath(join(data, 'downloads', 'family', 'a.jpg')), data, 'family'), null);
-    assert.ok(findProtectedPath(canonicalPath(join(data, 'downloads', 'work', 'b.jpg')), data, 'family'));
-  } finally {
-    rmSync(root, { recursive: true, force: true });
-  }
 });
 
 test('bash: installation root and standalone destructive rm are protected', () => {

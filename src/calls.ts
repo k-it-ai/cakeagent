@@ -241,7 +241,6 @@ export function formatOutcome(o: CallOutcome): string {
 
 export function callTools(state: RunState): Array<SdkMcpToolDefinition<any>> { // eslint-disable-line @typescript-eslint/no-explicit-any
   const text = (t: string) => ({ content: [{ type: 'text' as const, text: t }] });
-  const mainOnly = () => state.currentGroupFolder === 'main' ? null : text('Calls are only available in the main chat.');
   return [
     tool(
       'place_call',
@@ -258,7 +257,6 @@ export function callTools(state: RunState): Array<SdkMcpToolDefinition<any>> { /
         maxMinutes: z.number().int().min(1).max(30).optional(),
       },
       async (a) => {
-        const deny = mainOnly(); if (deny) return deny;
         const phoneNumberId = outboundNumberId();
         if (!phoneNumberId) return text('No outbound number yet. Run calls_setup (action "status") and guide the owner through connecting a number.');
         const bad = validateNumber(a.phoneNumber);
@@ -297,7 +295,6 @@ export function callTools(state: RunState): Array<SdkMcpToolDefinition<any>> { /
       'Recent phone calls with status, result summary and cost.',
       {},
       async () => {
-        const deny = mainOnly(); if (deny) return deny;
         const rows = db().prepare('SELECT id, callee, goal, status, ended_reason, summary, cost, created_at FROM calls ORDER BY created_at DESC LIMIT 15').all() as
           Array<{ id: string; callee: string; goal: string; status: string; ended_reason: string | null; summary: string | null; cost: number | null; created_at: number }>;
         if (!rows.length) return text('No calls yet.');
@@ -393,7 +390,6 @@ export function callSetupTools(state: RunState): Array<SdkMcpToolDefinition<any>
         owner_number: z.string().max(20).optional().describe('The owner\'s own phone, E.164, for the test call'),
       },
       async (a) => {
-        if (state.currentGroupFolder !== 'main') return text('Call setup is only available in the main chat.');
         if (!vapiKey()) {
           return text('Step 1: the owner needs a Vapi account (vapi.ai, free to start, no card needed for sign-up). ' +
             'Offer to sign them up with the browser (create_login, then their mail for the confirmation link), or let them do it. ' +

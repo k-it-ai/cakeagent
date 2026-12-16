@@ -250,7 +250,6 @@ export function driveSetupTools(state: RunState, dataDir: string): Array<SdkMcpT
         value: z.string().regex(/^[^\x00-\x1f]*$/).max(200).optional().describe('Answer to rclone\'s question (action "answer")'),
       },
       async (a) => {
-        if (state.currentGroupFolder !== 'main') return text('Only available in the main chat.');
         mkdirSync(join(dataDir, 'rclone'), { recursive: true, mode: 0o700 });
         try {
           switch (a.action) {

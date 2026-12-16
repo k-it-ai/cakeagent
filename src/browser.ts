@@ -221,7 +221,6 @@ async function screenshot(dataDir: string): Promise<string> {
 
 export function browserTools(state: RunState, dataDir: string, ownerChatId = ''): Array<SdkMcpToolDefinition<any>> { // eslint-disable-line @typescript-eslint/no-explicit-any
   const text = (t: string) => ({ content: [{ type: 'text' as const, text: t }] });
-  const mainOnly = () => state.currentGroupFolder === 'main' ? null : text('The browser is only available in the main chat.');
   // Stored passwords and keys never reach the model, even if a page shows
   // them back (an API-key page, an echoed form value, an error message).
   const run = async (args: string[], wrap = true) => {
@@ -251,7 +250,6 @@ export function browserTools(state: RunState, dataDir: string, ownerChatId = '')
         text: z.string().max(500).optional().describe('fill/type: text; fill_secret: "login:<site>" or "login-user:<site>"; capture_secret: name to store under; handoff: what the owner should send or do; select: option; press: key name; scroll: up|down'),
       },
       async (a) => {
-        const deny = mainOnly(); if (deny) return deny;
         if (!(await browserAvailable())) {
           if (outdated) {
             maybeRefreshBrowser(process.cwd()).catch(() => {});

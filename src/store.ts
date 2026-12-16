@@ -2,7 +2,7 @@ import Database from 'better-sqlite3';
 import { readFileSync, writeFileSync, existsSync, mkdirSync, renameSync, unlinkSync, openSync, fstatSync, closeSync, constants } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
-import type { IncomingMessage, RegisteredGroup, ScheduledTask, CakeSettings } from './types.js';
+import type { IncomingMessage, ScheduledTask, CakeSettings } from './types.js';
 import {
   CakeSettingsSchema, DEFAULT_SETTINGS, normalizeSettings, redactSecrets,
   MAX_SKILL_BYTES,
@@ -27,7 +27,6 @@ export function initDb(dir: string): void {
       sender_name TEXT,
       content TEXT,
       timestamp INTEGER NOT NULL,
-      is_group INTEGER DEFAULT 0,
       seq INTEGER
     );
     CREATE INDEX IF NOT EXISTS idx_msg_chat ON messages(chat_id, timestamp);
@@ -49,13 +48,6 @@ export function initDb(dir: string): void {
       recurring INTEGER DEFAULT 1,
       system INTEGER DEFAULT 0,
       system_key TEXT
-    );
-
-    CREATE TABLE IF NOT EXISTS groups (
-      chat_id TEXT PRIMARY KEY,
-      name TEXT NOT NULL,
-      folder TEXT NOT NULL UNIQUE,
-      trigger_word TEXT NOT NULL
     );
 
     CREATE TABLE IF NOT EXISTS sessions (
@@ -152,17 +144,17 @@ export function saveMessage(msg: IncomingMessage, content?: string): void {
   }
   const seq = Number(db.prepare(`INSERT INTO message_seq DEFAULT VALUES`).run().lastInsertRowid);
   db.prepare(
-    `INSERT INTO messages (id, chat_id, sender_id, sender_name, content, timestamp, is_group, seq)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-  ).run(msg.id, msg.chatId, msg.senderId, msg.senderName, content ?? msg.text ?? '', msg.timestamp, msg.isGroup ? 1 : 0, seq);
+    `INSERT INTO messages (id, chat_id, sender_id, sender_name, content, timestamp, seq)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`
+  ).run(msg.id, msg.chatId, msg.senderId, msg.senderName, content ?? msg.text ?? '', msg.timestamp, seq);
 }
 
 export function saveOutgoing(chatId: string, content: string, timestamp: number): void {
   const id = `out_${timestamp}_${Math.random().toString(36).slice(2, 8)}`;
   const seq = Number(db.prepare(`INSERT INTO message_seq DEFAULT VALUES`).run().lastInsertRowid);
   db.prepare(
-    `INSERT OR IGNORE INTO messages (id, chat_id, sender_id, sender_name, content, timestamp, is_group, seq)
-     VALUES (?, ?, 'assistant', 'assistant', ?, ?, 0, ?)`
+    `INSERT OR IGNORE INTO messages (id, chat_id, sender_id, sender_name, content, timestamp, seq)
+     VALUES (?, ?, 'assistant', 'assistant', ?, ?, ?)`
   ).run(id, chatId, content, timestamp, seq);
 }
 
@@ -256,44 +248,6 @@ export function searchMessages(
     `SELECT content, sender_name, chat_id, timestamp FROM messages
      WHERE ${where.join(' AND ')} ORDER BY timestamp DESC LIMIT ?`
   ).all(...vals, limit) as Array<{ sender_name: string; content: string; timestamp: number; chat_id: string }>;
-}
-
-// --- Groups ---
-
-// Registering a chat is idempotent. Folder takeover is explicit: without
-// `allowFolderTakeover`, a different chat cannot claim an existing folder.
-// Startup passes the flag for the configured main chat; the agent-facing tool
-// does not, which prevents a prompt-injected `register_group` call from
-// hijacking another chat's folder (and therefore its files/context).
-export function registerGroup(
-  group: RegisteredGroup,
-  opts: { allowFolderTakeover?: boolean } = {},
-): void {
-  const byFolder = db.prepare(`SELECT chat_id FROM groups WHERE folder = ?`).get(group.folder) as
-    { chat_id: string } | undefined;
-
-  const apply = db.transaction(() => {
-    if (byFolder && byFolder.chat_id !== group.chatId) {
-      if (!opts.allowFolderTakeover) {
-        throw new Error(`Folder "${group.folder}" is already registered to another chat.`);
-      }
-      db.prepare(`DELETE FROM groups WHERE folder = ?`).run(group.folder);
-    }
-    db.prepare(
-      `INSERT INTO groups (chat_id, name, folder, trigger_word) VALUES (?, ?, ?, ?)
-       ON CONFLICT(chat_id) DO UPDATE SET
-         name = excluded.name, folder = excluded.folder, trigger_word = excluded.trigger_word`
-    ).run(group.chatId, group.name, group.folder, group.trigger);
-  });
-  apply();
-}
-
-export function getGroups(): RegisteredGroup[] {
-  return db.prepare(`SELECT chat_id as chatId, name, folder, trigger_word as trigger FROM groups`).all() as RegisteredGroup[];
-}
-
-export function getGroupByChatId(chatId: string): RegisteredGroup | undefined {
-  return db.prepare(`SELECT chat_id as chatId, name, folder, trigger_word as trigger FROM groups WHERE chat_id = ?`).get(chatId) as RegisteredGroup | undefined;
 }
 
 // --- Sessions ---

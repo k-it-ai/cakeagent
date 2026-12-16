@@ -20,7 +20,6 @@ export interface IncomingMessage {
   senderName: string;
   chatId: string;
   timestamp: number;
-  isGroup: boolean;
   replyTo?: {
     text?: string;
     senderName?: string;
@@ -85,14 +84,6 @@ export interface CallbackQuery {
   senderId: string;
 }
 
-// === Groups ===
-
-export interface RegisteredGroup {
-  name: string;
-  folder: string;
-  trigger: string;
-  chatId: string;
-}
 
 // === Tasks ===
 
@@ -118,7 +109,6 @@ export interface ScheduledTask {
 
 export interface AgentRunParams {
   prompt: string;
-  groupFolder: string;
   chatId: string;
   sessionId?: string;
 }
@@ -127,14 +117,12 @@ export interface AgentRunParams {
 
 export interface CakeSettings {
   assistantName: string;
-  triggerPattern: string;
   model: string;
   thinkingLevel: string;
   voiceReceive: boolean;
   voiceSend: boolean;
   voiceSttModel: string;
   voiceTtsVoice: string;
-  allowedSenders: string[];
   rateLimitMax: number;
   rateLimitWindow: number;
   agentTimeoutMs: number;
@@ -168,14 +156,12 @@ export interface CakeSettings {
 
 export const DEFAULT_SETTINGS: CakeSettings = {
   assistantName: 'CakeAgent',
-  triggerPattern: '@CakeAgent',
   model: DEFAULT_MODEL,
   thinkingLevel: 'low',
   voiceReceive: false,
   voiceSend: false,
   voiceSttModel: 'base',
   voiceTtsVoice: 'en-US-AriaNeural',
-  allowedSenders: [],
   rateLimitMax: 10,
   rateLimitWindow: 60_000,
   agentTimeoutMs: 300_000,
@@ -245,14 +231,12 @@ export const MAX_SCHEDULE_INTERVAL_MS = 365 * 24 * 60 * 60_000;
 // entire configuration to defaults.
 export const CakeSettingsSchema = z.object({
   assistantName: z.string().trim().min(1).max(100).regex(/^[^\r\n]+$/, 'must be a single line'),
-  triggerPattern: z.string().max(100).regex(/^[^\r\n]*$/, 'must be a single line'),
   model: z.string().refine(isValidModel, 'unsupported model'),
   thinkingLevel: z.string().refine(v => VALID_THINKING_LEVELS.has(v), 'unsupported thinking level'),
   voiceReceive: z.boolean(),
   voiceSend: z.boolean(),
   voiceSttModel: z.string().refine(v => STT_MODELS.has(v), 'unsupported STT model'),
   voiceTtsVoice: z.string().regex(VALID_TTS_VOICE_RE, 'invalid TTS voice'),
-  allowedSenders: z.array(z.string().trim().min(1).max(64).regex(/^[^\r\n]+$/, 'must be a single line')).max(1000),
   rateLimitMax: z.number().int().min(1).max(10_000),
   rateLimitWindow: z.number().int().min(1_000).max(86_400_000),
   agentTimeoutMs: z.number().int().min(10_000).max(3_600_000),
@@ -279,7 +263,7 @@ export function normalizeSettings(raw: unknown): { settings: CakeSettings; issue
     ? { ...(raw as Record<string, unknown>) }
     : {};
 
-  const settings = { ...DEFAULT_SETTINGS, allowedSenders: [...DEFAULT_SETTINGS.allowedSenders] } as CakeSettings;
+  const settings = { ...DEFAULT_SETTINGS } as CakeSettings;
   const shape = CakeSettingsSchema.shape as unknown as Record<string, z.ZodTypeAny>;
   for (const key of Object.keys(DEFAULT_SETTINGS) as Array<keyof CakeSettings>) {
     const value = source[key];
@@ -311,7 +295,6 @@ export interface RunState {
   pendingMessages: OutgoingMessage[];
   pendingFiles: PendingFile[];
   pendingSchedules: ScheduleOp[];
-  currentGroupFolder?: string;
   currentChatId?: string;
   // Optional hard allowlist for background runs (e.g. memory extraction).
   // Enforced by the PreToolUse hook so an injected message cannot make a
@@ -319,7 +302,7 @@ export interface RunState {
   allowedTools?: string[];
   // Signalled by the PreCompact hook so the main loop can extract facts from
   // messages about to be lost. Processed once and cleared.
-  pendingMemoryExtraction?: { groupFolder: string; chatId: string };
+  pendingMemoryExtraction?: { chatId: string };
   // Total time this run spent waiting for the owner's approval; excluded
   // from the run's timeout.
   approvalWaitMs: number;

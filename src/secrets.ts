@@ -1,7 +1,7 @@
 // Secrets and logins the agent can use without ever seeing them.
 //
 // Capture: the agent calls ask_secret("vapi_api_key", …). The orchestrator
-// then takes the owner's next message in the main chat out of the normal
+// then takes the owner's next message out of the normal
 // flow: it is never saved to the message log, never sent to the model, and
 // deleted from the Telegram chat right away. The value goes straight into
 // the encrypted vault; the agent only learns that it is there.
@@ -298,7 +298,6 @@ export function scrubSecrets(text: string, values = allSecretValues()): string {
 
 export function secretTools(state: RunState, chatId: string): Array<SdkMcpToolDefinition<any>> { // eslint-disable-line @typescript-eslint/no-explicit-any
   const text = (t: string) => ({ content: [{ type: 'text' as const, text: t }] });
-  const mainOnly = () => state.currentGroupFolder === 'main' ? null : text('Keys and logins are only available in the main chat.');
   return [
     tool(
       'ask_secret',
@@ -310,7 +309,6 @@ export function secretTools(state: RunState, chatId: string): Array<SdkMcpToolDe
         hint: z.string().max(300).optional().describe('Where to find it, e.g. "Vapi dashboard → API Keys → Private"'),
       },
       async (a) => {
-        const blocked = mainOnly(); if (blocked) return blocked;
         const r = await requestSecret(chatId, a.name, a.label, a.hint ?? '', state);
         if (r === 'saved') return text(`Stored as "${a.name}"; you will never see the value. Continue right away with the step that needed it (do not ask for it again).`);
         return text(r === 'timeout' ? 'The owner did not send it within 10 minutes.' : 'The owner cancelled.');
@@ -325,7 +323,6 @@ export function secretTools(state: RunState, chatId: string): Array<SdkMcpToolDe
         username: z.string().min(1).max(200).describe('Usually the owner\'s email address'),
       },
       async (a) => {
-        const blocked = mainOnly(); if (blocked) return blocked;
         const site = siteOf(a.site);
         if (!site) return text('That does not look like a website domain.');
         if (getLogin(site)) return text(`A login for ${site} already exists (${getLogin(site)!.username}). Use it, or forget_secret "login:${site}" first.`);
@@ -339,7 +336,6 @@ export function secretTools(state: RunState, chatId: string): Array<SdkMcpToolDe
       'List the logins and secrets stored for the owner (names and usernames only, never values).',
       {},
       async () => {
-        const blocked = mainOnly(); if (blocked) return blocked;
         const logins = listLogins();
         const secrets = listSecretNames();
         return text([
@@ -353,7 +349,6 @@ export function secretTools(state: RunState, chatId: string): Array<SdkMcpToolDe
       'Delete a stored key (by name) or a login (site).',
       { name: z.string().max(200).describe('Key name, or "login:<site>"') },
       async (a) => {
-        const blocked = mainOnly(); if (blocked) return blocked;
         if (!await ownerOkIfTainted(state, `Delete stored ${a.name.startsWith('login:') ? 'login' : 'key'} "${a.name}"`, '')) return text('Not done: the owner did not approve.');
         let ok = false;
         if (a.name.startsWith('login:')) {

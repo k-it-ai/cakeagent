@@ -12,7 +12,6 @@ import * as z from 'zod';
 import { randomBytes } from 'node:crypto';
 import { getDb, getKv, setKv, logAudit, checkRateLimit } from './store.js';
 import type { Button } from './types.js';
-import type { RunState } from './types.js';
 
 export const TASK_KINDS = ['todo', 'waiting', 'promised'] as const;
 export type TaskKind = typeof TASK_KINDS[number];
@@ -183,9 +182,8 @@ export function handleIdeaButton(data: string): string {
 
 // --- Agent tools ---------------------------------------------------------------------
 
-export function taskTools(state: RunState): Array<SdkMcpToolDefinition<any>> { // eslint-disable-line @typescript-eslint/no-explicit-any
+export function taskTools(): Array<SdkMcpToolDefinition<any>> { // eslint-disable-line @typescript-eslint/no-explicit-any
   const text = (t: string) => ({ content: [{ type: 'text' as const, text: t }] });
-  const mainOnly = () => state.currentGroupFolder === 'main' ? null : text('Tasks are only available in the main chat.');
   return [
     tool(
       'task_add',
@@ -200,7 +198,6 @@ export function taskTools(state: RunState): Array<SdkMcpToolDefinition<any>> { /
         source: z.string().max(200).optional().describe('Where it came from: "chat", "mail from Anna, 12 Dec"'),
       },
       async (a) => {
-        const deny = mainOnly(); if (deny) return deny;
         const r = addTask(a);
         return text(typeof r === 'string' ? r : `Tracked: ${taskLine(r)}`);
       },
@@ -217,7 +214,6 @@ export function taskTools(state: RunState): Array<SdkMcpToolDefinition<any>> { /
         })).min(1).max(3),
       },
       async (a) => {
-        const deny = mainOnly(); if (deny) return deny;
         return text(await offerIdeas(a.ideas));
       },
     ),
@@ -226,7 +222,6 @@ export function taskTools(state: RunState): Array<SdkMcpToolDefinition<any>> { /
       'The owner\'s open tasks (or recently done ones). Each line has the id for task_done / task_update.',
       { status: z.enum(['open', 'done']).optional() },
       async (a) => {
-        const deny = mainOnly(); if (deny) return deny;
         const rows = listTasks(a.status ?? 'open', 60);
         return text(rows.length ? rows.map(t => taskLine(t)).join('\n') : 'No tasks.');
       },
@@ -236,7 +231,6 @@ export function taskTools(state: RunState): Array<SdkMcpToolDefinition<any>> { /
       'Close a task (done, answered, no longer needed).',
       { id: z.number().int().positive() },
       async (a) => {
-        const deny = mainOnly(); if (deny) return deny;
         return text(completeTask(a.id) ? `Closed #${a.id}.` : 'No open task with that id.');
       },
     ),
@@ -251,7 +245,6 @@ export function taskTools(state: RunState): Array<SdkMcpToolDefinition<any>> { /
         who: z.string().max(80).optional(),
       },
       async (a) => {
-        const deny = mainOnly(); if (deny) return deny;
         const r = updateTask(a.id, { ...a, due: a.due === '' ? null : a.due });
         return text(typeof r === 'string' ? r : `Updated: ${taskLine(r)}`);
       },

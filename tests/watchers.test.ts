@@ -77,7 +77,6 @@ test('watch_rule: after outside content, muting a sender needs the owner', async
   let cards = 0;
   initApprovals({ send: async (_t, rows) => { cards++; setImmediate(() => resolveApproval(rows[0]![1]!.data)); return 1; }, edit: async () => {} });
   const state = createRunState();
-  state.currentGroupFolder = 'main';
   const rule = watchTools(state).find(t => t.name === 'watch_rule')!;
   const call = async (a: object) => ((await rule.handler(a as never, {})) as { content: Array<{ text: string }> }).content[0]!.text;
   assert.match(await call({ sender: 'alerts@bank.example', verdict: 'important' }), /^OK/);

@@ -3,7 +3,7 @@ import { agentUser, makeSpawner } from './privsep.js';
 import { mcpUser, relayServers } from './mcpproxy.js';
 import type { HookCallbackMatcher } from '@anthropic-ai/claude-agent-sdk';
 import { resolve } from 'node:path';
-import { isPathInside, readFileNoFollow } from './security.js';
+import { readFileNoFollow } from './security.js';
 import type { AgentRunParams, CakeSettings } from './types.js';
 import { log } from './logger.js';
 import { leaseRelay, type RelayLease } from './keyrelay.js';
@@ -37,11 +37,11 @@ export function childEnv(): Record<string, string | undefined> {
   // can take up to 10 minutes; give MCP calls 15.
   out.MCP_TOOL_TIMEOUT = '900000';
   // Claude Code otherwise preserves `cd` inside the project between Bash
-  // calls. Our hooks resolve relative paths against the group directory, so a
+  // calls. Our hooks resolve relative paths against the workspace, so a
   // persisted subdirectory cwd would let relative writes bypass that policy.
   out.CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR = '1';
   // groups/ sits inside the install checkout: without a ceiling, `git commit`
-  // in a group folder would commit to it and block the next /update.
+  // in the workspace would commit to it and block the next /update.
   out.GIT_CEILING_DIRECTORIES = resolve(process.cwd());
   return out;
 }
@@ -140,7 +140,7 @@ export async function runAgent(
     // a restore; a cleaned ~/.claude): start a fresh one instead of failing
     // every message. Memory is not in the session, so nothing is lost.
     if (!params.sessionId || !/No conversation found with session ID/.test((err as Error).message)) throw err;
-    log.warn({ context: 'agent', group: params.groupFolder }, 'Stored session not found; starting a new one');
+    log.warn({ context: 'agent' }, 'Stored session not found; starting a new one');
     return runOnce({ ...params, sessionId: undefined }, deps, onText);
   }
 }
@@ -150,11 +150,7 @@ async function runOnce(
   deps: AgentDeps,
   onText?: (text: string) => Promise<void>,
 ): Promise<{ sessionId: string; result: string }> {
-  if (!/^[a-zA-Z0-9_-]{1,50}$/.test(params.groupFolder)) {
-    throw new Error('Invalid group folder');
-  }
-  const groupPath = resolve(deps.groupsDir, params.groupFolder);
-  if (!isPathInside(resolve(deps.groupsDir), groupPath)) throw new Error('Group folder escapes groups directory');
+  const workspace = resolve(deps.groupsDir, 'main');
 
   let externalMcp: Record<string, unknown> = {};
   try {
@@ -205,7 +201,7 @@ async function runOnce(
     for await (const message of query({
       prompt: `${nowLine()}\n${params.prompt}`,
       options: {
-        cwd: groupPath,
+        cwd: workspace,
         resume: params.sessionId || undefined,
         model: deps.settings.model ? providerModelId(deps.settings.model, detectProvider()) : undefined,
         thinking: deps.settings.thinkingLevel === 'off'
@@ -215,27 +211,19 @@ async function runOnce(
           : (deps.settings.thinkingLevel as 'low' | 'medium' | 'high'),
         permissionMode: 'acceptEdits',
         // Only reached for tools that are not pre-allowed: integrations the
-        // owner installed (.mcp.json). Main chat only; the PreToolUse hook has
-        // already asked for approval where needed. Everything else is denied.
+        // owner installed (.mcp.json). The PreToolUse hook has already asked
+        // for approval where needed. Everything else is denied.
         canUseTool: async (toolName) => {
           const external = toolName.startsWith('mcp__') && !toolName.startsWith('mcp__cakeagent__');
-          if (external && params.groupFolder === 'main' && !deps.allowedTools) return { behavior: 'allow' as const };
+          if (external && !deps.allowedTools) return { behavior: 'allow' as const };
           return { behavior: 'deny' as const, message: 'This tool is not available here.' };
         },
-        allowedTools: deps.allowedTools ?? (params.groupFolder === 'main'
-          ? [
-            'Read', 'Write', 'Edit', 'Bash', 'Glob', 'Grep',
-            'WebSearch',
-            'Agent',
-            'mcp__cakeagent__*',
-          ]
-          : [
-            // Group chats do not get a shell or subagents (which could inherit
-            // one). They can still read/write their own files and use MCP tools.
-            'Read', 'Write', 'Edit', 'Glob', 'Grep',
-            'WebSearch',
-            'mcp__cakeagent__*',
-          ]),
+        allowedTools: deps.allowedTools ?? [
+          'Read', 'Write', 'Edit', 'Bash', 'Glob', 'Grep',
+          'WebSearch',
+          'Agent',
+          'mcp__cakeagent__*',
+        ],
         agents: {
           worker: {
             description: 'General-purpose worker for complex subtasks. Use when a task benefits from isolated context — research, multi-step file operations, or any work that would clutter the main conversation.',

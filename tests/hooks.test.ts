@@ -18,9 +18,8 @@ after(() => {
   rmSync(tmp, { recursive: true, force: true });
 });
 
-async function runBash(groupFolder: string, command: string) {
+async function runBash(command: string) {
   const state = createRunState();
-  state.currentGroupFolder = groupFolder;
   const hooks = createHooks(state, join(tmp, 'groups'), join(tmp, 'data'));
   const matcher = hooks.PreToolUse.find(h => h.matcher === '^Bash$');
   assert.ok(matcher);
@@ -32,18 +31,11 @@ async function runBash(groupFolder: string, command: string) {
     tool_input: { command },
     session_id: 'test',
     transcript_path: '',
-    cwd: join(tmp, 'groups', groupFolder),
+    cwd: join(tmp, 'groups', 'main'),
   } as unknown as HookInput);
 }
 
-test('hooks: groups cannot use Bash, main can', async () => {
-  const group = await runBash('family', 'ls') as any;
-  assert.equal(group.hookSpecificOutput?.permissionDecision, 'deny');
-  const main = await runBash('main', 'ls') as any;
+test('hooks: plain Bash is allowed in the workspace', async () => {
+  const main = await runBash('ls') as any;
   assert.equal(main.hookSpecificOutput?.permissionDecision, 'allow');
-});
-
-test('hooks: groups cannot smuggle sudo through a script command', async () => {
-  const res = await runBash('family', 'bash script.sh') as any;
-  assert.equal(res.hookSpecificOutput?.permissionDecision, 'deny');
 });

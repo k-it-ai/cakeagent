@@ -200,7 +200,6 @@ export function recordPrice(id: number, price: number): string {
 
 export function moneyTools(state: RunState, chatId: string): Array<SdkMcpToolDefinition<any>> { // eslint-disable-line @typescript-eslint/no-explicit-any
   const text = (t: string) => ({ content: [{ type: 'text' as const, text: t }] });
-  const mainOnly = () => state.currentGroupFolder === 'main' ? null : text('Only available in the main chat.');
   return [
     tool(
       'find_subscriptions',
@@ -208,7 +207,6 @@ export function moneyTools(state: RunState, chatId: string): Array<SdkMcpToolDef
       'For a subscription audit, also search_mail for "subscription", "renewal", "Abo", "Verlängerung", "trial" to find ones not in the archive.',
       { sinceMonths: z.number().int().min(2).max(36).optional().describe('Look back this many months (default 14)') },
       async (a) => {
-        const deny = mainOnly(); if (deny) return deny;
         const from = new Date(Date.now() - (a.sinceMonths ?? 14) * 30.44 * 86400_000).toISOString().slice(0, 10);
         return text(subscriptionsText(recurringCharges(listReceipts({ from, limit: 5000 }))));
       },
@@ -227,7 +225,6 @@ export function moneyTools(state: RunState, chatId: string): Array<SdkMcpToolDef
         price: z.number().positive().optional(),
       },
       async (a) => {
-        const deny = mainOnly(); if (deny) return deny;
         // The daily check reads an untrusted page: it may only record its own watch.
         if (state.allowedTools) {
           const own = listWatches().find(w => w.scheduleId !== null && w.scheduleId === state.scheduleId);

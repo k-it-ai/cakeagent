@@ -29,7 +29,6 @@ function msg(overrides: Partial<IncomingMessage> = {}): IncomingMessage {
     senderName: 'Alice',
     chatId: 'chat1',
     timestamp: Date.now(),
-    isGroup: false,
     ...overrides,
   };
 }
@@ -102,58 +101,6 @@ test('store: skill index loads and saves', () => {
 });
 
 // --- Group registration ---
-
-test('store: registerGroup + getGroupByChatId roundtrip', () => {
-  store.registerGroup({ chatId: 'g1', name: 'Test', folder: 'test-group', trigger: 'hey bot' });
-  const g = store.getGroupByChatId('g1');
-  assert.ok(g);
-  assert.equal(g!.folder, 'test-group');
-  assert.equal(g!.trigger, 'hey bot');
-  assert.equal(g!.name, 'Test');
-});
-
-test('store: registerGroup with empty trigger (main group pattern)', () => {
-  store.registerGroup({ chatId: 'main1', name: 'Main', folder: 'main', trigger: '' });
-  const g = store.getGroupByChatId('main1');
-  assert.ok(g);
-  assert.equal(g!.trigger, '');
-  assert.equal(g!.folder, 'main');
-});
-
-test('store: registerGroup is idempotent (same chatId overwrites)', () => {
-  store.registerGroup({ chatId: 'idem1', name: 'V1', folder: 'idem-folder', trigger: 'v1' });
-  store.registerGroup({ chatId: 'idem1', name: 'V2', folder: 'idem-folder', trigger: 'v2' });
-  const g = store.getGroupByChatId('idem1');
-  assert.equal(g!.name, 'V2');
-  assert.equal(g!.trigger, 'v2');
-});
-
-test('store: registerGroup handles chatId change for same folder', () => {
-  store.registerGroup({ chatId: 'old-chat', name: 'Main', folder: 'main-switch', trigger: '' });
-  assert.ok(store.getGroupByChatId('old-chat'));
-  assert.throws(() => {
-    store.registerGroup({ chatId: 'new-chat', name: 'Main', folder: 'main-switch', trigger: '' });
-  }, /already registered/);
-  store.registerGroup(
-    { chatId: 'new-chat', name: 'Main', folder: 'main-switch', trigger: '' },
-    { allowFolderTakeover: true },
-  );
-  assert.equal(store.getGroupByChatId('old-chat'), undefined);
-  assert.ok(store.getGroupByChatId('new-chat'));
-  assert.equal(store.getGroupByChatId('new-chat')!.folder, 'main-switch');
-});
-
-test('store: getGroupByChatId returns undefined for unknown chat', () => {
-  assert.equal(store.getGroupByChatId('nonexistent-chat-999'), undefined);
-});
-
-test('store: getGroups returns all registered groups', () => {
-  store.registerGroup({ chatId: 'list1', name: 'A', folder: 'list-a', trigger: '' });
-  store.registerGroup({ chatId: 'list2', name: 'B', folder: 'list-b', trigger: 'hey' });
-  const all = store.getGroups();
-  assert.ok(all.some(g => g.chatId === 'list1'));
-  assert.ok(all.some(g => g.chatId === 'list2'));
-});
 
 // --- Sessions ---
 
@@ -341,7 +288,7 @@ test('store: getMessagesAfterRow is oldest-first and sequence survives pruning',
 });
 
 test('store: loadSettings repairs invalid fields and preserves valid ones', () => {
-  store.saveSettings({ ...DEFAULT_SETTINGS, assistantName: 'Keeper', allowedSenders: ['1'] });
+  store.saveSettings({ ...DEFAULT_SETTINGS, assistantName: 'Keeper' });
   const path = join(tmp, 'settings.json');
   writeFileSync(path, JSON.stringify({ assistantName: 'Keeper', model: 'bogus', rateLimitMax: 0 }));
   const loaded = store.loadSettings();
