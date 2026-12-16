@@ -406,7 +406,7 @@ export function callSetupTools(state: RunState): Array<SdkMcpToolDefinition<any>
               if (chosen) lines.push(`Outbound number in use: ${chosen}. Ready — offer a test_call.`);
               else if (out.length === 1) { setKv('calls:phone_number_id', out[0].id); lines.push(`Picked ${out[0].number} for outbound calls. Offer a test_call.`); }
               else if (out.length > 1) lines.push('Several numbers can call out: ask which one, then use_number.');
-              else lines.push('No number can call out yet (free Vapi numbers are US inbound-only). Next: connect a number — Twilio (import_twilio) or a SIP provider such as Zadarma (connect_sip). Explain costs and that German numbers usually need ID/address verification at the provider.');
+              else lines.push('No number can call out yet (free Vapi numbers are US inbound-only). Next: connect a number. In Germany recommend Zadarma (connect_sip, preset zadarma): cheapest, a local number for private persons (about $3/month; needs ID and a Meldebescheinigung for that city). Twilio (import_twilio) suits other countries; its German numbers are mostly business-only. Explain costs before signing up.');
               return text(lines.join('\n'));
             }
             case 'use_number': {
