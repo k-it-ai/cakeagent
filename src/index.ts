@@ -1110,13 +1110,9 @@ async function processChat(): Promise<void> {
     // PreCompact signalled that the SDK discarded messages — extract facts from
     // what's left in the DB before the memory-extraction interval next fires,
     // so nothing useful is silently lost across a compaction boundary.
-    if (run.state.pendingMemoryExtraction) {
-      const sig = run.state.pendingMemoryExtraction;
-      run.state.pendingMemoryExtraction = undefined;
-      if (currentSettings.memoryExtractionEnabled) {
-        log.info({ context: 'extraction' }, 'Running PreCompact-triggered extraction');
-        await extractMemory(sig.chatId, currentSettings);
-      }
+    if (run.state.pendingMemoryExtraction && currentSettings.memoryExtractionEnabled) {
+      log.info({ context: 'extraction' }, 'Running PreCompact-triggered extraction');
+      await extractMemory(chatId, currentSettings);
     }
 
     // Auto memory extraction — every N turns, extract new facts from conversation

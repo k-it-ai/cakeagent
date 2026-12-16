@@ -1,8 +1,7 @@
 import type { HookInput } from '@anthropic-ai/claude-agent-sdk';
 import type { RunState } from './types.js';
-import { logAudit, getMessagesSince } from './store.js';
-import { isSafeOutboundUrl, canonicalPath, isPathInside, writeNewFile } from './security.js';
-import { mkdirSync } from 'node:fs';
+import { logAudit } from './store.js';
+import { isSafeOutboundUrl, canonicalPath, isPathInside } from './security.js';
 import { requestApproval, DEFAULT_APPROVAL_TIMEOUT_MS } from './approvals.js';
 import { bashApproval, mcpApproval, taintSource } from './policy.js';
 import { neverAllow, ruleFor, setRule } from './rules.js';
@@ -220,7 +219,7 @@ export function isUnsafeGlob(pattern: string): boolean {
   return p.split(/[\\/]/).some(part => part.includes('..')) || p.includes('~') || p.includes('$');
 }
 
-/** Test helper: does a Grep/Glob pattern target a sensitive filename? */
+/** Does a Grep/Glob pattern target a sensitive filename? */
 export function isSensitiveGlob(pattern: string): boolean {
   const normalized = pattern.replace(/\\/g, '/').toLowerCase();
   return [
@@ -397,7 +396,6 @@ const SENSITIVE_BASE_PATHS = [
   /(^|\/)\.docker\/config\.json$/,
   /(^|\/)\.git-credentials$/,
   /(^|\/)\.netrc$/,
-  /(^|\/)conversations(\/|$)/i,
   /\/etc\/credstore(\.encrypted)?(\/|$)/,
   /(^|\/)rclone\.conf$/,
 ];
@@ -411,7 +409,7 @@ function sensitivePaths(dataDir: string): RegExp[] {
     new RegExp(`^${data}/skills(?:/|$)`),
     // Bash can recurse over a directory and bypass exact-file patterns. Deny
     // the data root (except downloads/tmp) so `grep -r data` cannot read the
-    // settings, database, memory, or archived conversations.
+    // settings, database or memory.
     new RegExp(`^${data}(?:/(?!downloads(?:/|$)|tmp(?:/|$)).*)?$`),
     /^\/etc$/,
   ];
@@ -678,37 +676,12 @@ export function createHooks(state: RunState, workspaceDir = './workspace', dataD
     ],
     PreCompact: [
       {
+        // Context is about to be compacted: extract memory from the recent
+        // messages after this run, before details are lost from the session.
         matcher: '.*',
-        hooks: [async (input: HookInput) => {
-          try {
-            const sessionId = input.session_id ?? 'unknown';
-            const chatId = state.currentChatId ?? '';
-            const archiveDir = join(baseDir, 'conversations');
-            mkdirSync(archiveDir, { recursive: true });
-            const date = new Date().toISOString().slice(0, 10);
-            const safeSession = sessionId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 32) || 'unknown';
-            const filename = `${date}-${safeSession}-${Date.now()}.md`;
-            const archivePath = join(archiveDir, filename);
-
-            // Dump actual recent transcript from SQLite so the archive is searchable,
-            // not a placeholder. Bounded at 500 messages to avoid runaway files.
-            let body = '';
-            if (chatId) {
-              const recent = getMessagesSince(chatId, 0, 500, true);
-              body = [...recent].reverse().map(m => {
-                const iso = new Date(m.timestamp).toISOString();
-                return `### ${iso} — ${m.sender_name}\n${(m.content ?? '').slice(0, 4000)}`;
-              }).join('\n\n');
-            }
-            const header = `# Conversation archived ${new Date().toISOString()}\nSession: ${sessionId}\nChat: ${chatId || '(unknown)'}\n\n`;
-            writeNewFile(archivePath, header + (body || '_(no transcript available — chat unknown)_\n'));
-
-            // Signal this run to extract memory from the messages about to be lost.
-            state.pendingMemoryExtraction = { chatId };
-            logAudit('precompact', `Archived session ${sessionId} (${body.length} chars)`);
-          } catch (err) {
-            logAudit('precompact_error', (err as Error).message.slice(0, 200));
-          }
+        hooks: [async () => {
+          state.pendingMemoryExtraction = true;
+          logAudit('precompact', 'memory extraction queued');
           return {};
         }],
       },

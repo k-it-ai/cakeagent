@@ -85,7 +85,6 @@ const OUTBOUND_DENIED = [
   /(^|\/)store\.db(-wal|-shm)?$/,
   /(^|\/)memory\.md$/,
   /(^|\/)CLAUDE\.md$/i,
-  /(^|\/)conversations(\/|$)/,
 ];
 
 export function isAllowedOutboundFile(

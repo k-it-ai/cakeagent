@@ -119,11 +119,6 @@ export function untrustedBlock(label: string, body: string): string {
 }
 
 /**
- * Write a private file into a folder the agent can also write to (downloads,
- * tmp, group folders): never through a symlink planted at the name or in
- * place of the folder, and never over another file.
- */
-/**
  * Modes for the folders the agent works in (workspace/, data/tmp,
  * data/downloads) and what the orchestrator puts there. Under the privilege
  * split those trees carry a default ACL for the shared group, but an explicit
@@ -140,6 +135,11 @@ export function ensureSharedDir(dir: string): void {
   chmodSync(dir, sharedMode('dir'));
 }
 
+/**
+ * Write a new file into a folder the agent can also write to (workspace,
+ * downloads, tmp): never through a symlinked folder, never over a symlink
+ * planted at the name.
+ */
 export function writeNewFile(path: string, data: string | Uint8Array, mode = 0o600): void {
   const dir = dirname(resolve(path));
   if (canonicalPath(dir) !== dir) throw new Error(`Refusing to write through a symlinked folder: ${dir}`);
@@ -190,12 +190,29 @@ export async function safeFetch(url: string, init: RequestInit = {}, maxRedirect
     if ([301, 302, 303, 307, 308].includes(res.status)) {
       const location = res.headers.get('location');
       if (!location) throw new Error(`Redirect from ${current} had no Location header`);
-      current = new URL(location, current).toString();
+      const next = new URL(location, current).toString();
+      init = redirectInit(res.status, current, next, init);
+      current = next;
       continue;
     }
     return res;
   }
   throw new Error('Too many redirects');
+}
+
+/**
+ * The request after a redirect, as browsers do it: credentials stay with
+ * their origin, and a 303 (or a POST answered with 301/302) goes on as a GET
+ * without the body.
+ */
+export function redirectInit(status: number, from: string, to: string, init: RequestInit): RequestInit {
+  const headers = new Headers(init.headers);
+  if (new URL(to).origin !== new URL(from).origin) {
+    for (const h of ['authorization', 'cookie', 'proxy-authorization']) headers.delete(h);
+  }
+  const method = (init.method ?? 'GET').toUpperCase();
+  const toGet = status === 303 ? method !== 'HEAD' : (status === 301 || status === 302) && method === 'POST';
+  return toGet ? { ...init, headers, method: 'GET', body: undefined } : { ...init, headers };
 }
 
 /**

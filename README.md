@@ -340,7 +340,7 @@ CakeAgent gives Claude real system access — it installs packages, manages serv
 | **Model key** | Claude Code never gets your Anthropic/OpenRouter key. Each task gets a throwaway token for a relay inside the bot (local address only), which swaps in the real key; the token dies when the task ends. With the privilege split the shell cannot reach the real key at all. |
 | **Privilege split (opt-in)** | Ask the agent, or `sudo bash setup.sh privsep`: runs Claude Code and its shell as a second user, `cakeagent-agent`. It cannot read the orchestrator's environment or `data/`, only `data/tmp` and `data/downloads`. |
 
-Additional hooks: **SubagentStart** logs all subagent launches to audit. **PreCompact** archives conversations on context compaction.
+Additional hooks: **SubagentStart** logs all subagent launches to audit. **PreCompact** queues a memory extraction before the session is compacted.
 
 Prompt-injection behaviour has its own regression tests (`tests/injection.test.ts`).
 

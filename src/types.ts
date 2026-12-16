@@ -301,7 +301,7 @@ export interface RunState {
   allowedTools?: string[];
   // Signalled by the PreCompact hook so the main loop can extract facts from
   // messages about to be lost. Processed once and cleared.
-  pendingMemoryExtraction?: { chatId: string };
+  pendingMemoryExtraction?: boolean;
   // Total time this run spent waiting for the owner's approval; excluded
   // from the run's timeout.
   approvalWaitMs: number;

@@ -120,7 +120,7 @@ npm test             # Run test suite (tsx)
 - SSRF guard on outbound fetch (`safeFetch`): manual redirect following, DNS resolution on every hop, rejects private/loopback/link-local/CGNAT/multicast/reserved IPv4 and IPv6 (ULA, link-local, 6to4, Teredo, NAT64)
 - Outbound file validation: `send_file` only from the workspace, `data/downloads`, `data/receipts` or `data/tmp`; revalidated immediately before upload (catches parent symlink swap)
 - SubagentStart hook logs all subagent launches to audit_log
-- PreCompact hook archives conversations on context compaction; signals memory extraction from messages about to be lost
+- PreCompact hook queues a memory extraction from the recent messages before the session is compacted
 - Bash commands normalized (quotes/backslashes removed, newlines folded) before deny-pattern matching
 - Settings validated: model, thinkingLevel, voiceTtsVoice checked against allowed values
 - Skill content capped at 50 KB; memory topics 8 KB each (profile 2 KB), 80 topics max
