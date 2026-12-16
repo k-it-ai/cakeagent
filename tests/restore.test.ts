@@ -56,8 +56,8 @@ test('restore: finds restored folders in both restic layouts', () => {
   try {
     mkdirSync(join(t, 'data'));
     assert.equal(locateRestored(t, '/opt/cakeagent/data'), join(t, 'data'));
-    mkdirSync(join(t, 'srv', 'x', 'groups'), { recursive: true });
-    assert.equal(locateRestored(t, '/srv/x/groups'), join(t, 'srv', 'x', 'groups'));
+    mkdirSync(join(t, 'srv', 'x', 'workspace'), { recursive: true });
+    assert.equal(locateRestored(t, '/srv/x/workspace'), join(t, 'srv', 'x', 'workspace'));
     assert.equal(locateRestored(t, '/nothing/here'), null);
   } finally { rmSync(t, { recursive: true, force: true }); }
 });
@@ -108,13 +108,13 @@ test('restore: full round trip onto a new server', { skip: !hasRestic && 'restic
   process.env.BACKUP_REPO = join(t, 'repo');
   process.env.RESTIC_PASSWORD = 'correct horse battery staple';
   try {
-    // Server 1: some memory, a group, a vault secret; back it up.
+    // Server 1: some memory, a workspace file, a vault secret; back it up.
     const root1 = join(t, 'one'); const data1 = join(root1, 'data');
     mkdirSync(join(data1, 'memory'), { recursive: true });
-    mkdirSync(join(root1, 'groups', 'main'), { recursive: true });
+    mkdirSync(join(root1, 'workspace'), { recursive: true });
     writeFileSync(join(data1, 'memory', 'profile.md'), 'likes tea');
-    writeFileSync(join(root1, 'groups', 'main', 'CLAUDE.md'), 'old instructions');
-    writeFileSync(join(root1, 'groups', 'main', 'notes.md'), 'from server one');
+    writeFileSync(join(root1, 'workspace', 'CLAUDE.md'), 'old instructions');
+    writeFileSync(join(root1, 'workspace', 'notes.md'), 'from server one');
     initDb(data1);
     assert.ok(initVault(data1));
     vaultSet('address.home', 'address', 'Main St 1');
@@ -127,10 +127,10 @@ test('restore: full round trip onto a new server', { skip: !hasRestic && 'restic
     const root2 = join(t, 'two'); const data2 = join(root2, 'data');
     mkdirSync(join(data2, 'memory'), { recursive: true });
     mkdirSync(join(data2, 'rclone'), { recursive: true });
-    mkdirSync(join(root2, 'groups', 'main'), { recursive: true });
+    mkdirSync(join(root2, 'workspace'), { recursive: true });
     writeFileSync(join(data2, 'memory', 'profile.md'), 'empty');
     writeFileSync(join(data2, 'rclone', 'rclone.conf'), 'current login');
-    writeFileSync(join(root2, 'groups', 'main', 'CLAUDE.md'), 'new instructions');
+    writeFileSync(join(root2, 'workspace', 'CLAUDE.md'), 'new instructions');
     initDb(data2);
     assert.ok(initVault(data2));
     setKv('config:RCLONE_REMOTE', 'cloud');
@@ -145,8 +145,8 @@ test('restore: full round trip onto a new server', { skip: !hasRestic && 'restic
     assert.equal(readFileSync(join(data2, 'memory', 'profile.md'), 'utf-8'), 'likes tea');
     assert.equal(readFileSync(join(data2, '.pre-restore', 'data', 'memory', 'profile.md'), 'utf-8'), 'empty');
     assert.equal(readFileSync(join(data2, 'rclone', 'rclone.conf'), 'utf-8'), 'current login', 'drive login kept');
-    assert.equal(readFileSync(join(root2, 'groups', 'main', 'CLAUDE.md'), 'utf-8'), 'new instructions', 'shipped instructions kept');
-    assert.equal(readFileSync(join(root2, 'groups', 'main', 'notes.md'), 'utf-8'), 'from server one');
+    assert.equal(readFileSync(join(root2, 'workspace', 'CLAUDE.md'), 'utf-8'), 'new instructions', 'shipped instructions kept');
+    assert.equal(readFileSync(join(root2, 'workspace', 'notes.md'), 'utf-8'), 'from server one');
     assert.ok(!existsSync(join(data2, '.restore')));
 
     initDb(data2);

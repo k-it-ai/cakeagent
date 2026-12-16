@@ -121,7 +121,7 @@ function loadConfig(): Config {
     telegramBotToken: token,
     telegramChatId: chatId,
     dataDir: resolve(get('DATA_DIR') || './data'),
-    groupsDir: resolve(get('GROUPS_DIR') || './groups'),
+    workspaceDir: resolve(get('WORKSPACE_DIR') || './workspace'),
   };
 }
 
@@ -137,25 +137,24 @@ initVoice(config.dataDir);
 const vaultOk = initVault(config.dataDir);
 
 const settings = store.loadSettings();
-const groupsDir = resolve(config.groupsDir);
 
-const mainDir = join(groupsDir, 'main');
-mkdirSync(mainDir, { recursive: true, mode: sharedMode('dir') });
+const workspaceDir = resolve(config.workspaceDir);
+mkdirSync(workspaceDir, { recursive: true, mode: sharedMode('dir') });
 try {
-  const st = lstatSync(mainDir);
+  const st = lstatSync(workspaceDir);
   if (st.isSymbolicLink() || !st.isDirectory()) {
-    throw new Error('groups/main must be a real directory, not a symlink');
+    throw new Error('workspace/ must be a real directory, not a symlink');
   }
-  chmodSync(mainDir, sharedMode('dir'));
+  chmodSync(workspaceDir, sharedMode('dir'));
 } catch (err) {
   log.error({ context: 'security', err: (err as Error).message }, 'Could not secure the workspace folder');
   process.exit(1);
 }
 
-if (!existsSync(join(mainDir, 'CLAUDE.md'))) {
+if (!existsSync(join(workspaceDir, 'CLAUDE.md'))) {
   try {
     // `wx` refuses to follow a symlink installed between existsSync and write.
-    writeFileSync(join(mainDir, 'CLAUDE.md'), `# ${settings.assistantName}\n\nYou are a personal AI assistant. Be concise and helpful.\n`, { mode: 0o600, flag: 'wx' });
+    writeFileSync(join(workspaceDir, 'CLAUDE.md'), `# ${settings.assistantName}\n\nYou are a personal AI assistant. Be concise and helpful.\n`, { mode: 0o600, flag: 'wx' });
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code !== 'EEXIST') {
       log.warn({ context: 'security', err: (err as Error).message }, 'Could not create main/CLAUDE.md');
@@ -954,9 +953,9 @@ function scheduleNextPendingChat(): boolean {
 }
 
 function featureTools(state: RunState) {
-  const outbound = (p: string) => isAllowedOutboundFile(p, config.dataDir, mainDir);
+  const outbound = (p: string) => isAllowedOutboundFile(p, config.dataDir, workspaceDir);
   return [
-    ...connectorTools({ state, dataDir: config.dataDir, groupsDir, isAllowedOutboundFile: outbound }),
+    ...connectorTools({ state, dataDir: config.dataDir, isAllowedOutboundFile: outbound }),
     ...receiptTools({ state, dataDir: config.dataDir, isAllowedOutboundFile: outbound, scan: (p, o) => scanDocument(scanDeps, p, o) }),
     ...watchTools(state),
     ...(callsConfigured() ? callTools(state) : []),
@@ -988,11 +987,11 @@ function makeRunContext(chatId: string) {
   state.currentChatId = chatId;
   return {
     state,
-    picoServer: createTools(state, config.dataDir, groupsDir, {
+    picoServer: createTools(state, config.dataDir, workspaceDir, {
       onSettingsChanged: () => ensureSystemTasks(config.telegramChatId),
       extraTools: featureTools(state),
     }),
-    hooks: createHooks(state, groupsDir, config.dataDir),
+    hooks: createHooks(state, workspaceDir, config.dataDir),
   };
 }
 
@@ -1011,7 +1010,7 @@ async function flushRunState(state: RunState, fallbackChatId: string): Promise<v
       // Revalidate immediately before upload. The agent owns its workspace
       // and can swap a parent directory to a symlink after send_file's initial
       // check; this catches that change before reading a protected file.
-      const checked = isAllowedOutboundFile(file.filePath, config.dataDir, mainDir);
+      const checked = isAllowedOutboundFile(file.filePath, config.dataDir, workspaceDir);
       if (!checked.ok) {
         store.logAudit('send_file_denied', `${file.filePath} (${checked.reason})`);
         log.error({ context: 'telegram', reason: checked.reason }, 'Pending file denied');
@@ -1074,7 +1073,7 @@ Instructions:
     await runAgent(
       { prompt, chatId },
       {
-        picoServer: run.picoServer, hooks: run.hooks, settings: currentSettings, groupsDir,
+        picoServer: run.picoServer, hooks: run.hooks, settings: currentSettings, workspaceDir,
         allowedTools: memoryTools,
         ...usageDeps('background', 'memory'),
       },
@@ -1150,7 +1149,7 @@ async function processChat(chatId: string, lastProcessed: Map<string, number>) {
     const { sessionId: newSessionId, result } = await runAgent(
       { prompt, chatId, sessionId },
       {
-        picoServer: run.picoServer, hooks: run.hooks, settings: currentSettings, groupsDir,
+        picoServer: run.picoServer, hooks: run.hooks, settings: currentSettings, workspaceDir,
         signal: ctrl.signal, heldMs: () => run?.state.approvalWaitMs ?? 0,
         ...usageDeps('chat', 'chat'),
       },
@@ -1285,7 +1284,7 @@ async function executeScheduledTask(task: ScheduledTask): Promise<void> {
     const { sessionId: newSessionId, result } = await runAgent(
       { prompt, chatId: task.chatId, sessionId },
       {
-        picoServer: run.picoServer, hooks: run.hooks, settings: currentSettings, groupsDir,
+        picoServer: run.picoServer, hooks: run.hooks, settings: currentSettings, workspaceDir,
         allowedTools: constrainedTools,
         signal: ctrl.signal, heldMs: () => run?.state.approvalWaitMs ?? 0,
         ...usageDeps('background', label),
@@ -1408,7 +1407,7 @@ async function triageMail(items: MailCandidate[], s: CakeSettings) {
     const { result } = await runAgent(
       { prompt: triagePrompt(items, profile), chatId: config.telegramChatId },
       {
-        picoServer: run.picoServer, hooks: run.hooks, groupsDir, allowedTools: [],
+        picoServer: run.picoServer, hooks: run.hooks, workspaceDir, allowedTools: [],
         settings: { ...s, model: FAST_MODEL, thinkingLevel: 'off', agentTimeoutMs: 120_000 },
         signal: ctrl.signal, ...usageDeps('background', 'mail triage'),
       },
@@ -1436,7 +1435,7 @@ async function extractDocument(tier: ModelTier, prompt: string, readPath: string
     const { result } = await runAgent(
       { prompt, chatId: config.telegramChatId },
       {
-        picoServer: run.picoServer, hooks: run.hooks, groupsDir, allowedTools: tools,
+        picoServer: run.picoServer, hooks: run.hooks, workspaceDir, allowedTools: tools,
         settings: { ...s, model: tier === 'fast' ? FAST_MODEL : DEFAULT_MODEL, thinkingLevel: 'off', agentTimeoutMs: 180_000 },
         signal: ctrl.signal, ...usageDeps('background', 'document scan'),
       },

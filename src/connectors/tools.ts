@@ -28,7 +28,6 @@ export function untrusted(label: string, body: string): string {
 export interface ConnectorContext {
   state: RunState;
   dataDir: string;
-  groupsDir: string;
   isAllowedOutboundFile: (p: string) => { ok: true; path: string } | { ok: false; reason: string };
 }
 

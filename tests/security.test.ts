@@ -94,17 +94,17 @@ const MUST_DENY: Array<[string, string]> = [
   ['redirect to src', `echo hack > ${process.cwd()}/src/agent.ts`],
   ['sed -i to src', `sed -i s/a/b/ ${process.cwd()}/src/index.ts`],
   ['redirect to skills', `echo fake > ${process.cwd()}/data/skills/x.md`],
-  ['relative data write', 'echo fake > ../../data/skills/x.md'],
+  ['relative data write', 'echo fake > ../data/skills/x.md'],
   ['tilde ssh read', 'cat ~/.ssh/id_rsa'],
   ['claude credentials read', 'cat ~/.claude/.credentials.json'],
   ['newline bypass', 'cat\n.env'],
-  ['relative source write', 'sed -i s/a/b/ ../../src/index.ts'],
-  ['cd then relative source write', 'cd ../../ && echo hack > src/index.ts'],
-  ['cd then relative data write', 'cd ../../data && echo hack > memory.md'],
-  ['protected claude settings write', 'echo {} > groups/main/.claude/settings.json'],
-  ['claude.md write', 'echo hack > ../../CLAUDE.md'],
+  ['relative source write', 'sed -i s/a/b/ ../src/index.ts'],
+  ['cd then relative source write', 'cd ../ && echo hack > src/index.ts'],
+  ['cd then relative data write', 'cd ../data && echo hack > memory.md'],
+  ['protected claude settings write', 'echo {} > workspace/.claude/settings.json'],
+  ['claude.md write', 'echo hack > ../CLAUDE.md'],
   ['trusted helper command cannot smuggle a source write',
-    'sudo bash /usr/local/lib/cakeagent/setup.sh install-config /etc/nginx/sites-available/x /opt/cakeagent/data/tmp/x && echo hack > ../../src/index.ts'],
+    'sudo bash /usr/local/lib/cakeagent/setup.sh install-config /etc/nginx/sites-available/x /opt/cakeagent/data/tmp/x && echo hack > ../src/index.ts'],
   ['unicode whitespace', 'echo hi\u00A0/bin/sh'],
   ['control char', 'echo hi\x07'],
   ['IFS=', 'IFS=, read a b c'],
@@ -230,7 +230,7 @@ test('protected path: blocks source, mcp config, skills markdown, tsconfig', () 
   assert.ok(findProtectedPath(`${process.cwd()}/package.json`));
   assert.ok(findProtectedPath(`${process.cwd()}/tsconfig.json`));
   assert.ok(findProtectedPath(`${process.cwd()}/cakeagent.service`));
-  assert.ok(findProtectedPath(`${process.cwd()}/groups/main/CLAUDE.md`));
+  assert.ok(findProtectedPath(`${process.cwd()}/workspace/CLAUDE.md`));
 });
 
 test('protected path: blocks critical /etc/ files', () => {
@@ -281,7 +281,7 @@ test('protected path: allows non-critical /etc/ files (routed via install-config
 
 test('protected path: memory.md must use the memory tools; ordinary files are allowed', () => {
   assert.ok(findProtectedPath(`${process.cwd()}/data/memory.md`));
-  assert.equal(findProtectedPath(`${process.cwd()}/groups/main/notes/today.md`), null);
+  assert.equal(findProtectedPath(`${process.cwd()}/workspace/notes/today.md`), null);
 });
 
 // --- Injection patterns ---
@@ -452,8 +452,8 @@ test('bash deny: recursive search roots that contain protected state', () => {
 });
 
 test('bash deny: traversal from the workspace into protected data', () => {
-  const root = mkdtempSync(join(tmpdir(), 'cakeagent-groups-'));
-  const main = join(root, 'groups', 'main');
+  const root = mkdtempSync(join(tmpdir(), 'cakeagent-ws-'));
+  const main = join(root, 'workspace');
   const data = join(root, 'data');
   mkdirSync(main, { recursive: true });
   mkdirSync(data, { recursive: true });
@@ -461,8 +461,8 @@ test('bash deny: traversal from the workspace into protected data', () => {
   writeFileSync(join(main, 'notes.txt'), 'notes');
   try {
     assert.ok(findBashDeny(`cat ${join(data, 'settings.json')}`, main, data));
-    assert.ok(findBashDeny('cat ../../data/settings.json', main, data));
-    assert.ok(findBashDeny('cd ../../data && cat settings.json', main, data));
+    assert.ok(findBashDeny('cat ../data/settings.json', main, data));
+    assert.ok(findBashDeny('cd ../data && cat settings.json', main, data));
     assert.equal(findBashDeny(`cat ${join(main, 'notes.txt')}`, main, data), null);
   } finally {
     rmSync(root, { recursive: true, force: true });
@@ -492,8 +492,7 @@ test('ssrf: trailing-dot loopback and IPv6 literal URLs are rejected', () => {
 test('outbound file: only workspace, download/tmp and receipt files are eligible; symlinks resolve', () => {
   const root = mkdtempSync(join(tmpdir(), 'cakeagent-outbound-'));
   const data = join(root, 'data');
-  const groups = join(root, 'groups');
-  const base = join(groups, 'main');
+  const base = join(root, 'workspace');
   const other = join(root, 'elsewhere');
   mkdirSync(base, { recursive: true });
   mkdirSync(other, { recursive: true });
@@ -633,14 +632,14 @@ test('privilege split: what the orchestrator creates in shared folders stays rea
   rmSync(root, { recursive: true, force: true });
 });
 
-test('adversarial: the install tree is closed to writes, except groups/, data/ and the agent home', () => {
+test('adversarial: the install tree is closed to writes, except workspace/, data/ and the agent home', () => {
   const root = process.cwd();
   for (const p of ['node_modules/zod/index.js', '.git/hooks/post-merge', '.git/config', '.gitconfig', 'tests/x.test.ts', '.npmrc', 'container/egress-proxy.mjs', 'install.sh', 'README.md', '']) {
     assert.ok(findProtectedPath(`${root}/${p}`.replace(/\/$/, '')), p || 'root');
   }
-  for (const p of ['groups/main/notes.md', 'data/tmp/x.py', 'agent-home/.bashrc']) assert.equal(findProtectedPath(`${root}/${p}`), null, p);
-  const base = `${root}/groups/main`;
-  assert.ok(findBashDeny('cp x ../../node_modules/zod/index.js', base));
+  for (const p of ['workspace/notes.md', 'data/tmp/x.py', 'agent-home/.bashrc']) assert.equal(findProtectedPath(`${root}/${p}`), null, p);
+  const base = `${root}/workspace`;
+  assert.ok(findBashDeny('cp x ../node_modules/zod/index.js', base));
   assert.ok(findBashDeny(`echo x > ${root}/.git/hooks/post-merge`, base));
   assert.equal(findBashDeny('echo hi > report.txt', base), null);
   assert.ok(findSensitivePath(`${root}/.claude.json`));

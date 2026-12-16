@@ -100,12 +100,12 @@ test('orchestrator: boots, answers the owner, ignores strangers, shuts down clea
   const port = (tg.server.address() as { port: number }).port;
   t.after(() => { tg.server.close(); rmSync(dir, { recursive: true, force: true }); });
 
-  mkdirSync(join(dir, 'groups/main'), { recursive: true });
+  mkdirSync(join(dir, 'workspace'), { recursive: true });
   // An existing install: a fresh one starts the agent's intro run (the model).
   mkdirSync(join(dir, 'data/memory'), { recursive: true, mode: 0o700 });
   writeFileSync(join(dir, 'data/memory/profile.md'), '> Owner basics\n- Name: Alex (2026-12-01)\n', { mode: 0o600 });
-  cpSync(join(REPO, 'groups/main/CLAUDE.md'), join(dir, 'groups/main/CLAUDE.md'));
-  writeFileSync(join(dir, '.env'), `TELEGRAM_BOT_TOKEN=${token}\nTELEGRAM_CHAT_ID=${OWNER}\nDATA_DIR=./data\nGROUPS_DIR=./groups\n`);
+  cpSync(join(REPO, 'workspace/CLAUDE.md'), join(dir, 'workspace/CLAUDE.md'));
+  writeFileSync(join(dir, '.env'), `TELEGRAM_BOT_TOKEN=${token}\nTELEGRAM_CHAT_ID=${OWNER}\nDATA_DIR=./data\nWORKSPACE_DIR=./workspace\n`);
 
   // A world-readable .env is refused before anything else happens.
   chmodSync(join(dir, '.env'), 0o644);

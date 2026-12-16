@@ -89,7 +89,7 @@ test('approvals: timeout and /stop', async () => {
 
 test('hooks: sudo waits for the owner and is denied on reject', async () => {
   const state = createRunState();
-  const hooks = createHooks(state, join(tmp, 'groups'), join(tmp, 'data'));
+  const hooks = createHooks(state, join(tmp, 'workspace'), join(tmp, 'data'));
   const hook = hooks.PreToolUse.find(h => h.matcher === '^Bash$')!.hooks[0]!;
   const call = (command: string) => hook({
     hook_event_name: 'PreToolUse', session_id: 's', transcript_path: '', cwd: tmp,
@@ -105,7 +105,7 @@ test('hooks: sudo waits for the owner and is denied on reject', async () => {
 test('hooks: owner rules on integrations — block, ask, allow, Always button', async () => {
   const { setRule, removeRule, ruleFor } = await import('../src/rules.js');
   const state = createRunState();
-  const hooks = createHooks(state, join(tmp, 'groups'), join(tmp, 'data'));
+  const hooks = createHooks(state, join(tmp, 'workspace'), join(tmp, 'data'));
   const hook = hooks.PreToolUse.find(h => h.matcher === '^mcp__')!.hooks[0]!;
   const call = (tool_name: string) => hook({
     hook_event_name: 'PreToolUse', session_id: 's', transcript_path: '', cwd: tmp,

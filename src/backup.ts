@@ -1,7 +1,7 @@
 // Nightly encrypted backup with restic (repository usually on the rclone
 // remote). Runs in the orchestrator only: the agent never sees the password.
 //
-// What goes in: data/ (minus caches and the live database files) and groups/,
+// What goes in: data/ (minus caches and the live database files) and workspace/,
 // plus a consistent SQLite snapshot and the vault key, so a restore on a new
 // machine brings back saved addresses too.
 
@@ -105,11 +105,11 @@ export async function runBackup(rootDir: string, dataDir: string): Promise<Backu
       log.info({ context: 'backup' }, 'Initialized backup repository');
     }
 
-    const groupsDir = join(rootDir, 'groups');
+    const workspaceDir = join(rootDir, 'workspace');
     const args = ['backup', '--json', '--tag', 'cakeagent'];
     for (const ex of backupExcludes(rootDir, dataDir)) args.push('--exclude', ex);
     args.push('--', relative(rootDir, dataDir) || '.');
-    if (existsSync(groupsDir)) args.push('groups');
+    if (existsSync(workspaceDir)) args.push('workspace');
     const out = await restic(dataDir, rootDir, args);
     const summary = out.split('\n').reverse().find(l => l.includes('"message_type":"summary"'));
     const snapshot = summary ? (JSON.parse(summary) as { snapshot_id?: string }).snapshot_id?.slice(0, 8) : undefined;

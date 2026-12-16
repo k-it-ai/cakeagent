@@ -20,7 +20,7 @@ after(() => {
 
 async function runBash(command: string) {
   const state = createRunState();
-  const hooks = createHooks(state, join(tmp, 'groups'), join(tmp, 'data'));
+  const hooks = createHooks(state, join(tmp, 'workspace'), join(tmp, 'data'));
   const matcher = hooks.PreToolUse.find(h => h.matcher === '^Bash$');
   assert.ok(matcher);
   const hook = matcher.hooks[0];
@@ -31,7 +31,7 @@ async function runBash(command: string) {
     tool_input: { command },
     session_id: 'test',
     transcript_path: '',
-    cwd: join(tmp, 'groups', 'main'),
+    cwd: join(tmp, 'workspace'),
   } as unknown as HookInput);
 }
 

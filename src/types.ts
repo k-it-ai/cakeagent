@@ -326,5 +326,5 @@ export interface Config {
   telegramBotToken: string;
   telegramChatId: string;
   dataDir: string;
-  groupsDir: string;
+  workspaceDir: string;
 }

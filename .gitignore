@@ -5,7 +5,7 @@ credentials/
 .env
 .mcp.json
 .tsbuildinfo
-groups/*/conversations/
+workspace/conversations/
 .DS_Store
 coverage/
 agent-home/

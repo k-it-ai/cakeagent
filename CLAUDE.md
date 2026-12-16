@@ -58,7 +58,7 @@ src/documents.ts    — documents_guide: tested recipes; Python in /opt/cakeagen
 src/drafts.ts       — Draft cards (dr:) and invite cards (iv:, iMIP); the tap is the approval
 container/egress-proxy.mjs — Browser egress filter (public addresses only), runs inside the browser container
 channels/telegram.ts — Raw fetch Telegram adapter (retry, HTML, chunking)
-groups/main/CLAUDE.md — Agent identity + rules (not this file); groups/main is the agent's workspace
+workspace/CLAUDE.md — Agent identity + rules (not this file); workspace/ is the agent's working folder
 data/skills/        — Installed skill content (.md) + index.json
 data/memory/        — Memory topic files
 data/receipts/      — Receipt archive (YYYY/MM)
@@ -84,7 +84,7 @@ npm test             # Run test suite (tsx)
 - Skills stored in `data/skills/`, loaded into prompt as `[SKILLS]` block (lazy summaries, `read_skill` on demand)
 - `acceptEdits` permission mode — never `bypassPermissions`
 - Personal agent: only the owner's own chat (TELEGRAM_CHAT_ID) is read; every other chat and button press is ignored. No group chats
-- `groups/main/CLAUDE.md` is read-only for the agent — memory goes to `data/memory/<topic>.md`
+- `workspace/CLAUDE.md` is read-only for the agent — memory goes to `data/memory/<topic>.md`
 - Two lanes: `chat` and `background` (one run each at a time); `/stop` aborts all runs, `/pause` holds background work
 - Settings hot-reloaded from `data/settings.json` per invocation
 - Cron scheduling via `src/cron.ts` — 5-field cron expressions
@@ -154,7 +154,7 @@ npm test             # Run test suite (tsx)
 - **Logins**: `fill_secret` only types `login:<site>` when the page URL is https on that site; `capture_secret` needs an approval card; all browser output is scrubbed of stored secret values
 - **Browser**: rootless Podman, read-only, `--cap-drop=ALL`, no-new-privileges, host loopback blocked (LAN still reachable), Luhn card refusal
 - **Root jobs**: the agent can only *ask* for one of five fixed jobs via `server_job` (approval card). The orchestrator runs `sudo -n bash /usr/local/lib/cakeagent/setup.sh run-job <name>`, which only does `systemctl start --no-block cakeagent-job@<name>`; the job (root, oneshot) runs a private copy of the helper and writes `/run/cakeagent-jobs/<name>.{json,log}`. Bash hooks deny `run-job` and `setup.sh job`; the helper's systemctl subcommand refuses all `cakeagent*` units
-- **Restore**: approval card; restic restores into `data/.restore` (0700, closed to the agent and excluded from backups); database integrity-checked and vault rows re-encrypted to this server's key before any file moves; drive login, backup settings, Telegram offset and groups/main/CLAUDE.md are kept; replaced files go to `data/.pre-restore` (7 days)
+- **Restore**: approval card; restic restores into `data/.restore` (0700, closed to the agent and excluded from backups); database integrity-checked and vault rows re-encrypted to this server's key before any file moves; drive login, backup settings, Telegram offset and workspace/CLAUDE.md are kept; replaced files go to `data/.pre-restore` (7 days)
 - **Privilege split (opt-in)**: `setup.sh privsep` + `CAKEAGENT_AGENT_USER` → Claude Code spawned via `sudo -u cakeagent-agent` (env names only in argv); data/ closed to it except tmp/downloads. Stops the service and both users' processes first, refuses symlinked top-level dirs, and changes ownership/ACLs with `find ! -type l` (no symlink following as root)
 - **Signed updates (optional)**: `/etc/cakeagent/allowed_signers` → only SSH-signed `v*` tags are installed. Trust decisions run as root in a root-only bare mirror (`/var/lib/cakeagent/release.git`) fetched from `/etc/cakeagent/upstream` (https only), with system/global config ignored, hooks off, replace refs off and `gpg.ssh.program` pinned; the verified commit reaches the checkout as a bundle, and the helper + unit are taken from the mirror, never from the agent-writable checkout
 - Prompt-injection regression tests in `tests/injection.test.ts`

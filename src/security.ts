@@ -124,7 +124,7 @@ export function untrustedBlock(label: string, body: string): string {
  * place of the folder, and never over another file.
  */
 /**
- * Modes for the folders the agent works in (groups/, data/tmp,
+ * Modes for the folders the agent works in (workspace/, data/tmp,
  * data/downloads) and what the orchestrator puts there. Under the privilege
  * split those trees carry a default ACL for the shared group, but an explicit
  * mode still caps the ACL mask: it has to grant the group too. Without the

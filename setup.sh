@@ -730,11 +730,11 @@ if [ "${1:-}" = "privsep" ]; then
   command -v setfacl &>/dev/null || apt_install acl
   # Root changes owners/modes inside trees the service user can write. Stop
   # everything running as that user first, and never follow a symlink: a
-  # planted link (e.g. groups -> /etc/sudoers.d) must not get group write.
+  # planted link (e.g. workspace -> /etc/sudoers.d) must not get group write.
   systemctl stop "$SERVICE_NAME" 2>/dev/null || true
   pkill -u "$SERVICE_USER" 2>/dev/null || true
   id "$AGENT_USER" &>/dev/null && { pkill -u "$AGENT_USER" 2>/dev/null || true; }
-  for p in "$INSTALL_DIR" "$INSTALL_DIR/data" "$INSTALL_DIR/groups" "$INSTALL_DIR/data/tmp" \
+  for p in "$INSTALL_DIR" "$INSTALL_DIR/data" "$INSTALL_DIR/workspace" "$INSTALL_DIR/data/tmp" \
            "$INSTALL_DIR/data/downloads" "$INSTALL_DIR/agent-home"; do
     if [ -L "$p" ]; then echo "   ❌ $p is a symlink — refusing." >&2; systemctl start "$SERVICE_NAME"; exit 1; fi
   done
@@ -753,7 +753,7 @@ if [ "${1:-}" = "privsep" ]; then
     find "$1" -xdev -type d -exec setfacl -m "d:g:$SERVICE_USER:rwX" {} +
   }
   share_dir "$AGENT_HOME"; chown "$AGENT_USER" "$AGENT_HOME"
-  share_dir "$INSTALL_DIR/groups"
+  share_dir "$INSTALL_DIR/workspace"
   share_dir "$INSTALL_DIR/data/tmp"
   share_dir "$INSTALL_DIR/data/downloads"
   # Code is readable, not writable. data/ is traverse-only; everything in it
@@ -1413,7 +1413,7 @@ install_helper
 write_sudoers || exit 1
 echo "   ✅ Agent can install system packages with a scoped sudo policy"
 
-sudo -u "$SERVICE_USER" mkdir -p "$INSTALL_DIR/data" "$INSTALL_DIR/groups/main" "$INSTALL_DIR/credentials"
+sudo -u "$SERVICE_USER" mkdir -p "$INSTALL_DIR/data" "$INSTALL_DIR/workspace" "$INSTALL_DIR/credentials"
 
 echo ""
 echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"

@@ -31,7 +31,7 @@ before(async () => {
     });
     const state = createRunState();
     if (tainted) state.tainted = tainted;
-    const server = createTools(state, dir, join(dir, 'groups'));
+    const server = createTools(state, dir, join(dir, 'workspace'));
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const t = (server.instance as any)._registeredTools[name];
     return {
@@ -49,7 +49,7 @@ before(async () => {
       edit: async () => {},
     });
     const state = createRunState();
-    const server = createTools(state, dir, join(dir, 'groups'));
+    const server = createTools(state, dir, join(dir, 'workspace'));
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const t = (server.instance as any)._registeredTools.install_tool;
     return async (args) => ((await t.handler(args, {})) as { content: Array<{ text: string }> }).content[0]!.text;

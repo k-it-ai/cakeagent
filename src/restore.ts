@@ -6,8 +6,8 @@
 // from the backup's key to this server's key, then files are swapped in. The
 // replaced files go to data/.pre-restore (kept 7 days) and CakeAgent
 // restarts. Kept from the running server: the cloud drive login, the backup
-// settings and password, the Telegram position, and each group's CLAUDE.md
-// (those ship with the code).
+// settings and password, the Telegram position, and workspace/CLAUDE.md
+// (it ships with the code).
 
 import { execFile } from 'node:child_process';
 import { closeSync, constants, cpSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readSync, renameSync, rmSync, statSync, chmodSync } from 'node:fs';
@@ -135,10 +135,10 @@ export async function restoreBackup(
     await restic(dataDir, rootDir, ['restore', snapshot.id, '--target', staging], 6 * 3600_000);
 
     let restoredData: string | null = null;
-    let restoredGroups: string | null = null;
+    let restoredWorkspace: string | null = null;
     for (const p of snapshot.paths) {
       const at = locateRestored(staging, p);
-      if (basename(p) === 'groups') restoredGroups = at; else restoredData = at;
+      if (basename(p) === 'workspace') restoredWorkspace = at; else restoredData = at;
     }
     if (!restoredData) return 'The snapshot has no data folder.';
     const dbCopy = join(restoredData, 'backup', 'store.db');
@@ -153,7 +153,6 @@ export async function restoreBackup(
     const pre = join(dataDir, '.pre-restore');
     rmSync(pre, { recursive: true, force: true });
     mkdirSync(join(pre, 'data'), { recursive: true, mode: 0o700 });
-    mkdirSync(join(pre, 'groups'), { recursive: true, mode: 0o700 });
     chmodSync(pre, 0o700);
 
     for (const name of readdirSync(restoredData)) {
@@ -162,22 +161,18 @@ export async function restoreBackup(
       if (existsSync(cur) || isLink(cur)) move(cur, join(pre, 'data', name));
       move(join(restoredData, name), cur);
     }
-    const groupsDir = join(rootDir, 'groups');
-    if (restoredGroups && existsSync(groupsDir)) {
-      for (const g of readdirSync(restoredGroups)) {
-        const from = join(restoredGroups, g);
-        const cur = join(groupsDir, g);
-        if (!lstatSync(from).isDirectory()) continue;
-        if (existsSync(join(cur, 'CLAUDE.md'))) {
-          rmSync(join(from, 'CLAUDE.md'), { force: true });
-          move(join(cur, 'CLAUDE.md'), join(from, 'CLAUDE.md'));
-        }
-        if (existsSync(cur) || isLink(cur)) move(cur, join(pre, 'groups', g));
-        move(from, cur);
-        // Privilege split: the agent user reaches group folders through the
-        // service group. Restored files keep their backed-up modes, which may be private.
-        if (process.env.CAKEAGENT_AGENT_USER) shareTree(cur);
+    const workspace = join(rootDir, 'workspace');
+    if (restoredWorkspace && lstatSync(restoredWorkspace).isDirectory()) {
+      // The agent's instructions ship with the code: keep this server's copy.
+      if (existsSync(join(workspace, 'CLAUDE.md'))) {
+        rmSync(join(restoredWorkspace, 'CLAUDE.md'), { force: true });
+        move(join(workspace, 'CLAUDE.md'), join(restoredWorkspace, 'CLAUDE.md'));
       }
+      if (existsSync(workspace) || isLink(workspace)) move(workspace, join(pre, 'workspace'));
+      move(restoredWorkspace, workspace);
+      // Privilege split: the agent user reaches the workspace through the
+      // service group. Restored files keep their backed-up modes, which may be private.
+      if (process.env.CAKEAGENT_AGENT_USER) shareTree(workspace);
     }
     closeDb();
     for (const f of ['store.db', 'store.db-wal', 'store.db-shm']) {

@@ -40,7 +40,7 @@ export function childEnv(): Record<string, string | undefined> {
   // calls. Our hooks resolve relative paths against the workspace, so a
   // persisted subdirectory cwd would let relative writes bypass that policy.
   out.CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR = '1';
-  // groups/ sits inside the install checkout: without a ceiling, `git commit`
+  // workspace/ sits inside the install checkout: without a ceiling, `git commit`
   // in the workspace would commit to it and block the next /update.
   out.GIT_CEILING_DIRECTORIES = resolve(process.cwd());
   return out;
@@ -50,7 +50,7 @@ interface AgentDeps {
   picoServer: ReturnType<typeof import('@anthropic-ai/claude-agent-sdk').createSdkMcpServer>;
   hooks: Record<string, HookCallbackMatcher[]>;
   settings: CakeSettings;
-  groupsDir: string;
+  workspaceDir: string;
   // Optional allowlist for constrained maintenance runs. The hook layer also
   // enforces this via RunState.allowedTools.
   allowedTools?: string[];
@@ -150,7 +150,7 @@ async function runOnce(
   deps: AgentDeps,
   onText?: (text: string) => Promise<void>,
 ): Promise<{ sessionId: string; result: string }> {
-  const workspace = resolve(deps.groupsDir, 'main');
+  const workspace = resolve(deps.workspaceDir);
 
   let externalMcp: Record<string, unknown> = {};
   try {

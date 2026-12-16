@@ -236,7 +236,7 @@ function throttle(toolKey: string, max: number, windowMs: number): { ok: boolean
 export function createTools(
   state: RunState,
   dataDir: string,
-  groupsDir: string,
+  workspaceDir: string,
   deps: ToolDeps = {},
 ) {
   const confirmIfTainted = async (title: string, detail: string): Promise<{ content: Array<{ type: 'text'; text: string }> } | null> =>
@@ -265,7 +265,7 @@ export function createTools(
           caption: z.string().max(1024).optional().describe('Optional caption for the file'),
         },
         async (args) => {
-          const checked = isAllowedOutboundFile(args.filePath, dataDir, join(groupsDir, 'main'));
+          const checked = isAllowedOutboundFile(args.filePath, dataDir, workspaceDir);
           if (!checked.ok) {
             store.logAudit('send_file_denied', `${args.filePath} (${checked.reason})`);
             return { content: [{ type: 'text' as const, text: `Cannot send file: ${checked.reason}` }] };

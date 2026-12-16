@@ -26,14 +26,14 @@ function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-// The agent's cwd is the workspace (groups/main), so relative paths are resolved
+// The agent's cwd is the workspace, so relative paths are resolved
 // there. Absolute paths (and traversal such as ../../src) still need to be
 // checked against the installation tree.
 const SELF_PROTECTED_PATHS = [
   // The install tree is code the orchestrator runs (node_modules on start,
-  // tests, .git and .npmrc during /update). The agent writes only in groups/,
+  // tests, .git and .npmrc during /update). The agent writes only in workspace/,
   // data/ and its own home under the privilege split; those have own rules.
-  new RegExp(`^${ESCAPED_ROOT}(?:/(?!(?:groups|data|agent-home)(?:/|$)).*)?$`),
+  new RegExp(`^${ESCAPED_ROOT}(?:/(?!(?:workspace|data|agent-home)(?:/|$)).*)?$`),
   new RegExp(`^${escapeRegExp(HELPER_DIR)}(?:/|$)`),
 ];
 
@@ -122,7 +122,7 @@ function isSamePathToken(token: string, expected: string, baseDir: string): bool
 }
 
 /** Find a path under this installation's protected source tree in a Bash command. */
-export function findBashSelfWrite(cmd: string, baseDir = join(PROJECT_ROOT, 'groups', 'main')): RegExp | null {
+export function findBashSelfWrite(cmd: string, baseDir = join(PROJECT_ROOT, 'workspace')): RegExp | null {
   const normalized = normalizeCommand(cmd);
   const helper = trustedHelperPath(normalized);
   let skippedHelper = false;
@@ -192,7 +192,7 @@ const MAX_BASH_COMMAND = 20_000;
 /** Returns the first deny rule matching `cmd`, or null. */
 export function findBashDeny(
   cmd: string,
-  baseDir = join(PROJECT_ROOT, 'groups', 'main'),
+  baseDir = join(PROJECT_ROOT, 'workspace'),
   dataDir = DEFAULT_DATA_DIR,
 ): RegExp | null {
   if (cmd.length > MAX_BASH_COMMAND) return /too-long/;
@@ -363,7 +363,7 @@ const BASH_DENY = [
   // any mention, a pid from a variable or glob, or `ps e`.
   /\benviron\b/i,
   /(?:^|\s)(?=\S*\/proc\/)[^\s*?[{]*[*?[{]/,  // a /proc path with a glob (one scan per word)
-  // Persistent git config reaches the install repo (groups/ is inside it) or
+  // Persistent git config reaches the install repo (workspace/ is inside it) or
   // ~/.gitconfig: core.hooksPath / core.fsmonitor would run code during /update.
   /\bgit\b(?:\s+-[cC]\s+\S+)*\s+config\b(?!\s+(?:--get(?:-all|-regexp)?|--list|-l)\b)/,
   /\/proc\/[^\s/]*[$*?[{`(]/,
@@ -495,8 +495,8 @@ function allow() {
 
 const APPROVAL_HOOK_TIMEOUT_S = Math.ceil(DEFAULT_APPROVAL_TIMEOUT_MS / 1000) + 60;
 
-export function createHooks(state: RunState, groupsDir = './groups', dataDir = DEFAULT_DATA_DIR) {
-  const baseDir = join(resolve(groupsDir), 'main');
+export function createHooks(state: RunState, workspaceDir = './workspace', dataDir = DEFAULT_DATA_DIR) {
+  const baseDir = resolve(workspaceDir);
   const sensitive = sensitivePaths(dataDir);
   const protectedFiles = protectedPaths(dataDir);
 
