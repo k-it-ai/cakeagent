@@ -1,4 +1,7 @@
 import * as z from 'zod';
+import { DEFAULT_MODEL, VALID_MODELS, isValidModel } from './provider.js';
+
+export { VALID_MODELS };
 
 // === Messages ===
 
@@ -6,6 +9,10 @@ export interface IncomingMessage {
   id: string;
   text?: string;
   voiceFileId?: string;
+  /** Length of a voice/audio message (Telegram), if known. */
+  audioSeconds?: number;
+  /** Size of an audio file sent as a document. */
+  audioBytes?: number;
   photoFileId?: string;
   documentFileId?: string;
   documentName?: string;
@@ -30,7 +37,13 @@ export interface OutgoingMessage {
 export interface Channel {
   name: string;
   poll(signal: AbortSignal): AsyncGenerator<TelegramUpdate>;
-  send(chatId: string, text: string): Promise<void>;
+  send(chatId: string, text: string, opts?: SendOptions): Promise<void>;
+  sendButtons(chatId: string, text: string, buttons: Button[][], opts?: SendOptions): Promise<number>;
+  editMessage(chatId: string, messageId: number, text: string, buttons?: Button[][]): Promise<void>;
+  setProfilePhoto(pngPath: string): Promise<void>;
+  setName(name: string): Promise<void>;
+  setDescription(description: string, short: string): Promise<void>;
+  deleteMessage(chatId: string, messageId: number): Promise<boolean>;
   sendFile(chatId: string, filePath: string, caption?: string): Promise<void>;
   sendVoice(chatId: string, audio: Buffer): Promise<void>;
   startTyping(chatId: string): void;
@@ -40,6 +53,17 @@ export interface Channel {
   updateSettingsKeyboard(chatId: string, messageId: number, settings: CakeSettings): Promise<void>;
   answerCallback(callbackId: string, text?: string): Promise<void>;
   setCommands(commands: BotCommand[]): Promise<void>;
+}
+
+export interface SendOptions {
+  /** Deliver without a notification sound (non-urgent updates). */
+  silent?: boolean;
+}
+
+export interface Button {
+  text: string;
+  /** callback_data, at most 64 bytes. */
+  data: string;
 }
 
 export interface BotCommand {
@@ -118,12 +142,34 @@ export interface CakeSettings {
   dreamCron: string;
   memoryExtractionEnabled: boolean;
   memoryExtractionInterval: number;
+  // Usage guard: warn at usageWarnPercent of a subscription window or of the
+  // daily budget, pause background work at usagePausePercent. A daily budget
+  // of 0 means no budget (API key / OpenRouter only; subscriptions use the
+  // plan's own windows).
+  usageWarnPercent: number;
+  usagePausePercent: number;
+  dailyBudgetUsd: number;
+  // Language the assistant speaks on calls and in proactive messages (BCP 47,
+  // e.g. "en", "de", "de-AT").
+  language: string;
+  // Receipts: drive folder for filed originals ("" = keep them local only).
+  receiptsDriveFolder: string;
+  // Evening note (cron, "" = off).
+  eveningNoteCron: string;
+  // Watchers: push new important mail. Quiet hours ("22-7") deliver only
+  // urgent items; everything else waits for the morning.
+  watchMail: boolean;
+  autoFileInvoices: 'ask' | 'on' | 'off';
+  quietHours: string;
+  // Phone calls (Vapi): voice id and hard duration cap.
+  callVoice: string;
+  callMaxMinutes: number;
 }
 
 export const DEFAULT_SETTINGS: CakeSettings = {
   assistantName: 'CakeAgent',
   triggerPattern: '@CakeAgent',
-  model: 'claude-sonnet-4-6',
+  model: DEFAULT_MODEL,
   thinkingLevel: 'low',
   voiceReceive: false,
   voiceSend: false,
@@ -137,6 +183,17 @@ export const DEFAULT_SETTINGS: CakeSettings = {
   dreamCron: '23 3 * * *',
   memoryExtractionEnabled: true,
   memoryExtractionInterval: 5,
+  usageWarnPercent: 80,
+  usagePausePercent: 90,
+  dailyBudgetUsd: 0,
+  language: 'en',
+  receiptsDriveFolder: 'Receipts',
+  eveningNoteCron: '47 20 * * *',
+  watchMail: true,
+  autoFileInvoices: 'ask',
+  quietHours: '22-7',
+  callVoice: 'Elliot',
+  callMaxMinutes: 10,
 };
 
 export const INJECTION_PATTERNS = [
@@ -170,25 +227,14 @@ export function sanitizeMemory(content: string): string {
   ).join('\n');
 }
 
-// Redact known API-key prefixes from arbitrary strings before writing to
-// audit_log / stdout. Conservative: only replace the secret span, not the
-// surrounding context, so the log stays diagnostic.
-const SECRET_SUBSTRING_RE = /(sk-ant-[a-zA-Z0-9_-]{20,}|sk-[a-zA-Z0-9_-]{20,}|ghp_[a-zA-Z0-9_-]{20,}|gho_[a-zA-Z0-9_-]{20,}|glpat-[a-zA-Z0-9_-]{20,}|xox[bpoas]-[a-zA-Z0-9_-]{20,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,}|ya29\.[0-9A-Za-z_-]{20,})/g;
-const KV_SECRET_RE = /(api[_-]?key|token|secret|password|authorization|bearer)(\s*[=:]\s*)(\S{16,})/ig;
+// Secret redaction lives in the logger (no imports there); re-exported for callers.
+export { redactSecrets } from './logger.js';
 
-export function redactSecrets(s: string): string {
-  if (!s) return s;
-  return s
-    .replace(SECRET_SUBSTRING_RE, '[REDACTED]')
-    .replace(KV_SECRET_RE, (_m, k, sep) => `${k}${sep}[REDACTED]`);
-}
-
-export const VALID_MODELS = new Set(['claude-haiku-4-5-20251001', 'claude-sonnet-4-6', 'claude-opus-4-6']);
 export const VALID_THINKING_LEVELS = new Set(['off', 'low', 'medium', 'high']);
 export const VALID_TTS_VOICE_RE = /^[a-z]{2,3}-[A-Z]{2,4}-\w+Neural$/;
-export const VALID_STT_MODEL_RE = /^[a-z0-9-]{1,32}$/;
+// Speech models the voice job can download (setup.sh pins a sha256 for each).
+export const STT_MODELS = new Set(['tiny', 'base', 'small', 'medium', 'large-v3-turbo', 'large-v3']);
 export const MAX_SKILL_BYTES = 50 * 1024;
-export const MAX_MEMORY_BYTES = 50 * 1024;
 export const MAX_SCHEDULE_INTERVAL_MS = 365 * 24 * 60 * 60_000;
 
 // Runtime validation for settings loaded from disk or changed by the agent.
@@ -197,11 +243,11 @@ export const MAX_SCHEDULE_INTERVAL_MS = 365 * 24 * 60 * 60_000;
 export const CakeSettingsSchema = z.object({
   assistantName: z.string().trim().min(1).max(100).regex(/^[^\r\n]+$/, 'must be a single line'),
   triggerPattern: z.string().max(100).regex(/^[^\r\n]*$/, 'must be a single line'),
-  model: z.string().refine(v => VALID_MODELS.has(v), 'unsupported model'),
+  model: z.string().refine(isValidModel, 'unsupported model'),
   thinkingLevel: z.string().refine(v => VALID_THINKING_LEVELS.has(v), 'unsupported thinking level'),
   voiceReceive: z.boolean(),
   voiceSend: z.boolean(),
-  voiceSttModel: z.string().regex(VALID_STT_MODEL_RE, 'invalid STT model name'),
+  voiceSttModel: z.string().refine(v => STT_MODELS.has(v), 'unsupported STT model'),
   voiceTtsVoice: z.string().regex(VALID_TTS_VOICE_RE, 'invalid TTS voice'),
   allowedSenders: z.array(z.string().trim().min(1).max(64).regex(/^[^\r\n]+$/, 'must be a single line')).max(1000),
   rateLimitMax: z.number().int().min(1).max(10_000),
@@ -211,6 +257,17 @@ export const CakeSettingsSchema = z.object({
   dreamCron: z.string().max(100),
   memoryExtractionEnabled: z.boolean(),
   memoryExtractionInterval: z.number().int().min(1).max(1000),
+  usageWarnPercent: z.number().int().min(10).max(100),
+  usagePausePercent: z.number().int().min(10).max(100),
+  dailyBudgetUsd: z.number().min(0).max(10_000),
+  language: z.string().regex(/^[a-z]{2,3}(-[A-Z]{2})?$/, 'use a language code like "en" or "de-AT"'),
+  receiptsDriveFolder: z.string().max(200).regex(/^(?!-)(?!.*\.\.)[^\x00-\x1f]*$/, 'invalid folder'),
+  eveningNoteCron: z.string().max(100),
+  watchMail: z.boolean(),
+  autoFileInvoices: z.enum(['ask', 'on', 'off']),
+  quietHours: z.string().regex(/^(|\d{1,2}-\d{1,2})$/, 'use "22-7" or "" for none'),
+  callVoice: z.string().regex(/^[A-Za-z0-9_-]{1,40}$/, 'invalid voice id'),
+  callMaxMinutes: z.number().int().min(1).max(30),
 });
 
 export function normalizeSettings(raw: unknown): { settings: CakeSettings; issues: string[] } {
@@ -218,13 +275,6 @@ export function normalizeSettings(raw: unknown): { settings: CakeSettings; issue
   const source = raw && typeof raw === 'object' && !Array.isArray(raw)
     ? { ...(raw as Record<string, unknown>) }
     : {};
-
-  // Migrate legacy single `voice` toggle → split toggles.
-  if ('voice' in source && !('voiceReceive' in source)) {
-    source.voiceReceive = source.voice;
-    source.voiceSend = source.voice;
-    delete source.voice;
-  }
 
   const settings = { ...DEFAULT_SETTINGS, allowedSenders: [...DEFAULT_SETTINGS.allowedSenders] } as CakeSettings;
   const shape = CakeSettingsSchema.shape as unknown as Record<string, z.ZodTypeAny>;
@@ -267,22 +317,21 @@ export interface RunState {
   // Signalled by the PreCompact hook so the main loop can extract facts from
   // messages about to be lost. Processed once and cleared.
   pendingMemoryExtraction?: { groupFolder: string; chatId: string };
+  // Total time this run spent waiting for the owner's approval; excluded
+  // from the run's timeout.
+  approvalWaitMs: number;
+  // Set once the run has read content from outside (web pages, mail,
+  // downloaded files, browser). After that, shell commands and outbound
+  // actions need approval: injected text must not be able to act alone.
+  tainted?: string;
+  // Lane the run belongs to, for approval cards ("background task wants…").
+  label?: string;
+  // The scheduled task this run executes, if any.
+  scheduleId?: number;
 }
 
 export function createRunState(): RunState {
-  return { pendingMessages: [], pendingFiles: [], pendingSchedules: [] };
-}
-
-// Keep the newest UTF-8 content without splitting a multi-byte character.
-// `String.prototype.slice(-N)` counts UTF-16 code units, so it can retain up
-// to 4N bytes and exceed a byte-oriented limit.
-export function truncateUtf8Tail(text: string, maxBytes: number): string {
-  if (maxBytes <= 0) return '';
-  const buf = Buffer.from(text, 'utf-8');
-  if (buf.length <= maxBytes) return text;
-  let start = buf.length - maxBytes;
-  while (start < buf.length && (buf[start]! & 0xc0) === 0x80) start++;
-  return buf.subarray(start).toString('utf-8');
+  return { pendingMessages: [], pendingFiles: [], pendingSchedules: [], approvalWaitMs: 0 };
 }
 
 // === Config ===

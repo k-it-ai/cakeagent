@@ -1,9 +1,13 @@
 import type { HookInput } from '@anthropic-ai/claude-agent-sdk';
 import type { RunState } from './types.js';
 import { logAudit, getMessagesSince } from './store.js';
-import { isSafeOutboundUrl, canonicalPath, isPathInside } from './security.js';
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { isSafeOutboundUrl, canonicalPath, isPathInside, writeNewFile } from './security.js';
+import { mkdirSync } from 'node:fs';
+import { requestApproval, DEFAULT_APPROVAL_TIMEOUT_MS } from './approvals.js';
+import { bashApproval, mcpApproval, taintSource } from './policy.js';
+import { neverAllow, ruleFor, setRule } from './rules.js';
 import { homedir } from 'node:os';
+import { agentUser } from './privsep.js';
 import { join, resolve, isAbsolute } from 'node:path';
 
 // Normalize command for pattern matching. Quotes and backslashes are removed
@@ -26,11 +30,18 @@ function escapeRegExp(value: string): string {
 // there. Absolute paths (and traversal such as ../../src) still need to be
 // checked against the installation tree.
 const SELF_PROTECTED_PATHS = [
-  new RegExp(`^${ESCAPED_ROOT}$`),
-  new RegExp(`^${ESCAPED_ROOT}/(?:src|channels|dist)(?:/|$)`),
-  new RegExp(`^${ESCAPED_ROOT}/(?:package\\.json|package-lock\\.json|tsconfig\\.json|cakeagent\\.service|setup\\.sh|CLAUDE\\.md)$`),
+  // The install tree is code the orchestrator runs (node_modules on start,
+  // tests, .git and .npmrc during /update). The agent writes only in groups/,
+  // data/ and its own home under the privilege split; those have own rules.
+  new RegExp(`^${ESCAPED_ROOT}(?:/(?!(?:groups|data|agent-home)(?:/|$)).*)?$`),
   new RegExp(`^${escapeRegExp(HELPER_DIR)}(?:/|$)`),
 ];
+
+// The home Bash sees: under the privilege split sudo gives the agent user its
+// own (setup.sh: <install>/agent-home), otherwise it is the service user's.
+function agentHome(): string {
+  return agentUser() ? join(PROJECT_ROOT, 'agent-home') : homedir();
+}
 
 /** Split a normalized command into path-like tokens (redirections included). */
 function bashTokens(cmd: string): string[] {
@@ -58,9 +69,9 @@ function tokenCandidates(token: string, baseDir: string, extraDirs: string[] = [
   // Expand the two shell variables whose values we actually know. Other
   // variables are left unresolved rather than guessed; the static hook cannot
   // be a sandbox for arbitrary interpreter code (see README security notes).
-  if (token === '$HOME' || token === '${HOME}') token = homedir();
-  else if (token.startsWith('$HOME/')) token = homedir() + token.slice(5);
-  else if (token.startsWith('${HOME}/')) token = homedir() + token.slice(7);
+  if (token === '$HOME' || token === '${HOME}') token = agentHome();
+  else if (token.startsWith('$HOME/')) token = agentHome() + token.slice(5);
+  else if (token.startsWith('${HOME}/')) token = agentHome() + token.slice(7);
   else if (token === '$PWD' || token === '${PWD}') token = baseDir;
   else if (token.startsWith('$PWD/')) token = baseDir + token.slice(4);
   else if (token.startsWith('${PWD}/')) token = baseDir + token.slice(6);
@@ -71,7 +82,7 @@ function tokenCandidates(token: string, baseDir: string, extraDirs: string[] = [
   };
 
   if (isAbsolute(token)) add(resolve(token));
-  else if (token.startsWith('~/')) add(resolve(homedir(), token.slice(2)));
+  else if (token.startsWith('~/')) add(resolve(agentHome(), token.slice(2)));
   else if (token.startsWith('~')) return [];
   else {
     add(resolve(baseDir, token));
@@ -198,13 +209,17 @@ function findBashPathAccess(cmd: string, baseDir: string, dataDir: string): RegE
   return null;
 }
 
-/** Test helper: returns the first deny rule matching `cmd`, or null. */
+// The deny rules scan the whole command; a bound keeps every scan short.
+const MAX_BASH_COMMAND = 20_000;
+
+/** Returns the first deny rule matching `cmd`, or null. */
 export function findBashDeny(
   cmd: string,
   baseDir = join(PROJECT_ROOT, 'groups', 'main'),
   dataDir = DEFAULT_DATA_DIR,
   groupsDir = join(PROJECT_ROOT, 'groups'),
 ): RegExp | null {
+  if (cmd.length > MAX_BASH_COMMAND) return /too-long/;
   const normalized = normalizeCommand(cmd);
   return BASH_DENY.find(p => p.test(normalized)) ??
     findBashSelfWrite(normalized, baseDir) ??
@@ -280,8 +295,19 @@ const BASH_DENY = [
   // Secret access — block reading sensitive files via common viewers
   /\b(cat|less|more|head|tail|grep|rg|awk|sed)\b.*(\.(env|pem)\b|\/etc\/(shadow|passwd|gshadow|group)|id_(rsa|ed25519|ecdsa|dsa)|\.ssh\/|credentials\/|\.claude\/|\.aws\/|\.kube\/|\.config\/gcloud\/|\.mcp\.json|settings\.json|store\.db|memory\.md)/,
   /\bsed\b.*\.env/,
-  /^\s*env\s*($|\|)/,                       // bare env or env piped (dumps all environment variables)
+  // env with no command dumps every variable (also via a path or wrapper)
+  /(?:^|[;&|(`]\s*|\b(?:command|exec|busybox|nohup|sudo)\s+)(?:\/usr)?(?:\/bin\/)?env(?:\s+(?:-u\s+[^\s;&|)>`]+|-(?!u\s)[^\s;&|)>`]+))*\s*(?:$|[;&|)>`])/,
+  /^(?:(?!\bjq\b).)*\bjq\b.*(?:\benv\b|\$ENV\b)/,  // anchored: one scan, not one per `jq`
   /\bprintenv\b/,                            // printenv (any form — no legitimate agent use)
+  // The model key lives in Claude Code's environment, which Bash inherits:
+  // no credential-named expansions, no indirect or prefix expansion
+  // (${!v}, ${!ANTH*}), no builtins that list variables.
+  /\$\{?[#!]?[A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|AUTH|CREDENTIAL)[A-Z0-9_]*/,
+  /\$\{!/,
+  /(?:^|[;&|(`]\s*)(?:set|export|readonly|declare|typeset)\s*(?:$|[;&|)>`])/,
+  /\b(?:export|readonly)\s+-p\b/,
+  /\b(?:declare|typeset)\s+-[a-zA-Z]*[pxF]/,
+  /\bcompgen\s+-[a-zA-Z]*[ve]/,
 
   // Critical system files — block all access via Bash (reads, writes, redirects)
   // Agent can still configure nginx, mysql, letsencrypt, systemd services, sysctl.d, sources.list.d
@@ -309,6 +335,10 @@ const BASH_DENY = [
 
   // System administration — allow service management, protect critical services
   /\bsystemctl\b.*\bcakeagent\b/,
+  // Root jobs (update/browser/privsep) start only via the server_job tool,
+  // which asks the owner first.
+  /\brun-job\b/,
+  /\bsetup\.sh\s+job\b/,
   /\bsystemctl\s+(stop|restart|start|disable|enable|mask|unmask|kill)\s+\S*\b(sshd?|networking)(\.service|\.socket)?\b/,
   /\bsystemctl\b.*\b(stop|disable)\b.*\b(nftables|firewalld|ufw|fail2ban)\b/,
   /\bsystemctl\b.*\bmask\b/,
@@ -354,6 +384,15 @@ const BASH_DENY = [
   />\(/,
   /\{[^}]*[;&|][^}]*\}/,
   /\/proc\/(self|\d+)\/environ/,
+  // Another process's environment (Claude Code's own holds the model key):
+  // any mention, a pid from a variable or glob, or `ps e`.
+  /\benviron\b/i,
+  /(?:^|\s)(?=\S*\/proc\/)[^\s*?[{]*[*?[{]/,  // a /proc path with a glob (one scan per word)
+  // Persistent git config reaches the install repo (groups/ is inside it) or
+  // ~/.gitconfig: core.hooksPath / core.fsmonitor would run code during /update.
+  /\bgit\b(?:\s+-[cC]\s+\S+)*\s+config\b(?!\s+(?:--get(?:-all|-regexp)?|--list|-l)\b)/,
+  /\/proc\/[^\s/]*[$*?[{`(]/,
+  /\bps\s+[a-zA-Z]*e[a-zA-Z]*(?:\s|$)/,
   /\b(zmodload|zpty|ztcp|zsocket|sysopen|sysread|syswrite)\b/,
   /\bjq\b.*@base64d/,
   /--\$[{(]/,
@@ -376,6 +415,7 @@ const SENSITIVE_BASE_PATHS = [
   /\/dev\/(?:fd|mem|kmem|port)(\/|$)/,
   /(^|\/)\.mcp\.json$/,
   /(^|\/)\.claude(\/|$)/,
+  /(^|\/)\.claude\.json$/,
   /(^|\/)\.aws(\/|$)/,
   /(^|\/)\.config\/gcloud(\/|$)/,
   /(^|\/)\.kube(\/|$)/,
@@ -383,6 +423,8 @@ const SENSITIVE_BASE_PATHS = [
   /(^|\/)\.git-credentials$/,
   /(^|\/)\.netrc$/,
   /(^|\/)conversations(\/|$)/i,
+  /\/etc\/credstore(\.encrypted)?(\/|$)/,
+  /(^|\/)rclone\.conf$/,
 ];
 
 function sensitivePaths(dataDir: string, groupFolder = 'main'): RegExp[] {
@@ -483,6 +525,8 @@ function allow() {
   };
 }
 
+const APPROVAL_HOOK_TIMEOUT_S = Math.ceil(DEFAULT_APPROVAL_TIMEOUT_MS / 1000) + 60;
+
 export function createHooks(state: RunState, groupsDir = './groups', dataDir = DEFAULT_DATA_DIR) {
   const groupFolder = /^[a-zA-Z0-9_-]{1,50}$/.test(state.currentGroupFolder ?? '') ? state.currentGroupFolder! : 'main';
   const baseDir = join(resolve(groupsDir), groupFolder);
@@ -512,10 +556,11 @@ export function createHooks(state: RunState, groupsDir = './groups', dataDir = D
       },
       {
         matcher: '^Bash$',
+        // Room for the owner to answer an approval card.
+        timeout: APPROVAL_HOOK_TIMEOUT_S,
         hooks: [async (input: HookInput) => {
           const ti = 'tool_input' in input ? input.tool_input as { command?: string } : null;
           const command: string = ti?.command ?? '';
-          const normalized = normalizeCommand(command);
           // Group chats are conversation scopes, not administrative shells.
           // A static command filter cannot contain `sudo` invoked from a
           // script/interpreter (awk, sed, a downloaded CLI, etc.), so groups
@@ -524,15 +569,57 @@ export function createHooks(state: RunState, groupsDir = './groups', dataDir = D
             logAudit('bash_denied', `bash disabled in group: ${command.slice(0, 300)}`);
             return deny('Bash is only available in the main chat');
           }
-          const denied = BASH_DENY.find(p => p.test(normalized)) ??
-            findBashSelfWrite(normalized, baseDir) ??
-            findBashPathAccess(normalized, baseDir, dataDir) ??
-            (bashGroupEscape(normalized, baseDir, groupsDir) ? /group-isolation/ : null);
+          if (command.length > MAX_BASH_COMMAND) {
+            logAudit('bash_denied', `too long (${command.length}): ${command.slice(0, 200)}`);
+            return deny('Command too long: write the script to a file with Write, then run that file');
+          }
+          const denied = findBashDeny(command, baseDir, dataDir, groupsDir);
           if (denied) {
             logAudit('bash_denied', command.slice(0, 500));
             return deny('Command matches a blocked pattern');
           }
+          const ask = bashApproval(command, state);
+          if (ask) {
+            const decision = await requestApproval(ask, state);
+            if (decision !== 'approved') {
+              return deny(decision === 'timeout'
+                ? 'The owner did not answer the approval request in time. Do not retry; tell them what you wanted to do.'
+                : 'The owner rejected this command. Do not retry it or work around it.');
+            }
+          }
           logAudit('bash_allowed', command.slice(0, 200));
+          return allow();
+        }],
+      },
+      {
+        // External integrations: reads are free, changes need approval.
+        matcher: '^mcp__',
+        timeout: APPROVAL_HOOK_TIMEOUT_S,
+        hooks: [async (input: HookInput) => {
+          const toolName = 'tool_name' in input ? String(input.tool_name) : '';
+          // The owner's rules (rules.ts): block wins, then ask, then allow.
+          const [, server = '', tname = ''] = toolName.split('__');
+          const rule = ruleFor(server, tname);
+          if (rule === 'block') {
+            logAudit('rule_blocked', toolName);
+            return deny('The owner blocked this tool. Do not retry it or work around it; tell them if it matters.');
+          }
+          if (rule === 'allow') {
+            logAudit('rule_allowed', toolName);
+            return allow();
+          }
+          const ask = mcpApproval(toolName, 'tool_input' in input ? input.tool_input : undefined, rule === 'ask');
+          if (!ask) return {};
+          const target = `${server}:${tname}`;
+          const decision = await requestApproval(ask, state, DEFAULT_APPROVAL_TIMEOUT_MS, {
+            always: neverAllow(tname) ? undefined : () => { setRule(target, 'allow'); },
+            never: () => { setRule(target, 'block'); },
+          });
+          if (decision !== 'approved') {
+            return deny(decision === 'timeout'
+              ? 'The owner did not answer the approval request in time.'
+              : 'The owner rejected this action. Do not retry it.');
+          }
           return allow();
         }],
       },
@@ -609,7 +696,21 @@ export function createHooks(state: RunState, groupsDir = './groups', dataDir = D
         }],
       },
     ],
-    PostToolUse: [],
+    PostToolUse: [
+      {
+        // Taint rule: remember that this run has read outside content.
+        matcher: '.*',
+        hooks: [async (input: HookInput) => {
+          const toolName = 'tool_name' in input ? String(input.tool_name) : '';
+          const source = taintSource(toolName);
+          if (source && !state.tainted) {
+            state.tainted = source;
+            logAudit('run_tainted', `${toolName} (${source})`);
+          }
+          return {};
+        }],
+      },
+    ],
     SubagentStart: [
       {
         matcher: '.*',
@@ -647,7 +748,7 @@ export function createHooks(state: RunState, groupsDir = './groups', dataDir = D
               }).join('\n\n');
             }
             const header = `# Conversation archived ${new Date().toISOString()}\nSession: ${sessionId}\nGroup: ${groupFolder}\nChat: ${chatId || '(unknown)'}\n\n`;
-            writeFileSync(archivePath, header + (body || '_(no transcript available — chat unknown)_\n'), { mode: 0o600 });
+            writeNewFile(archivePath, header + (body || '_(no transcript available — chat unknown)_\n'));
 
             // Signal this run to extract memory from the messages about to be lost.
             state.pendingMemoryExtraction = { groupFolder, chatId };

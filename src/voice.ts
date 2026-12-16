@@ -1,14 +1,24 @@
 import { execFile } from 'node:child_process';
-import { writeFileSync, readFileSync, unlinkSync, existsSync } from 'node:fs';
+import { writeFileSync, readFileSync, existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
-import { randomBytes } from 'node:crypto';
 import type { CakeSettings } from './types.js';
 import { DEFAULT_SETTINGS } from './types.js';
 import { log } from './logger.js';
 
 let DATA_DIR = '';
-const WHISPER_LOCAL = resolve(process.env.WHISPER_CLI || 'whisper.cpp/build/bin/whisper-cli');
+// Built and owned by root (setup.sh voice), so the bot never runs a binary
+// that the agent could have replaced. WHISPER_CLI is for development.
+export const WHISPER_DIR = '/opt/cakeagent-whisper';
+const WHISPER_LOCAL = resolve(process.env.WHISPER_CLI || join(WHISPER_DIR, 'bin', 'whisper-cli'));
+
+/** The speech model file: the voice job's copy, else one in data/models (development). */
+export function whisperModelPath(settings: CakeSettings): { name: string; path: string } {
+  const name = /^[a-z0-9.-]{1,32}$/.test(settings.voiceSttModel) ? settings.voiceSttModel : 'base';
+  const file = `ggml-${name}.bin`;
+  const system = join(WHISPER_DIR, 'models', file);
+  return { name, path: existsSync(system) ? system : join(DATA_DIR || resolve('data'), 'models', file) };
+}
 
 // Edge TTS is installed into a virtualenv under the data directory. The
 // service runs with ProtectHome=true, so a ~/.local install would be visible
@@ -22,8 +32,9 @@ export function initVoice(dataDir: string): void {
   DATA_DIR = dataDir;
 }
 
-function tmpPath(ext: string): string {
-  return join(tmpdir(), `cakeagent_${randomBytes(6).toString('hex')}.${ext}`);
+/** A private (0700) folder per job: no other user can plant files in it. */
+function tmpDir(): string {
+  return mkdtempSync(join(tmpdir(), 'cakeagent-voice-'));
 }
 
 function execAsync(cmd: string, args: string[], timeout = 60_000): Promise<string> {
@@ -35,32 +46,52 @@ function execAsync(cmd: string, args: string[], timeout = 60_000): Promise<strin
   });
 }
 
+/** Whisper JSON → text; with timestamps, one "[mm:ss] …" line per ~minute. */
+export function transcriptText(result: { transcription?: Array<{ text?: string; offsets?: { from?: number } }> }, timestamps = false): string {
+  const segs = result.transcription ?? [];
+  if (!timestamps) return segs.map(s => s.text ?? '').join(' ').replace(/\s+/g, ' ').trim();
+  const lines: string[] = [];
+  let cur = '', start = -1;
+  const stamp = (ms: number) => { const t = Math.floor(ms / 1000); const h = Math.floor(t / 3600), m = Math.floor(t / 60) % 60, s = t % 60;
+    return `[${h ? `${h}:` : ''}${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}]`; };
+  for (const seg of segs) {
+    const from = seg.offsets?.from ?? 0;
+    // A new line once the current one spans a minute: each segment sits under its own time.
+    if (start >= 0 && from - start >= 60_000 && cur.trim()) { lines.push(`${stamp(start)} ${cur.replace(/\s+/g, ' ').trim()}`); cur = ''; start = -1; }
+    if (start < 0) start = from;
+    cur += ` ${seg.text ?? ''}`;
+  }
+  if (cur.trim()) lines.push(`${stamp(Math.max(0, start))} ${cur.replace(/\s+/g, ' ').trim()}`);
+  return lines.join('\n');
+}
+
 export async function transcribeAudio(
   audio: Buffer,
   settings: CakeSettings,
+  opts: { long?: boolean } = {},
 ): Promise<string | null> {
-  const oggFile = tmpPath('ogg');
-  const wavFile = tmpPath('wav');
-  let jsonFile: string | null = null;
+  const dir = tmpDir();
+  const oggFile = join(dir, 'in.ogg');
+  const wavFile = join(dir, 'in.wav');
 
   try {
     writeFileSync(oggFile, audio, { mode: 0o600, flag: 'wx' });
-    await execAsync('ffmpeg', ['-i', oggFile, '-ar', '16000', '-ac', '1', '-f', 'wav', '-y', wavFile]);
+    await execAsync('ffmpeg', ['-loglevel', 'error', '-i', oggFile, '-ar', '16000', '-ac', '1', '-f', 'wav', '-y', wavFile], opts.long ? 10 * 60_000 : 60_000);
 
-    const modelName = /^[a-z0-9-]{1,32}$/.test(settings.voiceSttModel) ? settings.voiceSttModel : 'base';
-    const modelPath = join(DATA_DIR || resolve('data'), 'models', `ggml-${modelName}.bin`);
+    const { path: modelPath } = whisperModelPath(settings);
     if (!existsSync(modelPath)) {
       log.warn({ context: 'voice', modelPath }, 'Model not found');
       return null;
     }
 
-    const outPrefix = wavFile.replace(/\.[^.]+$/, '');
-    await execAsync(WHISPER_LOCAL, ['-m', modelPath, '-f', wavFile, '-oj', '-of', outPrefix, '-np'], 120_000);
+    const outPrefix = join(dir, 'out');
+    // A meeting recording may take a while on a small server (base model,
+    // roughly 5–20× faster than real time on CPU).
+    await execAsync(WHISPER_LOCAL, ['-m', modelPath, '-f', wavFile, '-oj', '-of', outPrefix, '-np'], opts.long ? 90 * 60_000 : 120_000);
 
-    jsonFile = outPrefix + '.json';
+    const jsonFile = outPrefix + '.json';
     if (existsSync(jsonFile)) {
-      const result = JSON.parse(readFileSync(jsonFile, 'utf-8'));
-      const text = result.transcription?.map((s: any) => s.text).join(' ').trim();
+      const text = transcriptText(JSON.parse(readFileSync(jsonFile, 'utf-8')), opts.long);
       return text || null;
     }
     return null;
@@ -68,9 +99,7 @@ export async function transcribeAudio(
     log.error({ context: 'voice', err: (err as Error).message }, 'STT failed');
     return null;
   } finally {
-    for (const f of [oggFile, wavFile, ...(jsonFile ? [jsonFile] : [])]) {
-      try { unlinkSync(f); } catch { /* ignore */ }
-    }
+    rmSync(dir, { recursive: true, force: true });
   }
 }
 
@@ -78,14 +107,16 @@ export async function synthesizeSpeech(
   text: string,
   settings: CakeSettings,
 ): Promise<Buffer | null> {
-  const mp3File = tmpPath('mp3');
-  const oggFile = tmpPath('ogg');
+  const dir = tmpDir();
+  const mp3File = join(dir, 'out.mp3');
+  const oggFile = join(dir, 'out.ogg');
 
   try {
     const voice = settings.voiceTtsVoice || 'en-US-AriaNeural';
     const spoken = text.trim().slice(0, 4000);
     if (!spoken) return null;
-    await execAsync(edgeTtsPath(), ['--voice', voice, '--text', spoken, '--write-media', mp3File]);
+    // --text=… so a reply that starts with "-" is not read as an option.
+    await execAsync(edgeTtsPath(), [`--voice=${voice}`, `--text=${spoken}`, '--write-media', mp3File]);
 
     if (!existsSync(mp3File)) {
       log.warn({ context: 'voice' }, 'edge-tts produced no output');
@@ -102,9 +133,7 @@ export async function synthesizeSpeech(
     log.error({ context: 'voice', err: (err as Error).message }, 'TTS failed');
     return null;
   } finally {
-    for (const f of [mp3File, oggFile]) {
-      try { unlinkSync(f); } catch { /* ignore */ }
-    }
+    rmSync(dir, { recursive: true, force: true });
   }
 }
 
@@ -112,8 +141,7 @@ export async function checkVoiceDeps(
   settings: CakeSettings = DEFAULT_SETTINGS,
 ): Promise<{ stt: boolean; tts: boolean; missing: string[] }> {
   const missing: string[] = [];
-  const modelName = /^[a-z0-9-]{1,32}$/.test(settings.voiceSttModel) ? settings.voiceSttModel : 'base';
-  const modelPath = join(DATA_DIR || resolve('data'), 'models', `ggml-${modelName}.bin`);
+  const { name: modelName, path: modelPath } = whisperModelPath(settings);
 
   const whisper = existsSync(WHISPER_LOCAL);
   const model = existsSync(modelPath);
@@ -124,7 +152,7 @@ export async function checkVoiceDeps(
   } catch { missing.push('ffmpeg (required for audio conversion)'); }
 
   const stt = whisper && model && ffmpeg;
-  if (!whisper) missing.push('whisper-cli (install whisper.cpp for STT)');
+  if (!whisper) missing.push('whisper-cli (voice setup in /settings)');
   if (!model) missing.push(`whisper model ggml-${modelName}.bin`);
 
   const edgeTts = edgeTtsPath();

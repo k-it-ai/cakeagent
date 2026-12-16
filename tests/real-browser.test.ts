@@ -1,0 +1,64 @@
+// The browser container for real: started with runArgs(), Chromium driven by
+// agent-browser with CHROME_ARGS, the egress filter asked for private targets.
+// Opt-in (BROWSER_TEST=1) and needs the built image: it uses the production
+// container name, so it must never run beside a live bot (npm test runs
+// during /update).
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { CHROME_ARGS, IMAGE, IMAGE_VERSION, runArgs } from '../src/browser.js';
+
+const podman = (args: string[], timeout = 120_000) =>
+  execFileSync('podman', args, { encoding: 'utf-8', timeout, stdio: ['ignore', 'pipe', 'pipe'] });
+
+function imageReady(): boolean {
+  try {
+    return Number(podman(['image', 'inspect', '--format', '{{index .Config.Labels "cakeagent.browser.version"}}', IMAGE]).trim()) >= IMAGE_VERSION;
+  } catch { return false; }
+}
+
+const skip = process.env.BROWSER_TEST !== '1' ? 'set BROWSER_TEST=1 (uses the production container name)'
+  : !imageReady() ? 'browser image not built' : false;
+
+const PROBE = `
+import http from 'node:http';
+const ask = (opts) => new Promise((r) => {
+  const req = http.request({ host: '127.0.0.1', port: 3128, timeout: 8000, ...opts });
+  req.on('response', (res) => { res.resume(); r(res.statusCode); });
+  req.on('connect', (res) => r(res.statusCode));
+  req.on('timeout', () => { req.destroy(); r('timeout'); });
+  req.on('error', (e) => r(e.code));
+  req.end();
+});
+const out = {};
+for (const t of ['http://192.168.1.1/', 'http://10.0.2.2/', 'http://169.254.169.254/', 'http://127.0.0.1:3128/', 'http://[::1]/', 'http://[::ffff:7f00:1]/', 'http://localhost/', 'http://0x7f000001/', 'http://2130706433/'])
+  out[t] = await ask({ path: t });
+for (const t of ['192.168.1.1:443', '10.0.2.2:22', 'localhost:443', '[::1]:443'])
+  out['CONNECT ' + t] = await ask({ method: 'CONNECT', path: t });
+console.log(JSON.stringify(out));
+`;
+
+test('browser container: starts locked down, Chromium works, private targets are refused', { skip, timeout: 300_000 }, () => {
+  podman(['rm', '-f', '-t', '2', 'cakeagent-browser']);
+  podman(runArgs());
+  try {
+    const sh = (cmd: string) => podman(['exec', 'cakeagent-browser', 'sh', '-c', cmd]);
+    assert.match(sh('grep -E "CapEff|NoNewPrivs" /proc/self/status'), /CapEff:\s+0+\n[\s\S]*NoNewPrivs:\s+1/);
+    assert.match(sh('id -u'), /^1001/);
+    assert.match(sh('touch /usr/x 2>&1 || true'), /Read-only/);
+    assert.equal(sh('touch /home/browser/x && echo ok').trim(), 'ok');
+
+    const results = JSON.parse(podman(['exec', 'cakeagent-browser', 'node', '--input-type=module', '-e', PROBE]));
+    for (const [target, status] of Object.entries(results)) assert.equal(status, 403, target);
+
+    const ab = (...args: string[]) => podman(['exec', 'cakeagent-browser', 'agent-browser', '--args', CHROME_ARGS, ...args]);
+    ab('open', 'data:text/html,<title>T</title><h1>Hello CakeAgent</h1><input name=q placeholder=Search>');
+    assert.match(ab('snapshot', '-i'), /heading "Hello CakeAgent"[\s\S]*textbox "Search"/);
+    ab('screenshot', '/tmp/shot.png');
+    assert.match(sh('head -c 4 /tmp/shot.png | od -An -c'), /P\s+N\s+G/);
+    ab('open', 'http://192.168.1.1/');
+    assert.match(ab('get', 'text', 'body'), /Blocked by CakeAgent/);
+  } finally {
+    podman(['rm', '-f', '-t', '2', 'cakeagent-browser']);
+  }
+});

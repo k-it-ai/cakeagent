@@ -1,10 +1,15 @@
 import { query } from '@anthropic-ai/claude-agent-sdk';
+import { agentUser, makeSpawner } from './privsep.js';
+import { mcpUser, relayServers } from './mcpproxy.js';
 import type { HookCallbackMatcher } from '@anthropic-ai/claude-agent-sdk';
 import { readFileSync, existsSync, lstatSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { isPathInside } from './security.js';
 import type { AgentRunParams, CakeSettings } from './types.js';
 import { log } from './logger.js';
+import { leaseRelay, type RelayLease } from './keyrelay.js';
+import { detectProvider, providerEnv, providerModelId } from './provider.js';
+import type { RateLimitInfo } from './usage.js';
 
 const MCP_JSON_PATH = resolve('.mcp.json');
 
@@ -12,7 +17,7 @@ const MCP_JSON_PATH = resolve('.mcp.json');
 // token or other application secrets. Passing a filtered environment keeps
 // those values out of prompt-injected `printenv`/MCP exfiltration attempts
 // while retaining everything the CLI needs to authenticate and run locally.
-function childEnv(): Record<string, string | undefined> {
+export function childEnv(): Record<string, string | undefined> {
   const exact = new Set([
     'PATH', 'HOME', 'USER', 'LOGNAME', 'SHELL', 'PWD', 'TERM', 'LANG', 'LANGUAGE', 'TZ',
     'TMPDIR', 'TMP', 'TEMP', 'NO_COLOR', 'FORCE_COLOR',
@@ -27,11 +32,18 @@ function childEnv(): Record<string, string | undefined> {
       out[key] = value;
     }
   }
+  Object.assign(out, providerEnv(detectProvider()));
   out.CLAUDE_AGENT_SDK_CLIENT_APP = 'cakeagent';
+  // Tools that wait for an approval card (send_mail, place_call, ask_owner)
+  // can take up to 10 minutes; give MCP calls 15.
+  out.MCP_TOOL_TIMEOUT = '900000';
   // Claude Code otherwise preserves `cd` inside the project between Bash
   // calls. Our hooks resolve relative paths against the group directory, so a
   // persisted subdirectory cwd would let relative writes bypass that policy.
   out.CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR = '1';
+  // groups/ sits inside the install checkout: without a ceiling, `git commit`
+  // in a group folder would commit to it and block the next /update.
+  out.GIT_CEILING_DIRECTORIES = resolve(process.cwd());
   return out;
 }
 
@@ -43,9 +55,98 @@ interface AgentDeps {
   // Optional allowlist for constrained maintenance runs. The hook layer also
   // enforces this via RunState.allowedTools.
   allowedTools?: string[];
+  // Usage reporting: the final result's running totals, and subscription
+  // rate-limit updates as Claude Code emits them.
+  onResult?: (r: RunUsage) => void;
+  onRateLimit?: (info: RateLimitInfo) => void;
+  // Aborted by /stop. The run ends with StoppedError.
+  signal?: AbortSignal;
+  // Time spent waiting for the owner's approval does not count against the
+  // run's timeout.
+  heldMs?: () => number;
+}
+
+/** "[NOW] Monday, 14 December 2026 at 13:05 — Europe/Berlin (UTC+01:00)": every run knows the date and zone. */
+export function nowLine(d = new Date()): string {
+  const off = -d.getTimezoneOffset();
+  const hhmm = `${String(Math.floor(Math.abs(off) / 60)).padStart(2, '0')}:${String(Math.abs(off) % 60).padStart(2, '0')}`;
+  const when = d.toLocaleString('en-GB', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric', hour: '2-digit', minute: '2-digit' });
+  return `[NOW] ${when} — ${Intl.DateTimeFormat().resolvedOptions().timeZone} (UTC${off < 0 ? '-' : '+'}${hhmm})`;
+}
+
+export class StoppedError extends Error {
+  constructor() { super('Stopped by the owner'); this.name = 'StoppedError'; }
+}
+
+export interface RunUsage {
+  sessionId: string;
+  totalCostUsd: number;
+  inputTokens: number;
+  outputTokens: number;
+}
+
+/**
+ * Claude Code files some provider errors under a generic kind (OpenRouter's
+ * 402 "not enough credits" arrives as "unknown"): read the HTTP status too.
+ */
+export function errorKind(kind: string, raw: string): string {
+  if (kind !== 'unknown' && kind !== 'invalid_request' && kind !== 'server_error') return kind;
+  if (/\bAPI Error: 402\b/.test(raw)) return 'billing_error';
+  if (/\bAPI Error: 429\b/.test(raw)) return 'rate_limit';
+  if (/\bAPI Error: 401\b/.test(raw)) return 'authentication_failed';
+  return kind;
+}
+
+/**
+ * A failed model call in words the owner can act on. Claude Code reports it
+ * as an assistant message with an `error` kind (and the raw API text).
+ */
+export function apiErrorText(kind: string, provider = detectProvider()): string {
+  const where = provider === 'openrouter' ? 'OpenRouter' : provider === 'api' ? 'Anthropic API' : 'Claude';
+  switch (kind) {
+    case 'billing_error':
+      return provider === 'openrouter'
+        ? 'Your OpenRouter credit is too low for this request. Top it up at openrouter.ai/settings/credits, or pick a cheaper model in /settings.'
+        : provider === 'api'
+          ? 'Your Anthropic API credit is used up. Top it up at console.anthropic.com, or pick a cheaper model in /settings.'
+          : 'Your Claude plan cannot be used right now (billing). Check your plan at claude.ai/settings.';
+    case 'rate_limit':
+    case 'overloaded':
+      return `${where} is busy or rate-limited right now. Try again in a minute.`;
+    case 'authentication_failed':
+    case 'oauth_org_not_allowed':
+    case 'account_on_hold':
+    case 'verification_required':
+    case 'cloud_credential_error':
+      return `${where} refused the key or token. Renew it on the server: sudo bash /opt/cakeagent/setup.sh secret ${
+        provider === 'openrouter' ? 'anthropic_auth_token' : provider === 'api' ? 'anthropic_api_key' : 'claude_code_oauth_token'}`;
+    case 'model_not_found':
+      return 'The chosen model is not available. Pick another one in /settings.';
+    case 'max_output_tokens':
+      return 'The answer got too long and was cut off. Ask for a shorter answer or split the task.';
+    default:
+      return `The model call failed (${where}). Try again in a minute.`;
+  }
 }
 
 export async function runAgent(
+  params: AgentRunParams,
+  deps: AgentDeps,
+  onText?: (text: string) => Promise<void>,
+): Promise<{ sessionId: string; result: string }> {
+  try {
+    return await runOnce(params, deps, onText);
+  } catch (err) {
+    // The stored session is gone (privilege split turned on: another home;
+    // a restore; a cleaned ~/.claude): start a fresh one instead of failing
+    // every message. Memory is not in the session, so nothing is lost.
+    if (!params.sessionId || !/No conversation found with session ID/.test((err as Error).message)) throw err;
+    log.warn({ context: 'agent', group: params.groupFolder }, 'Stored session not found; starting a new one');
+    return runOnce({ ...params, sessionId: undefined }, deps, onText);
+  }
+}
+
+async function runOnce(
   params: AgentRunParams,
   deps: AgentDeps,
   onText?: (text: string) => Promise<void>,
@@ -76,28 +177,52 @@ export async function runAgent(
   if (deps.allowedTools) externalMcp = {};
   // The in-process server must win if a config tries to shadow it.
   delete externalMcp.cakeagent;
+  // Privilege split: the agent user must not hold the servers' tokens. The
+  // orchestrator starts them as their own user and relays their tools.
+  const mcp = mcpUser();
+  if (agentUser() && mcp && Object.keys(externalMcp).length) externalMcp = relayServers(externalMcp, mcp);
 
   let sessionId = params.sessionId ?? '';
   let result = '';
   let lastStreamedText = '';
   let timedOut = false;
+  let apiError: string | undefined;
 
   const controller = new AbortController();
-  const timeout = setTimeout(() => { timedOut = true; controller.abort(); }, deps.settings.agentTimeoutMs);
+  const started = Date.now();
+  // Check the deadline periodically instead of a single timer, so time spent
+  // waiting on an approval card can be excluded.
+  const timeout = setInterval(() => {
+    const held = deps.heldMs?.() ?? 0;
+    if (Date.now() - started - held > deps.settings.agentTimeoutMs) { timedOut = true; controller.abort(); }
+  }, 1000);
+  const onStop = () => controller.abort();
+  if (deps.signal?.aborted) throw new StoppedError();
+  deps.signal?.addEventListener('abort', onStop, { once: true });
 
+  let lease: RelayLease | null = null;
   try {
+    lease = await leaseRelay();
     for await (const message of query({
-      prompt: params.prompt,
+      prompt: `${nowLine()}\n${params.prompt}`,
       options: {
         cwd: groupPath,
         resume: params.sessionId || undefined,
-        model: deps.settings.model || undefined,
+        model: deps.settings.model ? providerModelId(deps.settings.model, detectProvider()) : undefined,
         thinking: deps.settings.thinkingLevel === 'off'
           ? { type: 'disabled' as const }
           : { type: 'adaptive' as const },
         effort: deps.settings.thinkingLevel === 'off' ? undefined
           : (deps.settings.thinkingLevel as 'low' | 'medium' | 'high'),
         permissionMode: 'acceptEdits',
+        // Only reached for tools that are not pre-allowed: integrations the
+        // owner installed (.mcp.json). Main chat only; the PreToolUse hook has
+        // already asked for approval where needed. Everything else is denied.
+        canUseTool: async (toolName) => {
+          const external = toolName.startsWith('mcp__') && !toolName.startsWith('mcp__cakeagent__');
+          if (external && params.groupFolder === 'main' && !deps.allowedTools) return { behavior: 'allow' as const };
+          return { behavior: 'deny' as const, message: 'This tool is not available here.' };
+        },
         allowedTools: deps.allowedTools ?? (params.groupFolder === 'main'
           ? [
             'Read', 'Write', 'Edit', 'Bash', 'Glob', 'Grep',
@@ -126,17 +251,35 @@ export async function runAgent(
         } as Record<string, any>,
         hooks: deps.hooks,
         abortController: controller,
-        env: childEnv(),
+        env: { ...childEnv(), ...lease?.env },
+        ...(agentUser() ? { spawnClaudeCodeProcess: makeSpawner(agentUser()!) } : {}),
       },
     })) {
       // Explicit casts avoid expensive narrowing on SDKMessage's 20+ type union.
       // Fields are verified against sdk.d.ts: SDKSystemMessage, SDKAssistantMessage, SDKResultSuccess/Error.
       const msg = message as { type: string; subtype?: string; session_id?: string;
         message?: { content?: Array<{ type: string; text?: string }> };
-        result?: string; errors?: string[] };
+        result?: string; errors?: string[];
+        total_cost_usd?: number;
+        modelUsage?: Record<string, { inputTokens?: number; outputTokens?: number; cacheReadInputTokens?: number; cacheCreationInputTokens?: number }>;
+        rate_limit_info?: RateLimitInfo; error?: string };
+
+      if (msg.type === 'rate_limit_event' && msg.rate_limit_info && deps.onRateLimit) {
+        try { deps.onRateLimit(msg.rate_limit_info); } catch (err) {
+          log.warn({ context: 'usage', err: (err as Error).message }, 'Rate-limit handler failed');
+        }
+      }
 
       if (msg.type === 'system' && msg.subtype === 'init') {
         sessionId = msg.session_id ?? sessionId;
+      }
+
+      // A failed API call arrives as an assistant message carrying the raw
+      // error text: never forward that to the chat.
+      if (msg.type === 'assistant' && msg.error) {
+        const raw = (msg.message?.content ?? []).map(b => (b.type === 'text' && b.text) || '').join(' ');
+        apiError = errorKind(msg.error, raw);
+        continue;
       }
 
       if (msg.type === 'assistant' && onText && Array.isArray(msg.message?.content)) {
@@ -152,6 +295,18 @@ export async function runAgent(
       }
 
       if (msg.type === 'result') {
+        if (deps.onResult && typeof msg.total_cost_usd === 'number') {
+          let inputTokens = 0, outputTokens = 0;
+          for (const u of Object.values(msg.modelUsage ?? {})) {
+            inputTokens += (u.inputTokens ?? 0) + (u.cacheReadInputTokens ?? 0) + (u.cacheCreationInputTokens ?? 0);
+            outputTokens += u.outputTokens ?? 0;
+          }
+          try {
+            deps.onResult({ sessionId: msg.session_id ?? sessionId, totalCostUsd: msg.total_cost_usd, inputTokens, outputTokens });
+          } catch (err) {
+            log.warn({ context: 'usage', err: (err as Error).message }, 'Usage handler failed');
+          }
+        }
         if (msg.subtype === 'success') {
           result = msg.result ?? '';
         } else {
@@ -159,17 +314,27 @@ export async function runAgent(
         }
       }
     }
+    if (apiError) throw new Error(apiErrorText(apiError));
   } catch (err) {
     // If streaming/delivery failed (or any consumer error escaped), make sure
     // the SDK subprocess is torn down rather than left running unsupervised.
     controller.abort();
+    if (deps.signal?.aborted) throw new StoppedError();
     if (timedOut) {
       throw new Error(`Agent timed out after ${Math.round(deps.settings.agentTimeoutMs / 1000)}s`);
     }
+    if (apiError) {
+      log.warn({ context: 'agent', kind: apiError, err: (err as Error).message }, 'Model call failed');
+      throw new Error(apiErrorText(apiError), { cause: err });
+    }
     throw err;
   } finally {
-    clearTimeout(timeout);
+    lease?.release();
+    clearInterval(timeout);
+    deps.signal?.removeEventListener('abort', onStop);
   }
+  // The SDK may end quietly after an abort instead of throwing.
+  if (deps.signal?.aborted) throw new StoppedError();
 
   return { sessionId, result };
 }

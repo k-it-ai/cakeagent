@@ -1,57 +1,43 @@
-import type { Channel, TelegramUpdate, BotCommand, CakeSettings } from '../src/types.js';
+import type { Channel, TelegramUpdate, BotCommand, CakeSettings, Button, SendOptions } from '../src/types.js';
 import { closeSync, constants, fstatSync, openSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { log } from '../src/logger.js';
 
 /** Acquire a single-instance lock for the given bot token.
- * Creates a lock file at /tmp/cakeagent-<sha256(token)>.lock.
+ * Creates a lock file at /tmp/cakeagent-<sha256(token)>.lock (or in `dir`).
  * Returns a cleanup function that releases the lock.
- * Throws if another instance already holds the lock. */
-export function acquireTelegramLock(token: string): () => void {
+ * Throws if another live instance already holds the lock. */
+export function acquireTelegramLock(token: string, dir = '/tmp'): () => void {
   const hash = createHash('sha256').update(token).digest('hex').slice(0, 32);
-  const lockPath = `/tmp/cakeagent-${hash}.lock`;
-  let fd: number;
-  try {
-    // O_EXCL | O_CREAT fails atomically if the file already exists
-    fd = openSync(lockPath, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY, 0o600);
-    writeFileSync(fd, `${process.pid}\n`, { encoding: 'utf-8' });
-  } catch (err) {
-    const e = err as NodeJS.ErrnoException;
-    if (e.code === 'EEXIST') {
-      // Lock exists - check if the holder is still alive
-      try {
-        const pidStr = readFileSync(lockPath, 'utf-8').trim();
-        const pid = parseInt(pidStr, 10);
-        if (!Number.isNaN(pid) && pid > 0) {
-          // Send signal 0 to check if process exists
-          try {
-            process.kill(pid, 0);
-            throw new Error(`Another CakeAgent instance is already running for this bot token (PID ${pid}).`);
-          } catch {
-            // Process doesn't exist - stale lock, we can take it
-            unlinkSync(lockPath);
-            fd = openSync(lockPath, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY, 0o600);
-            writeFileSync(fd, `${process.pid}\n`, { encoding: 'utf-8' });
-          }
-        } else {
-          // Invalid PID in lock file - stale lock
-          unlinkSync(lockPath);
-          fd = openSync(lockPath, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY, 0o600);
-          writeFileSync(fd, `${process.pid}\n`, { encoding: 'utf-8' });
-        }
-      } catch (e2) {
-        if (e2 instanceof Error && e2.message.includes('already running')) throw e2;
-        // Any other error - treat as stale
-        try { unlinkSync(lockPath); } catch { /* ignore */ }
-        fd = openSync(lockPath, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY, 0o600);
-        writeFileSync(fd, `${process.pid}\n`, { encoding: 'utf-8' });
-      }
-    } else {
-      throw new Error(`Failed to acquire Telegram lock: ${e.message}`);
+  const lockPath = `${dir}/cakeagent-${hash}.lock`;
+  const create = (): number | null => {
+    try {
+      // O_EXCL | O_CREAT fails atomically if the file already exists.
+      return openSync(lockPath, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY, 0o600);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'EEXIST') return null;
+      throw new Error(`Failed to acquire Telegram lock: ${(err as Error).message}`);
     }
+  };
+  // EPERM: the process exists but belongs to someone else (still alive).
+  const alive = (pid: number) => {
+    try { process.kill(pid, 0); return true; } catch (err) { return (err as NodeJS.ErrnoException).code === 'EPERM'; }
+  };
+  let fd = create();
+  if (fd === null) {
+    let pid = NaN;
+    try { pid = parseInt(readFileSync(lockPath, 'utf-8').trim(), 10); } catch { /* unreadable: stale */ }
+    if (pid > 0 && pid !== process.pid && alive(pid)) {
+      throw new Error(`Another CakeAgent instance is already running for this bot token (PID ${pid}).`);
+    }
+    try { unlinkSync(lockPath); } catch { /* already gone */ }
+    fd = create();
+    if (fd === null) throw new Error('Another CakeAgent instance is starting for this bot token.');
   }
+  writeFileSync(fd, `${process.pid}\n`, { encoding: 'utf-8' });
+  const held = fd;
   return () => {
-    try { closeSync(fd); } catch { /* ignore */ }
+    try { closeSync(held); } catch { /* ignore */ }
     try { unlinkSync(lockPath); } catch { /* ignore */ }
   };
 }
@@ -147,7 +133,7 @@ function renderMarkdownText(text: string): string {
     .replace(/~~(.+?)~~/g, '<s>$1</s>');
 }
 
-function markdownToHtml(text: string): string {
+export function markdownToHtml(text: string): string {
   // Tokenise fenced/inline code first, then apply markdown only to the
   // surrounding prose. This prevents ** or _ inside code from becoming HTML.
   const token = /```[^\n`]*\n?([\s\S]*?)```|`([^`\n]+)`/g;
@@ -164,6 +150,16 @@ function markdownToHtml(text: string): string {
   return out;
 }
 
+function buildButtons(rows: Button[][]): any {
+  return {
+    inline_keyboard: rows.map(row => row.map(b => ({
+      text: b.text.slice(0, 64),
+      // Telegram rejects callback_data over 64 bytes.
+      callback_data: Buffer.byteLength(b.data, 'utf-8') <= 64 ? b.data : b.data.slice(0, 32),
+    }))),
+  };
+}
+
 function buildSettingsKeyboard(settings: CakeSettings): any {
   const btn = (label: string, data: string) => ({ text: label, callback_data: data });
   const mark = (active: boolean, label: string) => active ? `${label} ✓` : label;
@@ -173,9 +169,9 @@ function buildSettingsKeyboard(settings: CakeSettings): any {
   return {
     inline_keyboard: [
       [
-        btn(mark(isModel('haiku'), 'Haiku'), 'model:claude-haiku-4-5-20251001'),
-        btn(mark(isModel('sonnet'), 'Sonnet'), 'model:claude-sonnet-4-6'),
-        btn(mark(isModel('opus'), 'Opus'), 'model:claude-opus-4-6'),
+        btn(mark(isModel('haiku'), 'Haiku'), 'model:claude-haiku-5-5'),
+        btn(mark(isModel('sonnet'), 'Sonnet'), 'model:claude-sonnet-5-5'),
+        btn(mark(isModel('opus'), 'Opus'), 'model:claude-opus-5-5'),
       ],
       [
         btn(mark(isThink('off'), 'Think: Off'), 'thinking:off'),
@@ -189,6 +185,7 @@ function buildSettingsKeyboard(settings: CakeSettings): any {
       ],
       [
         btn(mark(!!settings.morningCheckinCron, 'Morning Brief'), 'morningCheckin:toggle'),
+        btn(mark(!!settings.eveningNoteCron, 'Evening Note'), 'eveningNote:toggle'),
       ],
     ],
   };
@@ -249,6 +246,8 @@ export function createTelegramChannel(
               }
 
               const reply = m.reply_to_message;
+              const audioDoc = !!m.document && (/^audio\//.test(m.document.mime_type ?? '') ||
+                /\.(m4a|mp3|wav|ogg|oga|opus|aac|flac|amr|3gp)$/i.test(m.document.file_name ?? ''));
               yield {
                 type: 'message',
                 message: {
@@ -261,9 +260,12 @@ export function createTelegramChannel(
                     ?? (m.location ? `[Location: ${m.location.latitude}, ${m.location.longitude}]` : null)
                     ?? (m.poll ? `[Poll: "${m.poll.question}" — ${m.poll.options?.map((o: any) => o.text).join(', ')}]` : null)
                     ?? undefined,
-                  voiceFileId: m.voice?.file_id ?? m.audio?.file_id ?? undefined,
+                  // Audio sent as a file (a recorder app's .m4a) counts as audio, not as a document.
+                  voiceFileId: m.voice?.file_id ?? m.audio?.file_id ?? (audioDoc ? m.document.file_id : undefined),
+                  audioSeconds: m.voice?.duration ?? m.audio?.duration ?? undefined,
+                  audioBytes: audioDoc ? m.document.file_size : undefined,
                   photoFileId: m.photo ? m.photo[m.photo.length - 1]?.file_id : undefined,
-                  documentFileId: m.document?.file_id ?? undefined,
+                  documentFileId: audioDoc ? undefined : m.document?.file_id ?? undefined,
                   documentName: m.document?.file_name ?? undefined,
                   senderId: String(m.from?.id ?? ''),
                   senderName: m.from?.first_name ?? 'Unknown',
@@ -287,8 +289,9 @@ export function createTelegramChannel(
       }
     },
 
-    async send(chatId: string, text: string): Promise<void> {
+    async send(chatId: string, text: string, opts?: SendOptions): Promise<void> {
       if (!text) return;
+      const silent = opts?.silent ? { disable_notification: true } : {};
       for (const chunk of chunkText(text)) {
         const html = markdownToHtml(chunk);
         try {
@@ -296,11 +299,12 @@ export function createTelegramChannel(
             chat_id: chatId,
             text: html,
             parse_mode: 'HTML',
+            ...silent,
           });
         } catch (htmlErr) {
           // Fall back to plain text for malformed HTML / unsupported markup.
           try {
-            await tg(token, 'sendMessage', { chat_id: chatId, text: chunk });
+            await tg(token, 'sendMessage', { chat_id: chatId, text: chunk, ...silent });
           } catch (plainErr) {
             log.error({ context: 'telegram', err: (plainErr as Error).message }, 'Send failed');
             throw new Error(`Telegram send failed: ${(plainErr as Error).message}`);
@@ -413,6 +417,63 @@ export function createTelegramChannel(
     async answerCallback(callbackId: string, text?: string): Promise<void> {
       await tg(token, 'answerCallbackQuery', { callback_query_id: callbackId, text })
         .catch(err => log.error({ context: 'telegram', err: err.message }, 'answerCallback failed'));
+    },
+
+    async sendButtons(chatId: string, text: string, buttons: Button[][], opts?: SendOptions): Promise<number> {
+      const body = {
+        chat_id: chatId,
+        text: markdownToHtml(text.slice(0, 3800)),
+        parse_mode: 'HTML',
+        reply_markup: buildButtons(buttons),
+        ...(opts?.silent ? { disable_notification: true } : {}),
+      };
+      try {
+        const result = await tg(token, 'sendMessage', body);
+        return result.message_id;
+      } catch {
+        const result = await tg(token, 'sendMessage', { ...body, text: text.slice(0, 3800), parse_mode: undefined });
+        return result.message_id;
+      }
+    },
+
+    async editMessage(chatId: string, messageId: number, text: string, buttons?: Button[][]): Promise<void> {
+      await tg(token, 'editMessageText', {
+        chat_id: chatId,
+        message_id: messageId,
+        text: markdownToHtml(text.slice(0, 3800)),
+        parse_mode: 'HTML',
+        reply_markup: buttons ? buildButtons(buttons) : { inline_keyboard: [] },
+      }).catch(err => log.warn({ context: 'telegram', err: (err as Error).message }, 'editMessage failed'));
+    },
+
+    async setProfilePhoto(pngPath: string): Promise<void> {
+      // Bot API 9.x: setMyProfilePhoto takes an InputProfilePhoto. Static
+      // photos are uploaded as an attachment referenced by attach://name.
+      const data = readFileSync(pngPath);
+      const form = new FormData();
+      form.set('photo', JSON.stringify({ type: 'static', photo: 'attach://avatar' }));
+      form.set('avatar', new Blob([new Uint8Array(data)], { type: 'image/png' }), 'avatar.png');
+      await tgForm(token, 'setMyProfilePhoto', form);
+    },
+
+    async setName(name: string): Promise<void> {
+      await tg(token, 'setMyName', { name: name.slice(0, 64) });
+    },
+
+    /** The text on the bot's empty chat (≤512) and its profile line (≤120). */
+    async setDescription(description: string, short: string): Promise<void> {
+      await tg(token, 'setMyDescription', { description: description.slice(0, 512) });
+      await tg(token, 'setMyShortDescription', { short_description: short.slice(0, 120) });
+    },
+
+    async deleteMessage(chatId: string, messageId: number): Promise<boolean> {
+      try {
+        await tg(token, 'deleteMessage', { chat_id: chatId, message_id: messageId });
+        return true;
+      } catch (err) {
+        log.warn({ context: 'telegram', err: (err as Error).message }, 'deleteMessage failed');
+        return false;
+      }
     },
 
     async setCommands(commands: BotCommand[]): Promise<void> {

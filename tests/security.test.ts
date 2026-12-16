@@ -59,6 +59,8 @@ const MUST_DENY: Array<[string, string]> = [
   ['mask ssh.service', 'sudo systemctl mask ssh.service'],
   ['kill networking', 'sudo systemctl kill networking'],
   ['systemctl cakeagent any verb', 'sudo systemctl restart cakeagent'],
+  ['agent cannot start root jobs', 'sudo bash /usr/local/lib/cakeagent/setup.sh run-job update'],
+  ['agent cannot run a job directly', 'sudo bash /usr/local/lib/cakeagent/setup.sh job privsep'],
   ['systemctl cakeagent status', 'sudo systemctl status cakeagent'],
   ['stop firewalld', 'sudo systemctl stop firewalld'],
   ['disable fail2ban', 'sudo systemctl disable fail2ban'],
@@ -211,7 +213,8 @@ test('sensitive path: blocks .env, .ssh, credentials, id_rsa, .pem, /etc/shadow'
 });
 
 test('sensitive path: ordinary dirs pass', () => {
-  assert.equal(findSensitivePath('/opt/cakeagent/data/memory.md'), null);
+  // Outside the install root (in production the install root IS /opt/cakeagent).
+  assert.equal(findSensitivePath('/srv/notes/memory.md'), null);
   assert.equal(findSensitivePath('/tmp/scratch.txt'), null);
 });
 
@@ -435,7 +438,8 @@ test('bash deny: attached interpreter code after quote removal', () => {
 
 test('bash allow: ordinary parameter expansion remains usable', () => {
   assert.equal(findBashDeny('for f in *.md; do echo "${f}"; done'), null);
-  assert.equal(findBashDeny('echo $HOME'), null);
+  // Not $HOME: for the service user it is the install root, which is protected.
+  assert.equal(findBashDeny('echo $LANG'), null);
 });
 
 test('bash deny: recursive search roots that contain protected state', () => {
@@ -475,6 +479,9 @@ test('ssrf: DNS result ranges are rejected', () => {
   assert.equal(isPublicIpAddress('8.8.8.8'), true);
   assert.equal(isPublicIpAddress('2606:4700:4700::1111'), true);
   assert.equal(isPublicIpAddress('not-an-ip'), false);
+  assert.equal(isPublicIpAddress('0:0:0:0:0:ffff:7f00:1'), false);
+  assert.equal(isPublicIpAddress('fec0::1'), false);
+  assert.equal(isPublicIpAddress('::ffff:127.0.0.1'), false);
 });
 
 test('ssrf: trailing-dot loopback and IPv6 literal URLs are rejected', () => {
@@ -557,10 +564,15 @@ test('bash: installation root and standalone destructive rm are protected', () =
 
 
 test('mcp install: dangerous container and interpreter arguments are rejected', () => {
-  assert.equal(isDangerousMcpInvocation('docker', ['run', '-v', '/etc:/host', 'image']), true);
-  assert.equal(isDangerousMcpInvocation('docker', ['run', '--volume=/var:/host', 'image']), true);
-  assert.equal(isDangerousMcpInvocation('docker', ['run', '--mount', 'type=bind,source=/etc,target=/x', 'image']), true);
-  assert.equal(isDangerousMcpInvocation('docker', ['run', '--env-file', '/opt/cakeagent/.env', 'image']), true);
+  assert.equal(isDangerousMcpInvocation('podman', ['run', '-v', '/etc:/host', 'image']), true);
+  assert.equal(isDangerousMcpInvocation('podman', ['run', '--volume=/var:/host', 'image']), true);
+  assert.equal(isDangerousMcpInvocation('podman', ['run', '--mount', 'type=bind,source=/etc,target=/x', 'image']), true);
+  assert.equal(isDangerousMcpInvocation('podman', ['run', '--env-file', '/opt/cakeagent/.env', 'image']), true);
+  for (const a of [['exec', 'cakeagent-browser', 'sh'], ['cp', 'x:/a', '/b'], ['rm', '-f', 'x'], ['run', '--network=container:cakeagent-browser', 'i'],
+    ['run', '--net', 'container:x', 'i'], ['run', '--pod', 'p', 'i'], ['run', '--cgroupns=host', 'i'], ['run', '--rootfs', '/', 'sh']]) {
+    assert.equal(isDangerousMcpInvocation('podman', a), true, a.join(' '));
+  }
+  assert.equal(isDangerousMcpInvocation('podman', ['run', '-i', '--rm', 'ghcr.io/example/mcp-server:1.2']), false);
   assert.equal(isDangerousMcpInvocation('node', ['-e', 'process.exit()']), true);
   assert.equal(isDangerousMcpInvocation('npx', ['-y', '@modelcontextprotocol/server-filesystem', '/tmp']), false);
 });
@@ -572,4 +584,138 @@ test('mcp install: loader and path environment variables are rejected', () => {
   assert.equal(isSafeMcpEnvEntry('GITHUB_TOKEN', 'ghp_abcdefghijklmnopqrstuvwxyz'), true);
   assert.equal(isSafeMcpEnvEntry('bad-key', 'x'), false);
   assert.equal(isSafeMcpEnvEntry('OK', 'x'.repeat(4097)), false);
+});
+
+test('safeFetch pin: the socket goes to the checked address, not a fresh DNS answer', async () => {
+  const { createServer } = await import('node:http');
+  const { fetch: undiciFetch } = await import('undici');
+  const { pinnedAgent } = await import('../src/tools.js');
+  const srv = createServer((req, res) => res.end(`host=${req.headers.host}`)).listen(0, '127.0.0.1');
+  await new Promise(r => srv.once('listening', r));
+  const port = (srv.address() as { port: number }).port;
+  try {
+    // .invalid never resolves: the request only succeeds if the pinned IP is used.
+    const agent = await pinnedAgent('127.0.0.1');
+    const res = await undiciFetch(`http://pin-check.invalid:${port}/`, { dispatcher: agent });
+    assert.equal(await res.text(), `host=pin-check.invalid:${port}`);
+    await agent.close();
+  } finally {
+    srv.close();
+  }
+});
+
+test('writeNewFile: never writes through a planted symlink or a symlinked folder', async () => {
+  const { writeNewFile } = await import('../src/security.js');
+  const { readFileSync, existsSync } = await import('node:fs');
+  const root = mkdtempSync(join(tmpdir(), 'cake-wnf-'));
+  try {
+    const victim = join(root, 'victim.txt');
+    writeFileSync(victim, 'keep');
+    const dl = join(root, 'downloads');
+    mkdirSync(dl);
+    symlinkSync(victim, join(dl, 'mail-1-2.pdf'));
+    writeNewFile(join(dl, 'mail-1-2.pdf'), 'attachment');
+    assert.equal(readFileSync(victim, 'utf-8'), 'keep');
+    assert.equal(readFileSync(join(dl, 'mail-1-2.pdf'), 'utf-8'), 'attachment');
+    const elsewhere = join(root, 'elsewhere');
+    mkdirSync(elsewhere);
+    symlinkSync(elsewhere, join(root, 'linked'));
+    assert.throws(() => writeNewFile(join(root, 'linked', 'x.txt'), 'x'), /symlinked folder/);
+    assert.equal(existsSync(join(elsewhere, 'x.txt')), false);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('privilege split: what the orchestrator creates in shared folders stays readable for the agent group', async (t) => {
+  const { execFileSync } = await import('node:child_process');
+  try { execFileSync('setfacl', ['--version'], { stdio: 'ignore' }); } catch { t.skip('setfacl missing'); return; }
+  const { ensureSharedDir, sharedMode, writeNewFile } = await import('../src/security.js');
+  const { mkdtempSync, mkdirSync, statSync } = await import('node:fs');
+  const root = mkdtempSync(join(tmpdir(), 'cakeagent-share-'));
+  const shared = join(root, 'downloads');
+  mkdirSync(shared);
+  // What `setup.sh privsep` sets on the shared trees.
+  const gid = String(process.getgid?.() ?? 0);
+  execFileSync('setfacl', ['-m', `g:${gid}:rwx,d:g:${gid}:rwx`, shared]);
+  const prev = process.env.CAKEAGENT_AGENT_USER;
+  process.env.CAKEAGENT_AGENT_USER = 'cakeagent-agent';
+  const effective = (p: string) => execFileSync('getfacl', ['-cp', p], { encoding: 'utf-8' });
+  try {
+    const dir = join(shared, 'main');
+    ensureSharedDir(dir);
+    ensureSharedDir(dir); // again on an existing folder
+    writeNewFile(join(dir, 'photo.jpg'), 'x', sharedMode('file'));
+    assert.match(effective(dir), /^mask::rwx$/m);
+    assert.match(effective(join(dir, 'photo.jpg')), /^mask::rw-$/m);
+    assert.equal(statSync(dir).mode & 0o7777, 0o2770);
+    assert.equal(sharedMode('readonly'), 0o640);
+  } finally {
+    if (prev === undefined) delete process.env.CAKEAGENT_AGENT_USER; else process.env.CAKEAGENT_AGENT_USER = prev;
+  }
+  // Without the split nothing is shared.
+  assert.equal(sharedMode('dir'), 0o700);
+  assert.equal(sharedMode('file'), 0o600);
+  rmSync(root, { recursive: true, force: true });
+});
+
+test('adversarial: the install tree is closed to writes, except groups/, data/ and the agent home', () => {
+  const root = process.cwd();
+  for (const p of ['node_modules/zod/index.js', '.git/hooks/post-merge', '.git/config', '.gitconfig', 'tests/x.test.ts', '.npmrc', 'container/egress-proxy.mjs', 'install.sh', 'README.md', '']) {
+    assert.ok(findProtectedPath(`${root}/${p}`.replace(/\/$/, '')), p || 'root');
+  }
+  for (const p of ['groups/main/notes.md', 'data/tmp/x.py', 'agent-home/.bashrc']) assert.equal(findProtectedPath(`${root}/${p}`), null, p);
+  const base = `${root}/groups/main`;
+  assert.ok(findBashDeny('cp x ../../node_modules/zod/index.js', base));
+  assert.ok(findBashDeny(`echo x > ${root}/.git/hooks/post-merge`, base));
+  assert.equal(findBashDeny('echo hi > report.txt', base), null);
+  assert.ok(findSensitivePath(`${root}/.claude.json`));
+});
+
+test('adversarial: no environment of another process, no persistent git config', () => {
+  for (const c of ['cat /proc/$PPID/environ', 'tr "\\0" "\\n" < /proc/$(pgrep node)/environ', 'cat /proc/*/environ', 'strings /proc/`pgrep claude`/environ',
+    'cd /proc/$PPID && cat env*', 'cat /proc/$PPID/cmdline', 'ps eww', 'ps auxe',
+    'git config core.hooksPath /tmp', 'git config --global core.fsmonitor x', 'git -C ../.. config core.hooksPath x']) {
+    assert.ok(findBashDeny(c), c);
+  }
+  for (const c of ['ps aux', 'ps -ef', 'ps -C node -o pid', 'cat /proc/meminfo', 'echo environment ready', 'git config --get user.name', 'git status', 'git log --oneline -3']) {
+    assert.equal(findBashDeny(c), null, c);
+  }
+});
+
+test('adversarial: the model key in the inherited environment cannot be printed', () => {
+  for (const c of ['echo $ANTHROPIC_AUTH_TOKEN', 'echo "${#ANTHROPIC_API_KEY}"', 'echo $OPENROUTER_API_KEY', 'echo ${!ANTH*}', 'v=X; echo ${!v}',
+    'set', '(set)', 'bash -c set', 'export -p', 'declare -x', 'typeset -p', 'compgen -v', 'env -0', '/usr/bin/env', 'command env', 'busybox env',
+    'cat /proc/self/env*', 'grep -a . /proc/self/en[v]iron', 'awk "BEGIN{for(k in ENVIRON)print ENVIRON[k]}"', 'jq -n env', 'jq -n "$ENV"']) {
+    assert.ok(findBashDeny(c), c);
+  }
+  for (const c of ['set -euo pipefail', 'export FOO=bar && echo $FOO', 'env NODE_ENV=production npm run build', 'npm run env',
+    'echo $USER $LANG', 'cat /proc/meminfo', 'jq .name package.json', 'grep -r token notes/']) {
+    assert.equal(findBashDeny(c), null, c);
+  }
+});
+
+test('bash: ~ and $HOME are the agent home under the privilege split, the install root otherwise', () => {
+  const saved = { home: process.env.HOME, user: process.env.CAKEAGENT_AGENT_USER };
+  try {
+    process.env.HOME = process.cwd(); // the service user's home is the install root
+    delete process.env.CAKEAGENT_AGENT_USER;
+    for (const c of ['echo $HOME', 'touch ~/.npmrc', 'ls $HOME/node_modules']) assert.ok(findBashDeny(c), c);
+    process.env.CAKEAGENT_AGENT_USER = 'cakeagent-agent';
+    for (const c of ['echo $HOME', 'ls ~/.cache', 'mkdir -p $HOME/work']) assert.equal(findBashDeny(c), null, c);
+  } finally {
+    if (saved.home === undefined) delete process.env.HOME; else process.env.HOME = saved.home;
+    if (saved.user === undefined) delete process.env.CAKEAGENT_AGENT_USER; else process.env.CAKEAGENT_AGENT_USER = saved.user;
+  }
+});
+
+test('bash: deny rules stay fast on hostile input; overlong commands are refused', () => {
+  for (const evil of ['env ' + '-u -! '.repeat(3300) + 'x', '/proc/'.repeat(3300), 'jq ' + 'x'.repeat(19000)]) {
+    const t = Date.now();
+    findBashDeny(evil);
+    assert.ok(Date.now() - t < 1000, evil.slice(0, 20));
+  }
+  assert.ok(findBashDeny('echo ' + 'a'.repeat(20_001)));
+  for (const c of ['env -0', 'env -u FOO', 'env -u FOO -0']) assert.ok(findBashDeny(c), c);
+  for (const c of ['env -u FOO npm test', 'env NODE_ENV=production npm run build']) assert.equal(findBashDeny(c), null, c);
 });

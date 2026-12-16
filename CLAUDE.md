@@ -1,7 +1,7 @@
 # CakeAgent
 
 ## Purpose
-Minimal, secure personal AI assistant built on the Claude Agent SDK. Connects to Telegram, runs agents via `query()`, manages integrations via MCP + skills.sh, supports voice.
+Minimal, secure personal AI assistant built on the Claude Agent SDK. Connects to Telegram, runs agents via `query()`, manages integrations via MCP + skills.sh, supports voice. Optional: mail/calendar/files, receipts, phone calls (Vapi), isolated browser, encrypted backup.
 
 ## Tech Stack
 - **Runtime**: Node.js 22+ (ESM)
@@ -9,24 +9,59 @@ Minimal, secure personal AI assistant built on the Claude Agent SDK. Connects to
 - **Storage**: `better-sqlite3` (SQLite with WAL mode)
 - **Validation**: `zod` (v4, peer dep of Agent SDK)
 - **Telegram**: Raw `fetch()` — no framework, 0 deps
-- **Voice (optional)**: `edge-tts` for TTS, local `whisper-cli` for STT — no API keys
+- **Mail/Calendar**: `imapflow` (IMAP IDLE), `nodemailer` (SMTP + MailComposer), `tsdav` (CalDAV)
+- **External CLIs (optional)**: `rclone` (cloud files), `restic` (backup), `podman` + agent-browser (browser), `rsvg-convert` (avatar)
+- **Voice (optional)**: `edge-tts` for TTS (bot's venv), local `whisper-cli` for STT — built by the `voice` root job from a pinned whisper.cpp commit into root-owned `/opt/cakeagent-whisper`, model sha256-checked — no API keys
 - **Security**: `src/security.ts` (URL/IP validation), `src/scheduler.ts` (schedule advancement)
 
 ## Directory Layout
 ```
+src/watchdog.ts     — Hang detection: worker thread kills the process if the main loop stalls 60s
 src/index.ts        — Orchestrator: poll loop, routing, debounce, cron scheduler, memory extraction, .env loading, system tasks, shutdown
 src/agent.ts        — Agent SDK wrapper: query(), session resume, streaming
-src/tools.ts        — In-process MCP server: 23 tools (schedule/skills/MCP/memory/search/audit/web_fetch)
+src/tools.ts        — In-process MCP server: core tools (schedule/skills/MCP/memory/search/audit/web_fetch) + feature tools via extraTools
 src/cron.ts         — 5-field cron parser + @nicknames + cronToHuman()
-src/hooks.ts        — Security hooks: 9 PreToolUse matcher groups + SubagentStart + PreCompact; Bash disabled in groups
+src/hooks.ts        — Security hooks: 8 PreToolUse matcher groups + PostToolUse (taint) + SubagentStart + PreCompact; Bash disabled in groups
 src/store.ts        — SQLite CRUD (messages, schedules, groups, sessions, audit, skills); monotonic message_seq
-src/voice.ts        — STT (whisper-cli) + TTS (edge-tts); temp files O_NOFOLLOW
+src/voice.ts        — STT (whisper-cli) + TTS (edge-tts); temp files in a private 0700 folder per job
 src/types.ts        — Shared types + validation constants
 src/security.ts     — URL/IP validation, canonicalPath, safeFetch helpers
 src/scheduler.ts    — Extracted advanceScheduledTask for recurring/interval/cron
+src/provider.ts     — Auth provider detection (subscription / API key / OpenRouter), model ids, child env
+src/keyrelay.ts     — Loopback model-key relay: per-run token for Claude Code, real key added in the orchestrator
+src/usage.ts        — Usage log, rate-limit windows, 80% warn / 90% pause, /usage report, lanes type
+src/approvals.ts    — Telegram approval cards (ap:<id>:y|n), 10-min timeout, ask_owner tool
+src/policy.ts       — Taint sources, Bash/MCP approval rules
+src/memory.ts       — Memory v2: index + topic files in data/memory/
+src/vault.ts        — AES-256-GCM vault (key via systemd credential), address validation
+src/connectors/     — mail.ts (IMAP/SMTP), calendar.ts (CalDAV), drive.ts (rclone), tools.ts (agent tools), setup.ts (connect_mail/connect_calendar: presets, login test), drivesetup.ts (connect_drive: rclone non-interactive config, OAuth paste-back, iCloud 2FA)
+src/receipts.ts     — Receipt archive, duplicate check, CSV export, fileChecked
+src/scan.ts         — Document scan: pdftotext text layer, fast→strong model escalation, field sanitising
+src/secrets.ts      — Keys + website logins in the vault; Telegram capture mode (message deleted, never stored); scrubSecrets
+src/watchers.ts     — Mail IDLE watcher, importance (rules → signals → tool-less triage), feedback, calendar reminders
+src/calls.ts        — Vapi outbound calls: validation, assistant config, polling, place_call/list_calls, calls_setup (SIP/Twilio import, test call)
+src/browser.ts      — agent-browser in rootless Podman; container/browser.Containerfile
+src/persona.ts      — SVG avatar check + render, set_persona
+src/backup.ts       — Nightly restic backup, monthly test read (check --read-data-subset=N/12), /backup
+src/restore.ts      — setup_backup / restore_backup tools; restore into data/.restore, vault re-encryption, swap, restart
+src/jobs.ts         — Root jobs (cakeagent-job@<name>: update, browser, privsep, cloudtools, voice): server_job tool, status polling, onJobDone follow-ups
+src/update.ts       — Safe update: signed tags (optional), tests, rollback, health marker
+src/privsep.ts      — Opt-in: spawn Claude Code as cakeagent-agent via sudo
+src/mcpproxy.ts     — Under privsep: external MCP servers run as cakeagent-mcp (sudo), relayed in-process (McpServer per run, pooled clients)
+src/rules.ts        — Approval rules (allow/ask/block per MCP tool or integration), never-allow list, /rules, set_rule
+src/tasks.ts        — Tasks (todo/waiting/promised), /tasks buttons (tk:), offer_ideas (id:)
+src/routines.ts     — Mail routines: verified sender (Authentication-Results), daily cap, one-shot tainted task
+src/money.ts        — find_subscriptions (recurring receipts), price_watch (constrained daily task, [QUIET])
+src/activity.ts     — /memory (mm:) and /activity
+src/documents.ts    — documents_guide: tested recipes; Python in /opt/cakeagent-docs
+src/drafts.ts       — Draft cards (dr:) and invite cards (iv:, iMIP); the tap is the approval
+container/egress-proxy.mjs — Browser egress filter (public addresses only), runs inside the browser container
 channels/telegram.ts — Raw fetch Telegram adapter (retry, HTML, chunking)
 groups/main/CLAUDE.md — Agent identity + rules (not this file)
 data/skills/        — Installed skill content (.md) + index.json
+data/memory/        — Memory topic files
+data/receipts/      — Receipt archive (YYYY/MM)
+data/rclone/        — rclone config (orchestrator only)
 ```
 
 ## Build / Run / Test
@@ -38,6 +73,7 @@ npm start            # Production (node dist/)
 npx tsc --noEmit     # Type-check only
 npm test             # Run test suite (tsx)
 ```
+`tests/real-*.test.ts` run against real tools (restic/rclone, Radicale, dovecot + aiosmtpd, whisper.cpp, ffmpeg, pdftotext, the document libraries) and boot the orchestrator against a fake Telegram API; each skips itself when its tool is missing. The browser container test is opt-in (`BROWSER_TEST=1`, built image): it uses the production container name. Point them at a venv/binary with `DOCS_PYTHON_TEST`, `RADICALE_PYTHON_TEST`, `SMTP_PYTHON_TEST`, `WHISPER_CLI_TEST`, `WHISPER_MODEL_TEST`.
 
 ## Key Conventions
 - ESM only (`"type": "module"`) — use `.js` extensions in imports
@@ -46,31 +82,35 @@ npm test             # Run test suite (tsx)
 - Two integration paths: MCP servers (runtime tools) and skills.sh (CLI-based, knowledge-driven)
 - Skills stored in `data/skills/`, loaded into prompt as `[SKILLS]` block (lazy summaries, `read_skill` on demand)
 - `acceptEdits` permission mode — never `bypassPermissions`
-- CLAUDE.md in `groups/*/` is read-only for the agent — memory goes to `data/memory.md`
+- CLAUDE.md in `groups/*/` is read-only for the agent — memory goes to `data/memory/<topic>.md`
 - Group chats do not have Bash or Agent subagent access (hooks + SDK allowlist)
-- Sequential processing — one agent invocation at a time
+- Two lanes: `chat` and `background` (one run each at a time); `/stop` aborts all runs, `/pause` holds background work
 - Settings hot-reloaded from `data/settings.json` per invocation
 - Cron scheduling via `src/cron.ts` — 5-field cron expressions
-- System tasks (morning check-in, dream) created on first boot via `ensureSystemTasks()` in index.ts; prompts updated on code change
+- System tasks (morning check-in, evening note, dream) created on first boot via `ensureSystemTasks()` in index.ts; prompts updated on code change
 - Auto memory extraction runs every N conversations — silent background agent call (memory tools only)
 - Missed scheduled tasks recovered on startup (one-shot fire, recurring advance); invalid cron pauses
-- Task queue prevents dropped tasks when agent is busy
+- Task queue prevents dropped tasks when a lane is busy
+- Feature tools (mail, receipts, calls, browser, …) are registered only when configured in `.env`
+- Nightly backup (restic) and safe update (tests + rollback + health marker) run in the orchestrator, never in the agent
+- Chat setup: settings from the chat go to KV `config:<ENV>` (plain values) and the vault `secret.<name>` (passwords); `configValue()` reads .env first, then KV, then vault
 
 ## Security
 - Dedicated `cakeagent` system user with nologin shell
-- systemd: `ProtectSystem=strict`, `ProtectHome=true`, `PrivateTmp=true`, `ProtectKernelTunables`, `ProtectKernelModules`, `ProtectControlGroups`, `ProtectClock`, `ProtectHostname`, `ProtectProc=invisible`, `LockPersonality`, `RestrictRealtime`, `RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK`, `CapabilityBoundingSet=0`
-- **Watchdog**: `Type=notify` with `WatchdogSec=60` — agent sends `READY=1` at startup and `WATCHDOG=1` every 30s via `sd_notify`; systemd restarts if ping missed
+- systemd: `ProtectSystem=strict`, `ProtectHome=true`, `PrivateTmp=true`, `ProtectKernelTunables`, `ProtectKernelModules`, `ProtectControlGroups`, `ProtectClock`, `ProtectHostname`, `ProtectProc=invisible`, `LockPersonality`, `RestrictRealtime`, `RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK`, `PrivateDevices`, `UMask=0077` (no `NoNewPrivileges`/capability bounding: the scoped sudo helper needs setuid)
+- **Watchdog**: `src/watchdog.ts` — a worker thread kills the process when the main event loop stalls for 60s; `Restart=always` restarts it (`Type=exec`; Node cannot write to systemd's notify socket without a native module)
 - **Structured logging**: JSON lines to stdout/stderr via `src/logger.ts` (`log.info/warn/error({fields}, 'message')`); set `LOG_LEVEL=debug|info|warn|error` (default: info); secrets auto-redacted
 - **Design tradeoff**: `ReadWritePaths=/opt/cakeagent /usr /var /etc` is broad (defeats `ProtectSystem=strict` partially) to allow `install-config` to write systemd/nginx/etc configs. Narrowing would break the helper's purpose. Documented residual risk: a compromised main agent could write to any of these trees via `sudo install-config`. Mitigated by: helper validates target paths, rejects critical files, and sources restricted to `data/tmp/`.
-- Sudoers whitelist: `apt-get`, `apt`, `dpkg`, `systemctl`, `nft`, `iptables`, `ip6tables`, `ufw`, `firewall-cmd`, `fail2ban-client`, `netfilter-persistent`, and helper subcommands `install-config`, `remove-config`, `certbot`, `harden-sshd`
+- Sudoers whitelist (for `cakeagent` and, with privsep, `cakeagent-agent`): `apt-get`, `apt`, `systemctl`, `nft`, `iptables`, `ip6tables`, `ufw`, `firewall-cmd`, `fail2ban-client`, `netfilter-persistent`, and helper subcommands `install-config`, `remove-config`, `certbot`, `harden-sshd`
 - `setup.sh install-config <path>` writes validated config files to allowlisted `/etc/` prefixes (nginx, apache2, caddy, systemd units/timers/sockets, sysctl.d, apt sources/prefs/keyrings, prometheus, grafana, alertmanager, logrotate, fail2ban, ufw apps, nftables, certbot cli.ini, letsencrypt hooks). Critical files (sudoers, shadow, ssh, pam.d, cron.d, ld.so.preload, hosts, resolv.conf, fstab, cakeagent.service, sysctl.conf) hard-denied in helper *and* Bash/Write hooks. Sources restricted to `data/tmp/` or private `/tmp/` (no settings/memory/db leaks). Resolved target revalidated after parent mkdir to catch symlinked-parent swaps.
 - `setup.sh certbot <args>` — wraps certbot, strips hook flags (`--pre-hook`, `--deploy-hook`, etc.) and path-redirection flags (`--config`, `--config-dir`, `--work-dir`, `--logs-dir`, `--cert-path`, `--key-path`, `--nginx-*`, `--apache-*`) that would allow RCE-as-root via sudoers. Renewal hooks go to `/etc/letsencrypt/renewal-hooks/{pre,deploy,post}/` via install-config instead.
 - `setup.sh harden-sshd` — installs fixed known-safe `/etc/ssh/sshd_config.d/99-cakeagent-hardening.conf` (no user input — prevents foot-gun directives), validates via `sshd -t`, reverts on failure, reloads sshd. Arbitrary sshd_config writes never allowed. **Checks for existing `authorized_keys` before disabling password auth to prevent lockout.**
 - Podman (rootless) is the container runtime, not Docker — the agent never joins the `docker` group (root-equivalent) and never runs a privileged daemon.
 - `systemctl reload ssh` allowed — ssh.service ExecReload runs `sshd -t` before HUP. `stop`/`restart`/`disable`/`enable`/`mask` on ssh/sshd/networking blocked. `systemctl * ssh.socket` also blocked.
-- 9 PreToolUse matcher groups + SubagentStart + PreCompact:
+- 8 PreToolUse matcher groups + PostToolUse (taint) + SubagentStart + PreCompact:
   - Global allowlist for constrained runs (memory extraction, system tasks)
-  - Bash: main chat only; groups get **no Bash at all** (hooks + SDK allowlist). Main: ~125 deny patterns covering shell injection, sensitive reads, destructive writes, systemctl/networking abuse, firewall tampering, `/proc`/`/dev` secrets, Unicode/control-char bypasses. Commands normalized (quotes/backslashes removed, newlines folded).
+  - Bash: main chat only; groups get **no Bash at all** (hooks + SDK allowlist). Main: ~200 deny patterns covering shell injection, sensitive reads, destructive writes, systemctl/networking abuse, firewall tampering, `/proc`/`/dev` secrets, Unicode/control-char bypasses. Commands normalized (quotes/backslashes removed, newlines folded).
+  - External MCP (`mcp__`): owner rules (block/ask/allow), reads free, changes need an approval card
   - Read: sensitive paths + cross-group escape + data-root (except downloads/tmp)
   - Grep/Glob: search root restricted to group folder + `data/downloads/<group>` + `data/tmp`; sensitive glob patterns + unsafe globs (`..`, `~`, `$`, absolute) blocked
   - Write/Edit/MultiEdit/NotebookEdit: protected paths + cross-group escape
@@ -82,15 +122,40 @@ npm test             # Run test suite (tsx)
 - PreCompact hook archives conversations on context compaction; signals memory extraction from messages about to be lost
 - Bash commands normalized (quotes/backslashes removed, newlines folded) before deny-pattern matching
 - Settings validated: model, thinkingLevel, voiceTtsVoice checked against allowed values
-- Skill content capped at 50 KB, memory.md capped at 50 KB
-- Atomic writes for settings.json, skills/index.json, memory.md, config files (unpredictable `wx` temp, `rename`)
+- Skill content capped at 50 KB; memory topics 8 KB each (profile 2 KB), 80 topics max
+- Atomic writes for settings.json, skills/index.json, memory topic files, config files (unpredictable `wx` temp, `rename`)
 - Prompt injection detection: flagged messages get security warning prepended
 - Memory/skill content sanitized via `sanitizeMemory()` before storage (strips credential/injection lines)
 - Rate limiting persisted in SQLite; all tool calls logged to audit_log (secrets redacted)
 - Chat ID + sender allowlist — only configured Telegram chats and senders processed
-- Concurrency guard (`agentBusy`) — one agent invocation at a time
-- `.env` permission check on startup (warns if not 600; root-owned file read by systemd, agent falls back to process.env)
+- Concurrency guard per lane (`busy.chat` / `busy.background`)
+- `.env` permission check on startup (refuses to start if not 600; root-owned file read by systemd, agent falls back to process.env)
 - `unhandledRejection` handler with audit logging (secrets redacted)
-- Message cursors stored in SQLite `message_seq` (AUTOINCREMENT) and KV (`chat_cursor:<chatId>`); `rowid` backfill on upgrade; survives pruning
-- Group isolation: groups cannot read/write other groups' folders, cannot list groups, cannot change global settings/install tools/skills/register groups, cannot Bash, cannot subagent
-- MCP external servers: `.mcp.json` symlink refused; dangerous env (`LD_PRELOAD`, `NODE_OPTIONS`, etc.) and args (`-e`, `-c`, `--privileged`, `-v`, `--mount`, `--env-file`) blocked; registry metadata marked untrusted
+- Message cursors stored in SQLite `message_seq` (AUTOINCREMENT) and KV (`chat_cursor:<chatId>`); survives pruning
+- Group isolation: groups cannot see or change the owner's memory (no [MEMORY] block, memory tools main-only, no extraction), cannot read/write other groups' folders, cannot list groups, cannot change global settings/install tools/skills/register groups, cannot Bash, cannot subagent
+- **Approvals**: place_call, drive_upload, any `sudo` Bash, mail_routine add, set_rule allow, install_tool, and non-read external MCP tools wait for a Telegram ✅/❌ card (10-min timeout → deny); wait time excluded from the run deadline
+- **Cards instead of waits**: send_mail → draft card (📤/✏️/🗑), propose_meeting → invite card (3 free slots, iMIP .ics). Stored in SQLite `cards`; the orchestrator sends exactly what was shown; a double tap sends once
+- **Approval rules** (`src/rules.ts`): KV `approval_rules`; tool rule beats integration rule; NEVER_ALLOW (pay/delete/send/share/permission… word parts) can't be allowed; own `cakeagent:` tools can only be blocked
+- **MCP user**: with privsep, stdio MCP servers run as `cakeagent-mcp` (`sudo -n -u cakeagent-mcp --preserve-env=NAMES`), home `/var/lib/cakeagent-mcp` 0700, own subuid range 300000–365535 for rootless podman, `.mcp.json` 0600
+- **Browser egress**: Chromium only through `container/egress-proxy.mjs` (net.BlockList; resolve once, connect to the checked IP); WebRTC non-proxied UDP off; image label `cakeagent.browser.version` — outdated images refused and rebuilt, weekly refresh
+- **Browser hand-off**: `browse handoff` — screenshot + real host (https only) to the owner; answer captured like a secret (deleted, never stored or shown), typed only if the page is still https on that host, scrubbed from output for 30 min
+- **Mail routines**: fire only when the topmost Authentication-Results carries the provider's authserv-id (learned at the first add from the newest inbox mail: ≥3 and ≥80% stamped, one id; KV `mail_authserv:<imap host>`, otherwise add is refused) and passes DMARC (or DKIM/SPF for the From domain); max 10/day each; the task starts tainted
+- **Constrained tasks**: `[PRICE WATCH]` tasks get only web_fetch/browse/price_watch (and may only record their own watch); a result starting `[QUIET]` is not delivered; markers can only narrow a run
+- **Recordings**: ≥5 min audio in the main chat is transcribed in the background (one at a time) and handed over as a new `[Meeting recording` message (transcript fenced as untrusted) that taints the run
+- **Documents**: python-docx/openpyxl/pypdf/reportlab from apt, python-pptx + typing-extensions hash-pinned (`--no-deps --require-hashes`) in root-owned `/opt/cakeagent-docs`
+- **Update DB snapshot**: `data/.pre-update` copied with the service stopped, restored on rollback
+- **Taint rule**: after a run reads outside content (web, mail, calendar, browser, call results, external MCP), Bash beyond simple reads needs approval (`src/policy.ts`); so does anything that would outlive the run (`ownerOkIfTainted` in approvals.ts): schedule_task and its text edits, update_settings, register_group, install_skill, price watches, call setup, mail rules, and every deletion (schedules, integrations, skills, keys, vault entries, receipts, routines, memory rewrites). Taint is per run: a later owner-started run in the same session starts clean although its context holds the earlier content (documented limit)
+- **Untrusted fences**: all outside content goes through `untrustedBlock()` (security.ts), which defuses `[/UNTRUSTED` markers inside the body
+- **Mail triage** is a tool-less run on the fast model; output clamped to known uids/labels
+- **Document scan**: constrained run, `Read` only (or no tools for PDF text), fast model then strong; output parsed and sanitised field by field (`parseExtraction`); document text fenced as data
+- **Model key relay**: Claude Code gets `ANTHROPIC_BASE_URL=http://127.0.0.1:<port>` and a random per-run token in the provider's credential variable; `src/keyrelay.ts` checks the token, swaps in the real key and streams the provider's answer. Tokens die with the run; only `HEAD /api/hello` is answered without one. Without privsep the same uid could still read the orchestrator's environ (hook rules block the obvious reads)
+- **Vault**: AES-256-GCM, key from `$CREDENTIALS_DIRECTORY/cakeagent-vault` (systemd-creds encrypted when available); addresses, API keys (`secret.<name>`) and website logins (`login.<site>`)
+- **Secret capture**: `ask_secret` arms a per-chat capture; the next main-chat message is intercepted in `handleUpdate` before storage/agent, deleted from Telegram, validated, stored in the vault. Any `/command` ends capture (`/cancel` swallowed, others still run). `setup.sh secret <name>` is the SSH alternative (.env, root 600)
+- **Logins**: `fill_secret` only types `login:<site>` when the page URL is https on that site; `capture_secret` needs an approval card; all browser output is scrubbed of stored secret values
+- **Browser**: rootless Podman, read-only, `--cap-drop=ALL`, no-new-privileges, host loopback blocked (LAN still reachable), Luhn card refusal
+- **Root jobs**: the agent can only *ask* for one of five fixed jobs via `server_job` (approval card). The orchestrator runs `sudo -n bash /usr/local/lib/cakeagent/setup.sh run-job <name>`, which only does `systemctl start --no-block cakeagent-job@<name>`; the job (root, oneshot) runs a private copy of the helper and writes `/run/cakeagent-jobs/<name>.{json,log}`. Bash hooks deny `run-job` and `setup.sh job`; the helper's systemctl subcommand refuses all `cakeagent*` units
+- **Restore**: approval card; restic restores into `data/.restore` (0700, closed to the agent and excluded from backups); database integrity-checked and vault rows re-encrypted to this server's key before any file moves; drive login, backup settings, Telegram offset and group CLAUDE.md files are kept; replaced files go to `data/.pre-restore` (7 days)
+- **Privilege split (opt-in)**: `setup.sh privsep` + `CAKEAGENT_AGENT_USER` → Claude Code spawned via `sudo -u cakeagent-agent` (env names only in argv); data/ closed to it except tmp/downloads. Stops the service and both users' processes first, refuses symlinked top-level dirs, and changes ownership/ACLs with `find ! -type l` (no symlink following as root)
+- **Signed updates (optional)**: `/etc/cakeagent/allowed_signers` → only SSH-signed `v*` tags are installed. Trust decisions run as root in a root-only bare mirror (`/var/lib/cakeagent/release.git`) fetched from `/etc/cakeagent/upstream` (https only), with system/global config ignored, hooks off, replace refs off and `gpg.ssh.program` pinned; the verified commit reaches the checkout as a bundle, and the helper + unit are taken from the mirror, never from the agent-writable checkout
+- Prompt-injection regression tests in `tests/injection.test.ts`
+- MCP external servers: commands npx/node/python/python3/uvx and `podman run` only (no docker; no exec/cp/rm, no host or other-container namespaces); `.mcp.json` symlink refused; dangerous env (`LD_PRELOAD`, `NODE_OPTIONS`, etc.) and args (`-e`, `-c`, `--privileged`, `-v`, `--mount`, `--env-file`) blocked; registry metadata marked untrusted

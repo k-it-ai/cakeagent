@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import type { IncomingMessage, RegisteredGroup, ScheduledTask, CakeSettings } from './types.js';
 import {
   CakeSettingsSchema, DEFAULT_SETTINGS, normalizeSettings, redactSecrets,
-  MAX_SKILL_BYTES, MAX_MEMORY_BYTES,
+  MAX_SKILL_BYTES,
 } from './types.js';
 import { isPathInside, canonicalPath } from './security.js';
 import { log } from './logger.js';
@@ -45,7 +45,10 @@ export function initDb(dir: string): void {
       status TEXT DEFAULT 'active',
       last_run TEXT,
       last_error TEXT,
-      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      recurring INTEGER DEFAULT 1,
+      system INTEGER DEFAULT 0,
+      system_key TEXT
     );
 
     CREATE TABLE IF NOT EXISTS groups (
@@ -87,41 +90,6 @@ export function initDb(dir: string): void {
     );
   `);
 
-  // Migrations: add columns for cron scheduling / stable system-task identity
-  const migrations = [
-    `ALTER TABLE schedules ADD COLUMN recurring INTEGER DEFAULT 1`,
-    `ALTER TABLE schedules ADD COLUMN system INTEGER DEFAULT 0`,
-    `ALTER TABLE schedules ADD COLUMN system_key TEXT`,
-    `ALTER TABLE messages ADD COLUMN seq INTEGER`,
-  ];
-  for (const sql of migrations) {
-    try { db.exec(sql); } catch { /* column already exists */ }
-  }
-
-  // Backfill seq in insertion order for databases created before it existed,
-  // then advance message_seq past the highest assigned value. Existing
-  // chat_cursor KV values were rowids, which equal the backfilled seq values.
-  db.exec(`UPDATE messages SET seq = rowid WHERE seq IS NULL`);
-  const maxSeq = (db.prepare(`SELECT COALESCE(MAX(seq), 0) AS n FROM messages`).get() as { n: number }).n;
-  const seqState = db.prepare(`SELECT seq FROM sqlite_sequence WHERE name = 'message_seq'`).get() as { seq: number } | undefined;
-  if ((seqState && maxSeq > seqState.seq) || (!seqState && maxSeq > 0)) {
-    db.prepare(`INSERT INTO message_seq (id) VALUES (?)`).run(maxSeq);
-  }
-
-  // A previous crash or manual edit must not make startup fail on the unique
-  // system-key index. Keep the preferred row (active first, newest id).
-  const duplicateKeys = db.prepare(
-    `SELECT system_key FROM schedules WHERE system_key IS NOT NULL
-     GROUP BY system_key HAVING COUNT(*) > 1`,
-  ).all() as Array<{ system_key: string }>;
-  for (const { system_key } of duplicateKeys) {
-    const rows = db.prepare(
-      `${SCHEDULE_SELECT} WHERE system_key = ?
-       ORDER BY CASE status WHEN 'active' THEN 0 WHEN 'paused' THEN 1 ELSE 2 END, id DESC`,
-    ).all(system_key) as ScheduledTask[];
-    for (const row of rows.slice(1)) db.prepare(`DELETE FROM schedules WHERE id = ?`).run(row.id);
-  }
-
   db.exec(`
     CREATE INDEX IF NOT EXISTS idx_sched_due ON schedules(status, next_run);
     CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_log(created_at);
@@ -160,13 +128,6 @@ export function initDb(dir: string): void {
       END;
     `);
     ftsAvailable = true;
-    // Backfill FTS from existing messages on first run (idempotent via rebuild).
-    const ftsCount = db.prepare(`SELECT COUNT(*) as n FROM messages_fts`).get() as { n: number };
-    const msgCount = db.prepare(`SELECT COUNT(*) as n FROM messages`).get() as { n: number };
-    if (ftsCount.n === 0 && msgCount.n > 0) {
-      db.exec(`INSERT INTO messages_fts (content, sender_name, chat_id, timestamp, message_id)
-        SELECT content, sender_name, chat_id, timestamp, id FROM messages`);
-    }
   } catch (err) {
     log.warn({ context: 'store', err: (err as Error).message }, 'FTS5 unavailable, search will use LIKE fallback');
     ftsAvailable = false;
@@ -175,6 +136,9 @@ export function initDb(dir: string): void {
 
 let ftsAvailable = false;
 export function hasFts(): boolean { return ftsAvailable; }
+
+/** Shared connection for feature modules that own their own tables. */
+export function getDb(): Database.Database { return db; }
 
 // --- Messages ---
 
@@ -402,10 +366,7 @@ export function getMissedSchedules(now: string): ScheduledTask[] {
   return db.prepare(`${SCHEDULE_SELECT} WHERE next_run < ? AND status = 'active'`).all(now) as ScheduledTask[];
 }
 
-export function getScheduleByTask(taskDescription: string): ScheduledTask | undefined {
-  return db.prepare(`${SCHEDULE_SELECT} WHERE task = ? AND status = 'active' LIMIT 1`).get(taskDescription) as ScheduledTask | undefined;
-}
-
+/** Test helper: a schedule by its task text, whatever its status. */
 export function getScheduleByTaskAnyStatus(taskDescription: string): ScheduledTask | undefined {
   return db.prepare(
     `${SCHEDULE_SELECT} WHERE task = ?
@@ -463,6 +424,13 @@ export function listAuditEvents(opts: { event?: string; since?: string; limit?: 
     ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
     ORDER BY id DESC LIMIT ?`;
   return db.prepare(sql).all(...vals, limit) as Array<{ id: number; event: string; detail: string | null; created_at: string }>;
+}
+
+/** How often each audit event happened since a time (no row limit). */
+export function countAuditEvents(since: string): Map<string, number> {
+  const rows = db.prepare(`SELECT event, COUNT(*) AS n FROM audit_log WHERE created_at > ? GROUP BY event`)
+    .all(toSqlTimestamp(since)) as Array<{ event: string; n: number }>;
+  return new Map(rows.map(r => [r.event, r.n]));
 }
 
 // --- Settings ---
@@ -524,6 +492,22 @@ export function pruneOldData(retentionDays = 30): void {
   // Keep the sequence table bounded. sqlite_sequence retains the high-water
   // mark, so pruning old rows cannot make ids get reused.
   db.prepare(`DELETE FROM message_seq WHERE id < (SELECT COALESCE(MAX(id), 0) - 1000 FROM message_seq)`).run();
+  // Short-lived KV entries: answered invoice prompts, past days' routine counters.
+  db.prepare(`DELETE FROM kv WHERE key LIKE 'inv:%' AND value = ''`).run();
+  db.prepare(`DELETE FROM kv WHERE key LIKE 'routine:%' AND substr(key, -10) < date('now', '-2 days')`).run();
+  // Per-session usage totals and "already told you" markers (values carry the time).
+  db.prepare(`DELETE FROM kv WHERE key LIKE 'usage:session:%'
+    AND (CASE WHEN json_valid(value) THEN COALESCE(json_extract(value, '$.at'), 0) ELSE 0 END) < ?`).run(cutoff);
+  db.prepare(`DELETE FROM kv WHERE (key LIKE 'ratelimit:notified:%' OR key LIKE 'budget:notified:%' OR key LIKE 'watch:cal:%') AND CAST(value AS INTEGER) < ?`).run(cutoff);
+  const has = (t: string) => !!db.prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?`).get(t);
+  // /usage looks back a week; keep three months for the record.
+  if (has('usage_log')) db.prepare(`DELETE FROM usage_log WHERE ts < ?`).run(Date.now() - 90 * 86_400_000);
+  // Sent, discarded or expired draft and invite cards (they hold whole mails).
+  if (has('cards')) db.prepare(`DELETE FROM cards WHERE created_at < ? AND status NOT IN ('open', 'editing')`).run(cutoff);
+  if (has('cards')) db.prepare(`DELETE FROM cards WHERE created_at < ?`).run(Date.now() - 90 * 86_400_000);
+  // Notified mail (subjects and summaries) behind the digest and the 👍/👎 buttons.
+  if (has('watch_items')) db.prepare(`DELETE FROM watch_items WHERE created_at < ?`).run(Date.now() - 90 * 86_400_000);
+  if (has('tasks')) db.prepare(`DELETE FROM tasks WHERE status = 'done' AND done_at < ?`).run(Date.now() - 90 * 86_400_000);
 }
 
 export function countActiveSchedules(): number {
@@ -662,7 +646,6 @@ export function hasRecentAuditEvent(event: string, sinceMs: number): boolean {
 
 // --- Cleanup ---
 
-export const MAX_MEMORY_SIZE = MAX_MEMORY_BYTES;
 
 export function closeDb(): void {
   db?.close();

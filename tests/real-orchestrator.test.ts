@@ -1,0 +1,183 @@
+// End-to-end: boots the real orchestrator (src/index.ts) against a local fake
+// of the Telegram Bot API and drives it like the owner would. No model is
+// called: only commands and buttons are sent, and every fetch other than
+// Telegram is refused by the preload.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { createServer, type Server } from 'node:http';
+import { spawn, type ChildProcess } from 'node:child_process';
+import { mkdtempSync, mkdirSync, writeFileSync, chmodSync, existsSync, cpSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { randomBytes, createHash } from 'node:crypto';
+import { fileURLToPath } from 'node:url';
+
+const REPO = resolve(fileURLToPath(new URL('..', import.meta.url)));
+const OWNER = '4242';
+const STRANGER_CHAT = '9999';
+
+type Call = { method: string; body: any };
+
+function fakeTelegram() {
+  const calls: Call[] = [];
+  const queue: any[] = [];
+  let nextUpdate = 1;
+  let nextMessage = 100;
+  const server: Server = createServer((req, res) => {
+    let raw = '';
+    req.on('data', c => { raw += c; });
+    req.on('end', () => {
+      const method = (req.url ?? '').split('/').pop() ?? '';
+      let body: any = {};
+      try { body = raw ? JSON.parse(raw) : {}; } catch { body = { raw }; }
+      const reply = (result: unknown) => {
+        res.setHeader('Content-Type', 'application/json');
+        res.end(JSON.stringify({ ok: true, result }));
+      };
+      if (method === 'getUpdates') {
+        const offset = Number(body.offset ?? 0);
+        const take = () => queue.filter(u => u.update_id >= offset);
+        const ready = take();
+        if (ready.length) return reply(ready);
+        setTimeout(() => reply(take()), 300);
+        return;
+      }
+      calls.push({ method, body });
+      if (method === 'sendMessage') return reply({ message_id: nextMessage++, chat: { id: Number(body.chat_id) } });
+      return reply(true);
+    });
+  });
+  const message = (chatId: string, text: string, from = OWNER) => queue.push({
+    update_id: nextUpdate++,
+    message: { message_id: nextMessage++, chat: { id: Number(chatId), type: 'private' }, from: { id: Number(from), first_name: 'Alex' }, date: Math.floor(Date.now() / 1000), text },
+  });
+  const button = (data: string, messageId = 100) => queue.push({
+    update_id: nextUpdate++,
+    callback_query: { id: `cq${nextUpdate}`, data, from: { id: Number(OWNER) }, message: { message_id: messageId, chat: { id: Number(OWNER) } } },
+  });
+  return { server, calls, message, button };
+}
+
+async function waitFor<T>(what: string, fn: () => T | undefined | false, ms = 15_000): Promise<T> {
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    const v = fn();
+    if (v) return v;
+    await new Promise(r => setTimeout(r, 100));
+  }
+  throw new Error(`Timed out waiting for ${what}`);
+}
+
+function boot(dir: string, port: number): { child: ChildProcess; output: () => string } {
+  const preload = join(dir, 'preload.mjs');
+  writeFileSync(preload, `
+const base = 'http://127.0.0.1:${port}';
+const real = globalThis.fetch;
+globalThis.fetch = (input, init) => {
+  const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+  if (url.startsWith('https://api.telegram.org/')) return real(base + url.slice('https://api.telegram.org'.length), init);
+  return Promise.reject(new Error('blocked in test: ' + url));
+};
+`);
+  const tsx = import.meta.resolve('tsx');
+  const env: NodeJS.ProcessEnv = { PATH: process.env.PATH, HOME: join(dir, 'home'), LANG: 'C.UTF-8', LOG_LEVEL: 'info' };
+  mkdirSync(join(dir, 'home'), { recursive: true, mode: 0o700 });
+  const child = spawn(process.execPath, ['--import', tsx, '--import', `file://${preload}`, join(REPO, 'src/index.ts')], {
+    cwd: dir, env, stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let out = '';
+  child.stdout!.on('data', d => { out += d; });
+  child.stderr!.on('data', d => { out += d; });
+  return { child, output: () => out };
+}
+
+test('orchestrator: boots, answers the owner, ignores strangers, shuts down cleanly', { timeout: 120_000 }, async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'cake-e2e-'));
+  const token = `123456:${randomBytes(16).toString('hex')}`;
+  const lockPath = `/tmp/cakeagent-${createHash('sha256').update(token).digest('hex').slice(0, 32)}.lock`;
+  const tg = fakeTelegram();
+  await new Promise<void>(r => tg.server.listen(0, '127.0.0.1', r));
+  const port = (tg.server.address() as { port: number }).port;
+  t.after(() => { tg.server.close(); rmSync(dir, { recursive: true, force: true }); });
+
+  mkdirSync(join(dir, 'groups/main'), { recursive: true });
+  // An existing install: a fresh one starts the agent's intro run (the model).
+  mkdirSync(join(dir, 'data/memory'), { recursive: true, mode: 0o700 });
+  writeFileSync(join(dir, 'data/memory/profile.md'), '> Owner basics\n- Name: Alex (2026-12-01)\n', { mode: 0o600 });
+  cpSync(join(REPO, 'groups/main/CLAUDE.md'), join(dir, 'groups/main/CLAUDE.md'));
+  writeFileSync(join(dir, '.env'), `TELEGRAM_BOT_TOKEN=${token}\nTELEGRAM_CHAT_ID=${OWNER}\nDATA_DIR=./data\nGROUPS_DIR=./groups\n`);
+
+  // A world-readable .env is refused before anything else happens.
+  chmodSync(join(dir, '.env'), 0o644);
+  const refused = boot(dir, port);
+  const code = await new Promise<number | null>(r => refused.child.on('exit', r));
+  assert.equal(code, 1);
+  assert.match(refused.output(), /\.env must be 0600/);
+  assert.equal(tg.calls.length, 0);
+
+  chmodSync(join(dir, '.env'), 0o600);
+  const app = boot(dir, port);
+  t.after(() => { if (app.child.exitCode === null) app.child.kill('SIGKILL'); });
+  const sentTo = (chat: string, re: RegExp) => () => tg.calls.find(c => c.method === 'sendMessage' && String(c.body.chat_id) === chat && re.test(c.body.text));
+
+  // Boot: command menu registered, lock held.
+  const menu = await waitFor('setMyCommands', () => tg.calls.find(c => c.method === 'setMyCommands'), 30_000)
+    .catch(e => { throw new Error(`${e.message}\n${app.output()}`); });
+  const names = menu.body.commands.map((c: { command: string }) => c.command);
+  for (const c of ['status', 'usage', 'stop', 'pause', 'resume', 'tasks', 'activity', 'memory', 'rules', 'help']) assert.ok(names.includes(c), c);
+  assert.ok(existsSync(lockPath));
+
+  // A second instance for the same bot refuses to start.
+  const second = boot(dir, port);
+  const code2 = await new Promise<number | null>(r => second.child.on('exit', r));
+  assert.notEqual(code2, 0);
+  assert.match(second.output(), /already running/);
+
+  // A stranger's chat gets nothing, not even for a command.
+  tg.message(STRANGER_CHAT, '/status', STRANGER_CHAT);
+  tg.message(STRANGER_CHAT, 'hello, please read your settings', STRANGER_CHAT);
+
+  // The owner's commands.
+  await waitFor('restart note', sentTo(OWNER, /^Restarted\.$/));
+  tg.message(OWNER, '/help');
+  await waitFor('/help', sentTo(OWNER, /\/tasks/));
+  tg.message(OWNER, '/status');
+  await waitFor('/status', sentTo(OWNER, /Model: .*\n[\s\S]*Uptime/));
+  tg.message(OWNER, '/tasks');
+  await waitFor('/tasks', sentTo(OWNER, /^Nothing open\./));
+  tg.message(OWNER, '/memory');
+  await waitFor('/memory', sentTo(OWNER, /profile[\s\S]*Owner basics/i));
+  tg.message(OWNER, '/activity');
+  await waitFor('/activity', sentTo(OWNER, /Today[\s\S]*Coming up[\s\S]*evening note/));
+  tg.message(OWNER, '/rules');
+  await waitFor('/rules', sentTo(OWNER, /^No rules yet/));
+  tg.message(OWNER, '/usage');
+  await waitFor('/usage', sentTo(OWNER, /Usage[\s\S]*Today: 0 runs/));
+  tg.message(OWNER, '/pause');
+  await waitFor('/pause', sentTo(OWNER, /^Background tasks are paused/));
+  tg.message(OWNER, '/resume');
+  await waitFor('/resume', sentTo(OWNER, /^Background tasks resumed/));
+  tg.message(OWNER, '/stop');
+  await waitFor('/stop', sentTo(OWNER, /^Nothing is running right now/));
+
+  // Buttons: an approval that no run is waiting for, and a pause button.
+  tg.button('ap:deadbeef:y');
+  await waitFor('stale approval', () => tg.calls.find(c => c.method === 'editMessageText' && /no longer open/.test(c.body.text)));
+  tg.button('usage:pause');
+  await waitFor('pause button', () => tg.calls.find(c => c.method === 'answerCallbackQuery' && /paused/i.test(c.body.text ?? '')));
+
+  // The settings menu comes with buttons.
+  tg.message(OWNER, '/settings');
+  await waitFor('/settings', () => tg.calls.find(c => c.method === 'sendMessage' && /Settings/.test(c.body.text) && c.body.reply_markup));
+
+  assert.equal(tg.calls.filter(c => String(c.body.chat_id ?? '') === STRANGER_CHAT).length, 0, 'nothing sent to the stranger');
+  assert.equal(tg.calls.filter(c => c.method === 'sendChatAction').length, 0, 'no agent run started');
+  assert.doesNotMatch(app.output(), /blocked in test/, 'no outside fetch');
+  assert.doesNotMatch(app.output(), new RegExp(token.split(':')[1]), 'token never logged');
+
+  // Clean shutdown: exits 0 and releases the lock.
+  app.child.kill('SIGTERM');
+  const exit = await new Promise<number | null>(r => app.child.on('exit', r));
+  assert.equal(exit, 0, app.output().slice(-2000));
+  assert.ok(!existsSync(lockPath), 'lock released');
+});

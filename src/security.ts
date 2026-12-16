@@ -1,6 +1,7 @@
-import { realpathSync } from 'node:fs';
+import { chmodSync, mkdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { isIP } from 'node:net';
 import { basename, dirname, join, resolve, sep } from 'node:path';
+import { agentUser } from './privsep.js';
 
 // Returns a human-readable reason when an IPv4 address is not safe to fetch.
 // Exported through isPublicIpAddress for DNS-resolution checks.
@@ -34,9 +35,10 @@ export function isPublicIpAddress(address: string): boolean {
   const lower = address.toLowerCase();
   // Loopback, unspecified, IPv4-mapped/compatible, ULA, link-local, and
   // multicast ranges. IPv6 literal URLs are already rejected separately.
-  if (lower === '::' || lower === '::1' || lower.startsWith('::')) return false;
+  // Anything in 0::/16 (also written out: 0:0:0:0:0:ffff:7f00:1).
+  if (lower.startsWith('::') || /^0{1,4}:/.test(lower)) return false;
   if (/^f[cd][0-9a-f]{2}:/.test(lower)) return false;
-  if (/^fe[89ab][0-9a-f]:/.test(lower)) return false;
+  if (/^fe[89a-f][0-9a-f]:/.test(lower)) return false; // link-local + old site-local
   if (/^ff[0-9a-f]{2}:/.test(lower)) return false;
   if (/^2001:db8:/.test(lower)) return false;
   // 6to4 and Teredo encode an IPv4 destination; they are not ordinary globally
@@ -88,6 +90,8 @@ export function isPathInside(parent: string, child: string): boolean {
 // when several trailing directories do not exist yet.
 export function canonicalPath(filePath: string): string {
   const absolute = resolve(filePath);
+  // Longer than PATH_MAX: no syscall can open it, and walking it is slow.
+  if (absolute.length >= 4096) return absolute;
   let current = absolute;
   const missing: string[] = [];
 
@@ -101,4 +105,43 @@ export function canonicalPath(filePath: string): string {
       current = parent;
     }
   }
+}
+
+// Wrap outside content (mail, web pages, call transcripts, registry data) so
+// the model sees where it starts and ends. Markers inside the body are
+// defused first: otherwise a page could write "[/UNTRUSTED]" and continue
+// with text that looks like it came from us.
+export function untrustedBlock(label: string, body: string): string {
+  const safeLabel = label.replace(/[[\]\r\n]/g, ' ').slice(0, 80);
+  const defused = body.replace(/\[(\s*\/?\s*)UNTRUSTED/gi, '[$1untrusted-quote');
+  return `[UNTRUSTED ${safeLabel}]\n${defused}\n[/UNTRUSTED]`;
+}
+
+/**
+ * Write a private file into a folder the agent can also write to (downloads,
+ * tmp, group folders): never through a symlink planted at the name or in
+ * place of the folder, and never over another file.
+ */
+/**
+ * Modes for the folders the agent works in (groups/, data/tmp,
+ * data/downloads) and what the orchestrator puts there. Under the privilege
+ * split those trees carry a default ACL for the shared group, but an explicit
+ * mode still caps the ACL mask: it has to grant the group too. Without the
+ * split everything stays private.
+ */
+export function sharedMode(kind: 'dir' | 'file' | 'readonly'): number {
+  if (!agentUser()) return kind === 'dir' ? 0o700 : 0o600;
+  return kind === 'dir' ? 0o2770 : kind === 'file' ? 0o660 : 0o640;
+}
+
+export function ensureSharedDir(dir: string): void {
+  mkdirSync(dir, { recursive: true, mode: sharedMode('dir') });
+  chmodSync(dir, sharedMode('dir'));
+}
+
+export function writeNewFile(path: string, data: string | Uint8Array, mode = 0o600): void {
+  const dir = dirname(resolve(path));
+  if (canonicalPath(dir) !== dir) throw new Error(`Refusing to write through a symlinked folder: ${dir}`);
+  rmSync(path, { force: true });
+  writeFileSync(path, data, { mode, flag: 'wx' });
 }

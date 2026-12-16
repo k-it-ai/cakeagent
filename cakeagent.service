@@ -4,7 +4,7 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
-Type=notify
+Type=exec
 User=cakeagent
 Group=cakeagent
 WorkingDirectory=/opt/cakeagent
@@ -12,12 +12,12 @@ ExecStart=/usr/bin/node dist/src/index.js
 Restart=always
 RestartSec=10
 TimeoutStopSec=30
-# Watchdog: if the process doesn't send a keep-alive ping within 60s,
-# systemd will restart it. The agent sends READY=1 at startup and
-# WATCHDOG=1 periodically via sd_notify.
-WatchdogSec=60
+# Hangs: an in-process watchdog (src/watchdog.ts) kills the process when its
+# main loop stalls for 60s; Restart=always brings it back.
 
 EnvironmentFile=/opt/cakeagent/.env
+# Rootless Podman (browser container) needs the service user's runtime dir.
+Environment=XDG_RUNTIME_DIR=/run/user/%U
 
 # Filesystem: strict read-only baseline. The agent is explicitly an
 # administrative assistant, so package/service/config management needs write
@@ -26,7 +26,7 @@ EnvironmentFile=/opt/cakeagent/.env
 # /etc/sudoers or /etc/shadow in InaccessiblePaths: sudo must be able to read
 # its policy, and hiding those paths breaks the scoped sudoers model.
 ProtectSystem=strict
-ReadWritePaths=/opt/cakeagent /usr /var /etc
+ReadWritePaths=/opt/cakeagent /usr /var /etc -/run/user/%U
 
 # Isolation
 ProtectHome=true
@@ -47,7 +47,7 @@ RestrictRealtime=true
 RestrictNamespaces=false
 # AF_NETLINK required so agent-invoked nft/iptables/ip route can speak to the
 # kernel (netfilter, routing). Without it, sudoers-allowed firewall tools fail.
-RestrictAddressFamilies=AF_INET AF_INET AF_INET6 AF_UNIX AF_NETLINK
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
 SystemCallArchitectures=native
 UMask=0077
 RemoveIPC=true

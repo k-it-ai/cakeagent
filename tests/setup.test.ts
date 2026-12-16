@@ -1,0 +1,177 @@
+import { test, before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync, writeFileSync, mkdirSync, readFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { randomBytes } from 'node:crypto';
+import { initDb, closeDb, setKv } from '../src/store.js';
+import { initVaultWithKey } from '../src/vault.js';
+import { configValue, setConfig, setSecret } from '../src/secrets.js';
+import { parseJobResult, summarizeLog, isJobName, onJobDone, watchPendingJob } from '../src/jobs.js';
+import { STT_MODELS } from '../src/types.js';
+import { mailPreset, validHost, validCaldavUrl } from '../src/connectors/setup.js';
+import { parseQuestion, canAutoAnswer, callbackQuery, versionAtLeast, remoteSection, rcloneError, driveReminder } from '../src/connectors/drivesetup.js';
+import { driveConfigured, driveWritable } from '../src/connectors/drive.js';
+
+let tmp: string;
+before(() => { tmp = mkdtempSync(join(tmpdir(), 'cakeagent-setup-')); initDb(tmp); initVaultWithKey(randomBytes(32)); });
+after(() => { closeDb(); rmSync(tmp, { recursive: true, force: true }); });
+
+test('config: .env wins, then chat settings, then vault passwords', () => {
+  assert.equal(configValue('MAIL_IMAP_HOST', {}), null);
+  setConfig('MAIL_IMAP_HOST', 'imap.example.org');
+  assert.equal(configValue('MAIL_IMAP_HOST', {}), 'imap.example.org');
+  assert.equal(configValue('MAIL_IMAP_HOST', { MAIL_IMAP_HOST: 'from.env.example' }), 'from.env.example');
+  setSecret('mail_password', 'pw-123');
+  assert.equal(configValue('MAIL_PASSWORD', {}), 'pw-123');
+  assert.throws(() => setConfig('lower', 'x'));
+  assert.throws(() => setConfig('A;B', 'x'));
+});
+
+test('jobs: only known jobs; stale results ignored', () => {
+  assert.ok(isJobName('update'));
+  assert.ok(!isJobName('uninstall'));
+  assert.ok(!isJobName('../update'));
+  const now = 1_800_000_000;
+  assert.deepEqual(parseJobResult(JSON.stringify({ state: 'done', rc: 0, started: now + 1, finished: now + 60 }), now),
+    { state: 'done', rc: 0, started: now + 1, finished: now + 60 });
+  assert.equal(parseJobResult(JSON.stringify({ state: 'done', rc: 0, started: now - 3600 }), now), null, 'previous run');
+  assert.equal(parseJobResult(JSON.stringify({ state: 'weird' }), now), null);
+  assert.equal(parseJobResult('garbage', now), null);
+});
+
+test('jobs: the report is sent, then the bot\'s own follow-up runs', async () => {
+  const dir = join(tmp, 'jobs');
+  mkdirSync(dir);
+  const now = Math.floor(Date.now() / 1000);
+  setKv('job:pending', JSON.stringify({ name: 'voice', chatId: '42', requestedAt: now }));
+  writeFileSync(join(dir, 'voice.json'), JSON.stringify({ job: 'voice', state: 'done', rc: 0, finished: now + 1 }));
+  writeFileSync(join(dir, 'voice.log'), '✅ Voice: whisper.cpp\n');
+  const events: string[] = [];
+  const done = new Promise<void>(ok => onJobDone('voice', async (good, chatId) => { events.push(`follow-up ${good} ${chatId}`); ok(); }));
+  watchPendingJob(async (chatId, text) => { events.push(`sent ${chatId} ${text.split('\n')[0]}`); }, 5, dir);
+  await done;
+  assert.deepEqual(events, ['sent 42 ✅ Speech recognition is installed.', 'follow-up true 42']);
+});
+
+test('voice: the models offered are exactly those setup.sh has a checksum for', () => {
+  const src = readFileSync(new URL('../setup.sh', import.meta.url), 'utf-8');
+  const body = src.slice(src.indexOf('whisper_model_sha() {'), src.indexOf('*) return 1 ;;', src.indexOf('whisper_model_sha() {')));
+  const pinned = [...body.matchAll(/^\s+([a-z0-9.-]+)\)\s+echo ([0-9a-f]{64}) ;;$/gm)].map(m => m[1]);
+  assert.deepEqual(pinned.sort(), [...STT_MODELS].sort());
+  assert.match(src, /^WHISPER_COMMIT="[0-9a-f]{40}"$/m);
+});
+
+test('jobs: log summary drops colors and npm noise', () => {
+  const s = summarizeLog('\x1b[32mok\x1b[0m\nnpm warn deprecated x\nadded 12 packages\n\nDone.\n', 8);
+  assert.equal(s, 'ok\nDone.');
+  assert.equal(summarizeLog(Array.from({ length: 20 }, (_, i) => `l${i}`).join('\n'), 3), 'l17\nl18\nl19');
+});
+
+test('mail setup: presets, aliases, OAuth-only providers', () => {
+  assert.equal((mailPreset('a@me.com') as { smtp: string }).smtp, 'smtp.mail.me.com');
+  assert.equal((mailPreset('a@icloud.com') as { smtpPort: number }).smtpPort, 587);
+  assert.equal((mailPreset('a@GMX.de') as { imap: string }).imap, 'imap.gmx.net');
+  assert.equal(mailPreset('a@outlook.com'), 'oauth');
+  assert.equal(mailPreset('a@example.org'), null);
+});
+
+test('mail setup: server names must be public names', () => {
+  assert.ok(validHost('imap.example.org'));
+  for (const h of ['localhost', 'nas.local', 'mail.internal', '10.0.0.5', '127.0.0.1', 'exa mple.org', 'x', 'a..b']) {
+    assert.ok(!validHost(h), h);
+  }
+  assert.ok(validCaldavUrl('https://caldav.icloud.com'));
+  assert.ok(!validCaldavUrl('http://caldav.icloud.com'));
+  assert.ok(!validCaldavUrl('https://user:pw@caldav.icloud.com'));
+  assert.ok(!validCaldavUrl('https://192.168.1.2/dav'));
+});
+
+test('drive setup: rclone questions', () => {
+  const q = parseQuestion('noise {"State":"s1","Option":{"Name":"config_type","DefaultStr":"personal"},"Error":""}');
+  assert.equal(q?.State, 's1');
+  assert.ok(q && canAutoAnswer(q));
+  assert.equal(parseQuestion('no json'), null);
+  assert.ok(!canAutoAnswer({ State: 's', Error: '', Option: { Name: 'config_2fa', DefaultStr: 'x' } }));
+  assert.ok(!canAutoAnswer({ State: 's', Error: '', Option: { Name: 'pass', IsPassword: true, DefaultStr: 'x' } }));
+  assert.ok(!canAutoAnswer({ State: 's', Error: '', Option: { Name: 'region', DefaultStr: '' } }));
+  assert.ok(!canAutoAnswer({ State: '', Error: '', Option: null }));
+});
+
+test('drive setup: pasted callback must be our own loopback login', () => {
+  const st = 'abc123';
+  assert.equal(callbackQuery(`http://127.0.0.1:53682/?state=${st}&code=4/xyz&scope=drive`, st), 'state=abc123&code=4%2Fxyz&scope=drive');
+  assert.equal(callbackQuery(`http://localhost:53682/?state=${st}&code=c`, st), 'state=abc123&code=c');
+  assert.equal(callbackQuery(`http://127.0.0.1:53682/?state=other&code=c`, st), null, 'state mismatch');
+  assert.equal(callbackQuery(`http://127.0.0.1:53682/?state=${st}`, st), null, 'no code');
+  assert.equal(callbackQuery(`http://evil.example:53682/?state=${st}&code=c`, st), null);
+  assert.equal(callbackQuery(`https://127.0.0.1:53682/?state=${st}&code=c`, st), null);
+  assert.equal(callbackQuery(`http://127.0.0.1:8080/?state=${st}&code=c`, st), null);
+  assert.equal(callbackQuery('not a url', st), null);
+  assert.equal(callbackQuery(`http://127.0.0.1:53682/?state=${st}&code=c&Bad-Key=1`, st), 'state=abc123&code=c', 'odd keys dropped');
+});
+
+test('drive setup: rclone version check', () => {
+  assert.ok(versionAtLeast('rclone v1.76.1', [1, 69]));
+  assert.ok(versionAtLeast('rclone v1.69.0', [1, 69]));
+  assert.ok(!versionAtLeast('rclone v1.60.1-DEV', [1, 69]));
+  assert.ok(versionAtLeast('rclone v2.0.0', [1, 69]));
+  assert.ok(!versionAtLeast('garbage', [1, 69]));
+});
+
+test('drive setup: rclone.conf sections refuse line breaks', () => {
+  assert.equal(remoteSection('cloud', [['type', 'webdav'], ['user', 'bob']]), '[cloud]\ntype = webdav\nuser = bob\n');
+  assert.throws(() => remoteSection('cloud', [['user', 'bob\n[evil]']]));
+  assert.throws(() => remoteSection('cloud', [['Bad Key', 'x']]));
+});
+
+test('drive setup: rclone errors without usage text', () => {
+  const stderr = 'Error: unknown flag\nUsage:\n  rclone config\nUse "rclone [command] --help" for more information.\n' +
+    '2026/12/13 19:03:10 NOTICE: Fatal error: authSRPComplete: sign in failed: incorrect username or password\n';
+  assert.equal(rcloneError(stderr), 'Error: unknown flag Fatal error: authSRPComplete: sign in failed: incorrect username or password');
+  assert.equal(rcloneError(''), '');
+});
+
+test('drive: iCloud sign-in reminder from day 27, daytime, once a day', () => {
+  const day = 86400_000;
+  const noon = new Date(2026, 5, 10, 12, 0).getTime();
+  setConfig('RCLONE_REMOTE', 'cloud');
+  setConfig('RCLONE_PROVIDER', 'dropbox');
+  setKv('drive:connected_at', String(noon - 29 * day));
+  assert.equal(driveReminder(noon), null, 'only iCloud expires');
+  setConfig('RCLONE_PROVIDER', 'iclouddrive');
+  setKv('drive:connected_at', String(noon - 20 * day));
+  assert.equal(driveReminder(noon), null, 'not yet');
+  setKv('drive:connected_at', String(noon - 28 * day));
+  assert.equal(driveReminder(new Date(2026, 5, 10, 23, 0).getTime()), null, 'not at night');
+  assert.match(driveReminder(noon) ?? '', /runs out in 2 days/);
+  assert.equal(driveReminder(noon + 3600_000), null, 'once a day');
+  assert.match(driveReminder(noon + 2 * day) ?? '', /has run out/);
+});
+
+test('drive: iCloud Photos is read-only', () => {
+  setConfig('RCLONE_REMOTE', 'cloud');
+  setConfig('RCLONE_READONLY', '1');
+  assert.equal(driveWritable({}), false);
+  assert.equal(driveConfigured({}), true);
+  setConfig('RCLONE_READONLY', '');
+  assert.equal(driveWritable({}), true);
+});
+
+test('mail setup: a password stored over SSH (.env) counts like one from the chat', async () => {
+  const { connectionTools } = await import('../src/connectors/setup.js');
+  const state = { currentGroupFolder: 'main' } as import('../src/types.js').RunState;
+  const connect = connectionTools(state, () => {}).find(t => t.name === 'connect_mail')!;
+  const call = async () => ((await connect.handler({ address: 'a@gmx.net', confirm: true }, {})) as { content: Array<{ text: string }> }).content[0]!.text;
+  const vaultFree = process.env.MAIL_PASSWORD;
+  try {
+    const { vaultDelete } = await import('../src/vault.js');
+    vaultDelete('secret.mail_password');
+    delete process.env.MAIL_PASSWORD;
+    assert.match(await call(), /No password yet/);
+    process.env.MAIL_PASSWORD = 'from-setup-sh';
+    assert.doesNotMatch(await call(), /No password yet/, 'goes on to the approval card');
+  } finally {
+    if (vaultFree === undefined) delete process.env.MAIL_PASSWORD; else process.env.MAIL_PASSWORD = vaultFree;
+  }
+});
