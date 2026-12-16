@@ -38,7 +38,9 @@ test('calls: assistant config — waits for callee, discloses AI, ends calls, ca
 });
 
 test('calls: the voice speaks the call language; voicemail leaves no goal details', () => {
-  assert.deepEqual(buildCallBody(req, 'p').assistant.voice, { provider: 'vapi', voiceId: 'Elliot', language: 'de' });
+  assert.deepEqual(buildCallBody(req, 'p').assistant.voice, { provider: 'azure', voiceId: 'de-DE-FlorianMultilingualNeural' });
+  assert.equal(buildCallBody({ ...req, language: 'de-AT', voiceId: 'Savannah' }, 'p').assistant.voice.voiceId, 'de-DE-SeraphinaMultilingualNeural');
+  assert.deepEqual(buildCallBody({ ...req, language: 'fr' }, 'p').assistant.voice, { provider: 'vapi', voiceId: 'Elliot', language: 'fr-FR' });
   assert.equal(voiceLanguage('de-AT'), 'de');
   assert.equal(voiceLanguage('en'), 'en-US');
   assert.equal(voiceLanguage('en-GB'), 'en-GB');
@@ -95,7 +97,7 @@ test('calls setup: Vapi request bodies for Twilio and SIP imports', async () => 
   assert.equal(tc.assistant.maxDurationSeconds, 60);
   assert.deepEqual(tc.assistant.model.tools.map(x => x.type), ['endCall', 'dtmf', 'voicemail']);
   assert.equal(tc.assistant.silenceTimeoutSeconds, buildCallBody(req, 'p').assistant.silenceTimeoutSeconds);
-  assert.equal(tc.assistant.voice.language, 'de');
+  assert.equal(tc.assistant.voice.provider, 'azure', 'the test call proves the German voice works');
   assert.match(tc.assistant.firstMessage, /Testanruf/);
   } finally { closeDb(); rmSync(tmp, { recursive: true, force: true }); }
 });

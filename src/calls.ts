@@ -3,7 +3,7 @@
 // Pipeline per call: Deepgram nova-3 (speech → text, owner's language or
 // "multi") → Claude Haiku on Vapi with light thinking (fast enough for natural
 // turn-taking; presses menu keys, waits on hold, takes voicemail) →
-// Vapi voice (text → speech). The assistant always says it is an AI calling
+// voice (text → speech: Azure's native German voices for German, Vapi's otherwise). The assistant always says it is an AI calling
 // for the owner, sticks to the goal, shares only what the owner allowed, and
 // hangs up when done. Every call needs the owner's approval first.
 //
@@ -69,7 +69,14 @@ export function voiceLanguage(language: string): string | undefined {
   return VOICE_LANGS.has(base) ? base : VOICE_REGION[base];
 }
 
+// Vapi's own voices have American accents. German calls use Azure's native
+// German voices instead (through Vapi, no Azure account needed); the
+// multilingual ones also speak English if the callee switches.
+const FEMALE_VOICES = new Set(['Clara', 'Emma', 'Jess', 'Layla', 'Leah', 'Mia', 'Naina', 'Savannah', 'Tara', 'Zoe']);
 export function voiceConfig(voiceId: string, language: string) {
+  if (language.split('-')[0] === 'de') {
+    return { provider: 'azure', voiceId: FEMALE_VOICES.has(voiceId) ? 'de-DE-SeraphinaMultilingualNeural' : 'de-DE-FlorianMultilingualNeural' };
+  }
   const lang = voiceLanguage(language);
   return { provider: 'vapi', voiceId, ...(lang ? { language: lang } : {}) };
 }
@@ -266,7 +273,7 @@ export function callTools(state: RunState): Array<SdkMcpToolDefinition<any>> { /
         };
         const decision = await requestApproval({
           title: `📞 Call ${a.callee} (${req.phoneNumber})`,
-          detail: `Goal: ${a.goal}\nMay share: ${a.mayShare || '(name only)'}\nLanguage: ${req.language} · voice ${req.voiceId} · max ${req.maxMinutes} min`,
+          detail: `Goal: ${a.goal}\nMay share: ${a.mayShare || '(name only)'}\nLanguage: ${req.language} · voice ${voiceConfig(req.voiceId, req.language).voiceId} · max ${req.maxMinutes} min`,
           reason: 'The assistant says it is an AI calling for you.',
         }, state);
         if (decision !== 'approved') return text('Call not placed: not approved.');

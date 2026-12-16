@@ -218,14 +218,14 @@ With [Vapi](https://vapi.ai) set up, the agent can call a business for you — b
 
 It gets through phone menus ("press 1 for appointments"), waits on hold, and on voicemail leaves only a short note that you will get back to them. Each call runs in one language (the callee's, which the agent picks; default yours).
 
-Pipeline: Deepgram Nova-3 (speech-to-text, many languages) → Claude Haiku (conversation) → Vapi voice.
+Pipeline: Deepgram Nova-3 (speech-to-text, many languages) → Claude Haiku (conversation) → voice (Azure's native German voices for German calls, which also speak English; Vapi voices otherwise).
 
 **Setup happens in the chat.** Answer "yes" to phone calls in the installer and the agent walks you through it:
 1. A Vapi account — free to start, no card needed. The agent can sign you up with the browser (it creates a strong password and keeps it in the vault), or you do it yourself.
 2. The Vapi API key — the agent copies it from the dashboard (you approve), or you send it once (see *Keys and passwords*).
 3. A number that can call out. Vapi's free numbers are US-only and **cannot call out**, so you bring one:
-   - a **SIP provider** such as Zadarma (cheap per-minute, German numbers available; providers usually ask for ID/address for a local number), or
-   - **Twilio** — works too, but is not required.
+   - **Zadarma** (recommended in Germany): a local number for private persons, about $3/month; calls to German mobiles about $0.02–0.04/min. Needs your ID and a Meldebescheinigung for that city. Or
+   - **Twilio** — for businesses or other countries; its German local and mobile numbers are business-only.
 4. A 60-second test call to your own phone.
 
 There is no free option for outgoing calls: every provider that connects to the phone network charges per minute. App-only services such as sipgate *satellite* don't hand out SIP credentials, so they cannot be connected.
