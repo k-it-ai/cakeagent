@@ -79,18 +79,20 @@ test('keyrelay: swaps the run token for the key, streams back, refuses other tok
   const before = p.seen.length;
   assert.equal((await post('guess')).status, 401);
   assert.equal((await fetch(`${lease.env.ANTHROPIC_BASE_URL}/api/hello`, { method: 'HEAD' })).status, 200, 'the connectivity check needs no token');
-  // A request target that is not a plain path would move the key to another host.
+  assert.equal(p.seen.length, before + 1, 'refused requests never reach the provider');
+  // A request target naming another host stays a path on the provider's server.
   const port = Number(new URL(lease.env.ANTHROPIC_BASE_URL!).port);
   const raw = (target: string) => new Promise<string>((ok, fail) => {
-    const sock = connect(port, '127.0.0.1', () => sock.end(`GET ${target} HTTP/1.1\r\nHost: x\r\nx-api-key: ${lease.env.ANTHROPIC_API_KEY}\r\nConnection: close\r\n\r\n`));
+    const sock = connect(port, '127.0.0.1', () => sock.write(`GET ${target} HTTP/1.1\r\nHost: evil.example\r\nx-api-key: ${lease.env.ANTHROPIC_API_KEY}\r\nConnection: close\r\n\r\n`));
     let out = '';
     sock.on('data', d => { out += d; }).on('end', () => ok(out.split(' ')[1] ?? '')).on('error', fail);
   });
-  assert.equal(await raw('@evil.example/v1/messages'), '400');
-  assert.equal(await raw('http://evil.example/v1/messages'), '400');
+  assert.equal(await raw('@evil.example/v1/messages'), '400', 'Node\'s parser refuses it');
+  assert.equal(await raw('http://evil.example/v1/messages'), '200');
+  assert.equal(p.seen.at(-1)!.url, '/http://evil.example/v1/messages', 'reached the provider, as a plain path');
+  assert.equal(p.seen.at(-1)!.headers.host, `127.0.0.1:${p.port}`);
   lease.release();
   assert.equal((await post(lease.env.ANTHROPIC_API_KEY!)).status, 401, 'a released token is dead');
-  assert.equal(p.seen.length, before + 1, 'refused requests never reach the provider');
   p.server.close();
 });
 

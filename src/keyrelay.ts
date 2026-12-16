@@ -7,7 +7,8 @@
 // key, "Authorization: Bearer" for OpenRouter and for a subscription token
 // (checked against a local fake API for all three).
 
-import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import { createServer, request as httpRequest, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import { request as httpsRequest } from 'node:https';
 import { randomBytes } from 'node:crypto';
 import { detectProvider } from './provider.js';
 import { log } from './logger.js';
@@ -24,15 +25,15 @@ export interface Upstream {
 /** Where the real key goes, or null when there is no key in the environment to keep back. */
 export function relayUpstream(env: NodeJS.ProcessEnv = process.env): Upstream | null {
   const provider = detectProvider(env);
-  const anthropic = (env.ANTHROPIC_BASE_URL || 'https://api.anthropic.com').replace(/\/+$/, '');
+  const base = (env.ANTHROPIC_BASE_URL || 'https://api.anthropic.com').replace(/\/+$/, '');
   if (provider === 'openrouter' && env.ANTHROPIC_AUTH_TOKEN) {
-    return { envName: 'ANTHROPIC_AUTH_TOKEN', header: 'authorization', secret: env.ANTHROPIC_AUTH_TOKEN, base: anthropic, tokenPrefix: '' };
+    return { envName: 'ANTHROPIC_AUTH_TOKEN', header: 'authorization', secret: env.ANTHROPIC_AUTH_TOKEN, base, tokenPrefix: '' };
   }
   if (provider === 'api' && env.ANTHROPIC_API_KEY) {
-    return { envName: 'ANTHROPIC_API_KEY', header: 'x-api-key', secret: env.ANTHROPIC_API_KEY, base: anthropic, tokenPrefix: '' };
+    return { envName: 'ANTHROPIC_API_KEY', header: 'x-api-key', secret: env.ANTHROPIC_API_KEY, base, tokenPrefix: '' };
   }
   if (provider === 'subscription' && env.CLAUDE_CODE_OAUTH_TOKEN) {
-    return { envName: 'CLAUDE_CODE_OAUTH_TOKEN', header: 'authorization', secret: env.CLAUDE_CODE_OAUTH_TOKEN, base: anthropic, tokenPrefix: 'sk-ant-oat01-' };
+    return { envName: 'CLAUDE_CODE_OAUTH_TOKEN', header: 'authorization', secret: env.CLAUDE_CODE_OAUTH_TOKEN, base, tokenPrefix: 'sk-ant-oat01-' };
   }
   return null;
 }
@@ -40,84 +41,46 @@ export function relayUpstream(env: NodeJS.ProcessEnv = process.env): Upstream | 
 /** Every variable that may hold a model credential: never handed to Claude Code as is. */
 export const CREDENTIAL_ENV = ['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN'] as const;
 
-const MAX_BODY = 64 * 1024 * 1024;
-// Hop-by-hop, recomputed or credential headers: never copied across.
-const DROP_REQUEST = new Set(['host', 'connection', 'keep-alive', 'transfer-encoding', 'content-length', 'accept-encoding',
-  'proxy-authorization', 'proxy-connection', 'te', 'upgrade', 'x-api-key', 'authorization']);
-const DROP_RESPONSE = new Set(['connection', 'keep-alive', 'transfer-encoding', 'content-length', 'content-encoding']);
-
+const DROP = new Set(['host', 'connection', 'authorization', 'x-api-key']);
 const tokens = new Set<string>();
 let server: Server | null = null;
 let listening: Promise<number> | null = null;
 let upstream: Upstream | null = null;
 
-function presented(req: IncomingMessage, up: Upstream): string {
-  const v = req.headers[up.header];
-  const s = Array.isArray(v) ? v[0] ?? '' : v ?? '';
-  return up.header === 'authorization' ? s.replace(/^Bearer\s+/i, '') : s;
-}
-
-async function readBody(req: IncomingMessage): Promise<Buffer> {
-  const parts: Buffer[] = [];
-  let size = 0;
-  for await (const chunk of req) {
-    size += (chunk as Buffer).length;
-    if (size > MAX_BODY) throw new Error('request too large');
-    parts.push(chunk as Buffer);
-  }
-  return Buffer.concat(parts);
-}
-
-async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
-  const up = upstream;
-  if (!up) throw new Error('relay has no upstream');
+function handle(req: IncomingMessage, res: ServerResponse): void {
+  const up = upstream!;
+  const sent = String(req.headers[up.header] ?? '').replace(/^Bearer\s+/i, '');
   // Claude Code's connectivity check carries no credential.
   const hello = req.method === 'HEAD' && req.url === '/api/hello';
-  if (!hello && !tokens.has(presented(req, up))) {
-    res.writeHead(401, { 'content-type': 'application/json' });
-    res.end('{"type":"error","error":{"type":"authentication_error","message":"invalid relay token"}}');
+  if (!hello && !tokens.has(sent)) {
+    res.writeHead(401, { 'content-type': 'application/json' })
+      .end('{"type":"error","error":{"type":"authentication_error","message":"invalid relay token"}}');
     return;
   }
-  // The path is appended to the provider's base, so "@host/…" or "http://…"
-  // would move the real key to another server.
-  const target = req.url?.startsWith('/') ? new URL(up.base + req.url) : null;
-  if (!target || target.origin !== new URL(up.base).origin) {
-    res.writeHead(400, { 'content-type': 'application/json' });
-    res.end('{"type":"error","error":{"type":"invalid_request_error","message":"bad path"}}');
-    return;
-  }
-  const body = req.method === 'GET' || req.method === 'HEAD' ? undefined : await readBody(req);
-  const headers: Record<string, string> = {};
-  for (const [k, v] of Object.entries(req.headers)) {
-    if (v !== undefined && !DROP_REQUEST.has(k)) headers[k] = Array.isArray(v) ? v.join(', ') : v;
-  }
+  const headers = Object.fromEntries(Object.entries(req.headers).filter(([k]) => !DROP.has(k)));
   if (!hello) headers[up.header] = up.header === 'authorization' ? `Bearer ${up.secret}` : up.secret;
-  const abort = new AbortController();
-  res.on('close', () => { if (!res.writableEnded) abort.abort(); });
-  const r = await fetch(target, {
-    method: req.method, headers, body: body?.length ? new Uint8Array(body) : undefined, redirect: 'manual', signal: abort.signal,
+  // Host and port come from the provider's address, never from the request:
+  // whatever the request names stays a path on the provider's server.
+  const base = new URL(up.base);
+  const out = (base.protocol === 'https:' ? httpsRequest : httpRequest)({
+    host: base.hostname, port: base.port || undefined, method: req.method, headers,
+    path: base.pathname.replace(/\/+$/, '') + (req.url!.startsWith('/') ? '' : '/') + req.url,
+  }, answer => { res.writeHead(answer.statusCode ?? 502, answer.headers); answer.pipe(res); });
+  out.on('error', err => {
+    log.warn({ context: 'keyrelay', err: err.message }, 'Relay request failed');
+    if (res.headersSent) { res.destroy(); return; }
+    res.writeHead(502, { 'content-type': 'application/json' })
+      .end('{"type":"error","error":{"type":"api_error","message":"relay could not reach the provider"}}');
   });
-  const out: Record<string, string> = {};
-  r.headers.forEach((v, k) => { if (!DROP_RESPONSE.has(k)) out[k] = v; });
-  res.writeHead(r.status, out);
-  if (r.body) for await (const chunk of r.body) res.write(chunk);
-  res.end();
+  res.on('close', () => out.destroy());
+  req.pipe(out);
 }
 
 function start(): Promise<number> {
-  server = createServer((req, res) => {
-    handle(req, res).catch(err => {
-      if ((err as Error).name !== 'AbortError') log.warn({ context: 'keyrelay', err: (err as Error).message }, 'Relay request failed');
-      if (!res.headersSent) res.writeHead(502, { 'content-type': 'application/json' });
-      res.end('{"type":"error","error":{"type":"api_error","message":"relay could not reach the provider"}}');
-    });
-  });
+  server = createServer(handle);
   return new Promise((ok, fail) => {
     server!.once('error', fail);
-    server!.listen(0, '127.0.0.1', () => {
-      const a = server!.address();
-      ok(typeof a === 'object' && a ? a.port : 0);
-    });
+    server!.listen(0, '127.0.0.1', () => ok((server!.address() as { port: number }).port));
   });
 }
 
