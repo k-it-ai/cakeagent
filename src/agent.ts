@@ -183,6 +183,7 @@ async function runOnce(
   let timedOut = false;
   let apiError: string | undefined;
 
+  if (deps.signal?.aborted) throw new StoppedError();
   const controller = new AbortController();
   const started = Date.now();
   // Check the deadline periodically instead of a single timer, so time spent
@@ -192,7 +193,6 @@ async function runOnce(
     if (Date.now() - started - held > deps.settings.agentTimeoutMs) { timedOut = true; controller.abort(); }
   }, 1000);
   const onStop = () => controller.abort();
-  if (deps.signal?.aborted) throw new StoppedError();
   deps.signal?.addEventListener('abort', onStop, { once: true });
 
   let lease: RelayLease | null = null;

@@ -34,9 +34,9 @@ function add(overrides: Partial<ScheduledTask>): number {
 
 test('scheduler: failed recurring cron still advances and records the error', () => {
   const id = add({ task: 'cron-failure' });
-  const task = store.getScheduleByTaskAnyStatus('cron-failure')!;
+  const task = store.getScheduleById(id)!;
   advanceScheduledTask(task, 'boom');
-  const updated = store.getScheduleByTaskAnyStatus('cron-failure')!;
+  const updated = store.getScheduleById(id)!;
   assert.equal(updated.status, 'active');
   assert.equal(updated.lastError, 'boom');
   assert.ok(new Date(updated.nextRun).getTime() > Date.now());
@@ -44,38 +44,38 @@ test('scheduler: failed recurring cron still advances and records the error', ()
 });
 
 test('scheduler: failed interval still advances', () => {
-  add({ task: 'interval-failure', scheduleType: 'interval', scheduleValue: '60000', nextRun: new Date(Date.now() - 1000).toISOString() });
-  const task = store.getScheduleByTaskAnyStatus('interval-failure')!;
+  const id = add({ task: 'interval-failure', scheduleType: 'interval', scheduleValue: '60000', nextRun: new Date(Date.now() - 1000).toISOString() });
+  const task = store.getScheduleById(id)!;
   advanceScheduledTask(task, 'network');
-  const updated = store.getScheduleByTaskAnyStatus('interval-failure')!;
+  const updated = store.getScheduleById(id)!;
   assert.equal(updated.status, 'active');
   assert.equal(updated.lastError, 'network');
   assert.ok(new Date(updated.nextRun).getTime() > Date.now() + 30_000);
 });
 
 test('scheduler: invalid interval pauses instead of retrying forever', () => {
-  add({ task: 'bad-interval', scheduleType: 'interval', scheduleValue: '0' });
-  const task = store.getScheduleByTaskAnyStatus('bad-interval')!;
+  const id = add({ task: 'bad-interval', scheduleType: 'interval', scheduleValue: '0' });
+  const task = store.getScheduleById(id)!;
   advanceScheduledTask(task, 'bad');
-  const updated = store.getScheduleByTaskAnyStatus('bad-interval')!;
+  const updated = store.getScheduleById(id)!;
   assert.equal(updated.status, 'paused');
   assert.equal(updated.lastError, 'bad');
 });
 
 test('scheduler: invalid cron pauses', () => {
-  add({ task: 'bad-cron', scheduleValue: 'not cron' });
-  const task = store.getScheduleByTaskAnyStatus('bad-cron')!;
+  const id = add({ task: 'bad-cron', scheduleValue: 'not cron' });
+  const task = store.getScheduleById(id)!;
   advanceScheduledTask(task, 'bad');
-  const updated = store.getScheduleByTaskAnyStatus('bad-cron')!;
+  const updated = store.getScheduleById(id)!;
   assert.equal(updated.status, 'paused');
   assert.equal(updated.lastError, 'bad');
 });
 
 test('scheduler: one-shot completes after a failed attempt', () => {
-  add({ task: 'once-failure', scheduleType: 'once', scheduleValue: new Date().toISOString(), recurring: false });
-  const task = store.getScheduleByTaskAnyStatus('once-failure')!;
+  const id = add({ task: 'once-failure', scheduleType: 'once', scheduleValue: new Date().toISOString(), recurring: false });
+  const task = store.getScheduleById(id)!;
   advanceScheduledTask(task, 'failed once');
-  const updated = store.getScheduleByTaskAnyStatus('once-failure')!;
+  const updated = store.getScheduleById(id)!;
   assert.equal(updated.status, 'completed');
   assert.equal(updated.lastError, 'failed once');
 });

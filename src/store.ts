@@ -246,7 +246,7 @@ export function searchMessages(
 
 // --- Sessions ---
 
-/** The chat's Claude Code session id ('' after /new). */
+/** The chat's Claude Code session id ('' after /reset). */
 export function getSession(): string | null {
   return getKv('session');
 }
@@ -312,15 +312,6 @@ export function deleteSchedule(id: number): void {
 
 export function getMissedSchedules(now: string): ScheduledTask[] {
   return db.prepare(`${SCHEDULE_SELECT} WHERE next_run < ? AND status = 'active'`).all(now) as ScheduledTask[];
-}
-
-/** Test helper: a schedule by its task text, whatever its status. */
-export function getScheduleByTaskAnyStatus(taskDescription: string): ScheduledTask | undefined {
-  return db.prepare(
-    `${SCHEDULE_SELECT} WHERE task = ?
-     ORDER BY CASE status WHEN 'active' THEN 0 WHEN 'paused' THEN 1 ELSE 2 END, id DESC
-     LIMIT 1`,
-  ).get(taskDescription) as ScheduledTask | undefined;
 }
 
 export function getScheduleBySystemKey(systemKey: string): ScheduledTask | undefined {
@@ -432,6 +423,8 @@ export function pruneOldData(retentionDays = 30): void {
   db.prepare(`DELETE FROM messages WHERE timestamp < ?`).run(cutoff);
   db.prepare(`DELETE FROM audit_log WHERE created_at < datetime('now', ? || ' days')`).run(-retentionDays);
   db.prepare(`DELETE FROM rate_limits WHERE window_start < ?`).run(cutoff);
+  // Finished one-shot tasks (reminders, mail routines).
+  db.prepare(`DELETE FROM schedules WHERE status = 'completed' AND last_run < ?`).run(new Date(cutoff).toISOString());
   // Keep the sequence table bounded. sqlite_sequence retains the high-water
   // mark, so pruning old rows cannot make ids get reused.
   db.prepare(`DELETE FROM message_seq WHERE id < (SELECT COALESCE(MAX(id), 0) - 1000 FROM message_seq)`).run();
@@ -574,18 +567,12 @@ export function setKv(key: string, value: string): void {
 // --- Audit Helpers ---
 
 export function hasRecentAuditEvent(event: string, sinceMs: number): boolean {
-  // SQLite's datetime('now') uses "YYYY-MM-DD HH:MM:SS", not ISO "…T…Z".
-  // Comparing against toISOString() made recent events invisible for the whole
-  // window (the string always sorted below the stored timestamp). Timestamps
-  // have one-second precision, so use >= to avoid losing an event that landed
-  // in the same second as the cutoff.
+  // created_at is SQLite's "YYYY-MM-DD HH:MM:SS" (UTC, whole seconds): compare
+  // in that format, with >= so an event in the cutoff second still counts.
   const cutoff = new Date(Date.now() - sinceMs).toISOString().slice(0, 19).replace('T', ' ');
   const row = db.prepare(`SELECT 1 FROM audit_log WHERE event = ? AND created_at >= ? LIMIT 1`).get(event, cutoff);
   return !!row;
 }
-
-// --- Cleanup ---
-
 
 export function closeDb(): void {
   db?.close();

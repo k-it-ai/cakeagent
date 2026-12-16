@@ -70,7 +70,7 @@ interface ToolDeps {
 }
 
 // Files the agent may return to the user. Generated/user files live in the
-// group folder, downloads, or data/tmp. Config, memory, credentials, database,
+// workspace, downloads, or data/tmp. Config, memory, credentials, database,
 // and runtime prompts are deliberately excluded even though they are readable
 // by the agent — sending them would turn a prompt-injection bug into an
 // exfiltration primitive.
@@ -147,40 +147,22 @@ async function readLimitedText(res: Response, maxBytes = MAX_FETCH_BYTES): Promi
   return Buffer.concat(chunks.map(c => Buffer.from(c))).toString('utf-8');
 }
 
+/** Page text for the agent: scripts, styles, comments and tags removed, common entities decoded once. */
 export function htmlToText(html: string): string {
-  // Single-pass, non-backtracking HTML-to-text to avoid ReDoS and double-decoding.
-  // Order: strip scripts/styles → strip tags → decode entities (once, longest-first).
-  let text = html;
-  // Remove <script>...</script> and <style>...</style> blocks
-  // Tolerant end tags: allow whitespace around </ and tag name (e.g., </ script >, </script >)
-  text = text.replace(/<script\b[^>]*>[\s\S]*?<\s*\/\s*script\b[^>]*>/gi, ' ');
-  text = text.replace(/<style\b[^>]*>[\s\S]*?<\s*\/\s*style\b[^>]*>/gi, ' ');
-  // Remove remaining tags — robust pattern handles attributes with >, comments, etc.
-  // Not a security sanitizer; input is from validated URLs via safeFetch().
-  // This regex handles: normal tags, attributes with quoted >, <!-- comments -->, <!DOCTYPE>, <?xml?>.
-  text = text.replace(/<!--[\s\S]*?-->/g, ' ');            // HTML comments
-  text = text.replace(/<!DOCTYPE[^>]*>/gi, ' ');              // DOCTYPE
-  text = text.replace(/<\?[\s\S]*?\?>/g, ' ');            // XML/processing instructions
-  text = text.replace(/<[^>]*>/g, ' ');                       // Tags (simplified, input is trusted)
-  // Note: <[^>]*> is acceptable here because:
-  // 1. Input comes from safeFetch() with DNS pinning + URL validation
-  // 2. Output is plain-text display, not re-rendered as HTML
-  // 3. No user-controlled HTML injection vector exists
-
-  // Decode entities — longest first to avoid double-decoding (e.g., &lt; → < → <)
-  const entities: [RegExp, string][] = [
-    [/&/gi, '&'],
-    [/</gi, '<'],
-    [/>/gi, '>'],
-    [/"/gi, '"'],
-    [/'/g, "'"],
-    [/&nbsp;/gi, ' '],
-  ];
-  for (const [re, repl] of entities) {
-    text = text.replace(re, repl);
-  }
-  // Collapse whitespace
-  return text.replace(/\s+/g, ' ').trim();
+  const named: Record<string, string> = { lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ', amp: '&' };
+  return html
+    .replace(/<(script|style)\b[^>]*>[\s\S]*?<\s*\/\s*\1\b[^>]*>/gi, ' ')
+    .replace(/<!--[\s\S]*?-->/g, ' ')
+    .replace(/<[!?][^>]*>/g, ' ')
+    .replace(/<[^>]*>/g, ' ')
+    // One pass, so "&amp;lt;" becomes "&lt;", not "<".
+    .replace(/&(?:#(\d{1,7})|#x([0-9a-f]{1,6})|([a-z]+));/gi, (m, dec, hex, name) => {
+      if (name) return named[name.toLowerCase()] ?? m;
+      const cp = dec ? Number(dec) : parseInt(hex, 16);
+      return cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : m;
+    })
+    .replace(/\s+/g, ' ')
+    .trim();
 }
 
 interface RegistryServer {
@@ -716,7 +698,7 @@ export function createTools(
             parsed = args.value;
           }
 
-          if (k === 'morningCheckinCron' || k === 'dreamCron') {
+          if (k === 'morningCheckinCron' || k === 'eveningNoteCron' || k === 'dreamCron') {
             if (typeof parsed === 'string' && parsed.trim() !== '' && !parseCronExpression(parsed)) {
               return { content: [{ type: 'text' as const, text: `Invalid cron expression: "${parsed}". Use an empty string to disable.` }] };
             }
@@ -757,7 +739,7 @@ export function createTools(
 
       tool(
         'install_skill',
-        'Install a skill from skills.sh. Skills provide knowledge and CLI tools for services like Gmail, Outlook, Slack. Browse https://skills.sh to find skills, then install by source identifier.',
+        'Install a skill from skills.sh: know-how and CLI recipes for a service that has no MCP server. Browse https://skills.sh to find skills, then install by source identifier.',
         {
           source: z.string().max(300).describe('skills.sh identifier: "owner/repo/skill" (e.g., "dandcg/claude-skills/outlook")'),
         },

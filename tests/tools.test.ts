@@ -111,3 +111,11 @@ test('delete_schedule: a tainted run cannot delete without the owner', async () 
   assert.equal(plain.cards(), 0);
 });
 
+
+test('web_fetch text: tags, scripts and comments go, entities are decoded once', async () => {
+  const { htmlToText } = await import('../src/tools.js');
+  assert.equal(htmlToText('<p>Fish &amp; chips &lt;3 &quot;ok&quot;</p>'), 'Fish & chips <3 "ok"');
+  assert.equal(htmlToText('a &amp;lt; b'), 'a &lt; b');
+  assert.equal(htmlToText('<script>x</script><style>y</style><!-- c --><!DOCTYPE html>Caf&#233; &#x2014; &euro;'), 'Café — &euro;');
+  assert.equal(htmlToText('<a href="x">link</a>&nbsp;text'), 'link text');
+});
