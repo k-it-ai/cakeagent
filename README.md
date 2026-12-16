@@ -185,7 +185,7 @@ It can search and read mail, save attachments, draft replies and send from your 
 
 **Mail routines** — standing instructions such as "when the bank sends a statement, file it" or "when Anna writes, put her requests on my list". You confirm each routine on a card. A routine only runs for mail whose sender your mail provider verified (DMARC/DKIM), at most 10 times a day, and anything outgoing still asks you.
 
-Connect them in the chat ("connect my mail"). Built-in settings: Gmail, iCloud, GMX, WEB.DE, Yahoo and Fastmail; any other provider works with its server names. Outlook.com and Hotmail need OAuth and are not supported yet. The login is tested before anything is saved; settings go to the database, passwords to the encrypted vault. Settings in `.env` still work and take precedence.
+Connect them in the chat ("connect my mail"). Built-in settings: Gmail, iCloud, GMX, WEB.DE, Yahoo and Fastmail; any other provider works with its server names. Outlook.com, Hotmail and Microsoft 365 accept no passwords for mail apps: the agent adds the community Microsoft 365 integration (MCP) instead, and you sign in with a code on your phone. It works when you ask in chat; mail watching and draft cards need an IMAP account. The login is tested before anything is saved; settings go to the database, passwords to the encrypted vault. Settings in `.env` still work and take precedence.
 
 ### Receipts and documents
 
