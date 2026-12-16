@@ -47,7 +47,8 @@ src/restore.ts      — setup_backup / restore_backup tools; restore into data/.
 src/jobs.ts         — Root jobs (cakeagent-job@<name>: update, browser, privsep, cloudtools, voice): server_job tool, status polling, onJobDone follow-ups
 src/update.ts       — Safe update: signed tags (optional), tests, rollback, health marker
 src/privsep.ts      — Opt-in: spawn Claude Code as cakeagent-agent via sudo
-src/mcpproxy.ts     — Under privsep: external MCP servers run as cakeagent-mcp (sudo), relayed in-process (McpServer per run, pooled clients)
+src/mcpproxy.ts     — Hosted MCP servers always, local ones under privsep (as cakeagent-mcp via sudo): relayed in-process (McpServer per run, pooled clients)
+src/mcpauth.ts      — Hosted MCP sign-in: OAuth with PKCE, loopback redirect pasted/shared back (oauth_reply), client + tokens in the vault
 src/rules.ts        — Approval rules (allow/ask/block per MCP tool or integration), never-allow list, /rules, set_rule
 src/tasks.ts        — Tasks (todo/waiting/promised), /tasks buttons (tk:), offer_ideas (id:)
 src/routines.ts     — Mail routines: verified sender (Authentication-Results), daily cap, one-shot tainted task
@@ -158,4 +159,5 @@ npm test             # Run test suite (tsx)
 - **Privilege split (opt-in)**: `setup.sh privsep` + `CAKEAGENT_AGENT_USER` → Claude Code spawned via `sudo -u cakeagent-agent` (env names only in argv); data/ closed to it except tmp/downloads. Stops the service and both users' processes first, refuses symlinked top-level dirs, and changes ownership/ACLs with `find ! -type l` (no symlink following as root)
 - **Signed updates (optional)**: `/etc/cakeagent/allowed_signers` → only SSH-signed `v*` tags are installed. Trust decisions run as root in a root-only bare mirror (`/var/lib/cakeagent/release.git`) fetched from `/etc/cakeagent/upstream` (https only), with system/global config ignored, hooks off, replace refs off and `gpg.ssh.program` pinned; the verified commit reaches the checkout as a bundle, and the helper + unit are taken from the mirror, never from the agent-writable checkout
 - Prompt-injection regression tests in `tests/injection.test.ts`
+- **Hosted MCP servers**: `connect_service` (approval card) → provider sign-in link → owner pastes/shares the loopback address back (captured like a secret) → state + PKCE checked → tokens in the vault (`oauth.<name>`). The orchestrator relays every hosted server (never Claude Code), all requests through `safeFetch` (https, public addresses, pinned DNS). Package keys go to `install_tool` as `vault:<name>`, never in plain text
 - MCP external servers: commands npx/node/python/python3/uvx and `podman run` only (no docker; no exec/cp/rm, no host or other-container namespaces); `.mcp.json` symlink refused; dangerous env (`LD_PRELOAD`, `NODE_OPTIONS`, etc.) and args (`-e`, `-c`, `--privileged`, `-v`, `--mount`, `--env-file`) blocked; registry metadata marked untrusted
