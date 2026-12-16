@@ -25,7 +25,7 @@ import { secretTools, initSecretCapture, interceptSecret, cancelAllCaptures } fr
 import { initVoice, transcribeAudio, synthesizeSpeech, checkVoiceDeps, edgeTtsPath } from './voice.js';
 import { createTelegramChannel, acquireTelegramLock } from '../channels/telegram.js';
 import { log } from './logger.js';
-import { ensureSharedDir, sharedMode, untrustedBlock, writeNewFile } from './security.js';
+import { ensureSharedDir, readFileNoFollow, sharedMode, untrustedBlock, writeNewFile } from './security.js';
 import { agentUser } from './privsep.js';
 import { startWatchdog } from './watchdog.js';
 import { existsSync, writeFileSync, readFileSync, mkdirSync, statSync, chmodSync, lstatSync } from 'node:fs';
@@ -67,37 +67,41 @@ function loadConfig(): Config {
   const envPath = resolve('.env');
   const env: Record<string, string> = {};
 
-  if (existsSync(envPath)) {
-    // In production systemd reads root-owned .env via EnvironmentFile and
-    // passes it in process.env; the service user intentionally may not be able
-    // to read the file. Fall back to process.env when direct reads are denied.
-    try {
-      const st = statSync(envPath);
-      if ((st.mode & 0o777) !== 0o600) {
-        log.error({ context: 'config', path: envPath, mode: (st.mode & 0o777).toString(8) }, '.env must be 0600 (root:root); refusing to start');
-        process.exit(1);
-      }
-      for (const line of readFileSync(envPath, 'utf-8').split('\n')) {
-        const trimmed = line.trim();
-        if (!trimmed || trimmed.startsWith('#')) continue;
-        const eq = trimmed.indexOf('=');
-        if (eq === -1) continue;
-        let key = trimmed.slice(0, eq).trim();
-        if (key.startsWith('export ')) key = key.slice(7).trim();
-        let val = trimmed.slice(eq + 1).trim();
-        if (!val.startsWith('"') && !val.startsWith("'")) {
-          const commentIdx = val.indexOf(' #');
-          if (commentIdx > 0) val = val.slice(0, commentIdx).trim();
-        }
-        if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
-          val = val.slice(1, -1);
-        }
-        env[key] = val;
-      }
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== 'EACCES') throw err;
-      log.warn({ context: 'config' }, '.env is not readable by the service user; using systemd-provided environment');
+  // In production systemd reads root-owned .env via EnvironmentFile and
+  // passes it in process.env; the service user intentionally may not be able
+  // to read the file. Fall back to process.env when direct reads are denied.
+  try {
+    // The mode is checked on the file that is read, not on the path.
+    const { text, mode } = readFileNoFollow(envPath);
+    if ((mode & 0o777) !== 0o600) {
+      log.error({ context: 'config', path: envPath, mode: (mode & 0o777).toString(8) }, '.env must be 0600 (root:root); refusing to start');
+      process.exit(1);
     }
+    for (const line of text.split('\n')) {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith('#')) continue;
+      const eq = trimmed.indexOf('=');
+      if (eq === -1) continue;
+      let key = trimmed.slice(0, eq).trim();
+      if (key.startsWith('export ')) key = key.slice(7).trim();
+      let val = trimmed.slice(eq + 1).trim();
+      if (!val.startsWith('"') && !val.startsWith("'")) {
+        const commentIdx = val.indexOf(' #');
+        if (commentIdx > 0) val = val.slice(0, commentIdx).trim();
+      }
+      if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+        val = val.slice(1, -1);
+      }
+      env[key] = val;
+    }
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === 'ELOOP') {
+      log.error({ context: 'config', path: envPath }, '.env is a symlink; refusing to start');
+      process.exit(1);
+    }
+    if (code === 'EACCES') log.warn({ context: 'config' }, '.env is not readable by the service user; using systemd-provided environment');
+    else if (code !== 'ENOENT') throw err;
   }
 
   const get = (key: string): string | undefined => process.env[key] || env[key];

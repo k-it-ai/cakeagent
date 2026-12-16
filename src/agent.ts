@@ -2,9 +2,8 @@ import { query } from '@anthropic-ai/claude-agent-sdk';
 import { agentUser, makeSpawner } from './privsep.js';
 import { mcpUser, relayServers } from './mcpproxy.js';
 import type { HookCallbackMatcher } from '@anthropic-ai/claude-agent-sdk';
-import { readFileSync, existsSync, lstatSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { isPathInside } from './security.js';
+import { isPathInside, readFileNoFollow } from './security.js';
 import type { AgentRunParams, CakeSettings } from './types.js';
 import { log } from './logger.js';
 import { leaseRelay, type RelayLease } from './keyrelay.js';
@@ -158,17 +157,16 @@ async function runOnce(
   if (!isPathInside(resolve(deps.groupsDir), groupPath)) throw new Error('Group folder escapes groups directory');
 
   let externalMcp: Record<string, unknown> = {};
-  if (existsSync(MCP_JSON_PATH)) {
-    try {
-      if (lstatSync(MCP_JSON_PATH).isSymbolicLink()) {
-        throw new Error('.mcp.json is a symlink');
-      }
-      const raw = JSON.parse(readFileSync(MCP_JSON_PATH, 'utf-8'));
-      if (raw?.mcpServers && typeof raw.mcpServers === 'object' && !Array.isArray(raw.mcpServers)) {
-        externalMcp = raw.mcpServers;
-      }
-    } catch (err) {
-      log.error({ context: 'agent', err: (err as Error).message }, '.mcp.json is corrupt — starting without external MCP servers');
+  try {
+    const raw = JSON.parse(readFileNoFollow(MCP_JSON_PATH).text);
+    if (raw?.mcpServers && typeof raw.mcpServers === 'object' && !Array.isArray(raw.mcpServers)) {
+      externalMcp = raw.mcpServers;
+    }
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code !== 'ENOENT') {
+      const why = code === 'ELOOP' ? '.mcp.json is a symlink' : (err as Error).message;
+      log.error({ context: 'agent', err: why }, '.mcp.json is corrupt — starting without external MCP servers');
     }
   }
   // Constrained maintenance runs do not need third-party MCP servers and must

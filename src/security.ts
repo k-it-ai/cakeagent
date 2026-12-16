@@ -1,4 +1,4 @@
-import { chmodSync, mkdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, constants, fstatSync, mkdirSync, openSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { isIP } from 'node:net';
 import { basename, dirname, join, resolve, sep } from 'node:path';
 import { agentUser } from './privsep.js';
@@ -144,4 +144,20 @@ export function writeNewFile(path: string, data: string | Uint8Array, mode = 0o6
   if (canonicalPath(dir) !== dir) throw new Error(`Refusing to write through a symlinked folder: ${dir}`);
   rmSync(path, { force: true });
   writeFileSync(path, data, { mode, flag: 'wx' });
+}
+
+/**
+ * Read a file through one open descriptor: a symlink at the path fails with
+ * ELOOP, and the mode is that of the file actually read, so nothing can be
+ * swapped in between a check and the read. A missing file fails with ENOENT.
+ */
+export function readFileNoFollow(path: string): { text: string; mode: number } {
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile()) throw Object.assign(new Error(`${path} is not a regular file`), { code: 'EINVAL' });
+    return { text: readFileSync(fd, 'utf-8'), mode: st.mode };
+  } finally {
+    closeSync(fd);
+  }
 }

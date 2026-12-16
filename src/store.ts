@@ -1,5 +1,5 @@
 import Database from 'better-sqlite3';
-import { readFileSync, writeFileSync, existsSync, mkdirSync, renameSync, unlinkSync, lstatSync, openSync, fstatSync, closeSync, constants } from 'node:fs';
+import { readFileSync, writeFileSync, existsSync, mkdirSync, renameSync, unlinkSync, openSync, fstatSync, closeSync, constants } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
 import type { IncomingMessage, RegisteredGroup, ScheduledTask, CakeSettings } from './types.js';
@@ -7,7 +7,7 @@ import {
   CakeSettingsSchema, DEFAULT_SETTINGS, normalizeSettings, redactSecrets,
   MAX_SKILL_BYTES,
 } from './types.js';
-import { isPathInside, canonicalPath } from './security.js';
+import { isPathInside, canonicalPath, readFileNoFollow } from './security.js';
 import { log } from './logger.js';
 
 let db: Database.Database;
@@ -437,16 +437,8 @@ export function countAuditEvents(since: string): Map<string, number> {
 
 export function loadSettings(): CakeSettings {
   const path = join(dataDir, 'settings.json');
-  if (!existsSync(path)) {
-    saveSettings(DEFAULT_SETTINGS);
-    return { ...DEFAULT_SETTINGS };
-  }
   try {
-    if (lstatSync(path).isSymbolicLink()) {
-      log.error({ context: 'store', path }, 'settings.json is a symlink — refusing to read it');
-      return { ...DEFAULT_SETTINGS };
-    }
-    const raw: unknown = JSON.parse(readFileSync(path, 'utf-8'));
+    const raw: unknown = JSON.parse(readFileNoFollow(path).text);
     const { settings, issues } = normalizeSettings(raw);
     if (issues.length > 0) {
       log.warn({ context: 'store', issues }, 'settings.json contained invalid values — repaired');
@@ -455,7 +447,10 @@ export function loadSettings(): CakeSettings {
     }
     return settings;
   } catch (err) {
-    log.error({ context: 'store', err: (err as Error).message }, 'settings.json is corrupt — using defaults');
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT') saveSettings(DEFAULT_SETTINGS);
+    else if (code === 'ELOOP') log.error({ context: 'store', path }, 'settings.json is a symlink — refusing to read it');
+    else log.error({ context: 'store', err: (err as Error).message }, 'settings.json is corrupt — using defaults');
     return { ...DEFAULT_SETTINGS };
   }
 }
@@ -533,13 +528,8 @@ interface SkillMeta {
 
 export function loadSkillIndex(): Record<string, SkillMeta> {
   const path = join(dataDir, 'skills', 'index.json');
-  if (!existsSync(path)) return {};
   try {
-    if (lstatSync(path).isSymbolicLink()) {
-      log.error({ context: 'store', path }, 'skills/index.json is a symlink — refusing to read it');
-      return {};
-    }
-    const raw: unknown = JSON.parse(readFileSync(path, 'utf-8'));
+    const raw: unknown = JSON.parse(readFileNoFollow(path).text);
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
     const out: Record<string, SkillMeta> = Object.create(null) as Record<string, SkillMeta>;
     for (const [name, value] of Object.entries(raw as Record<string, unknown>)) {
@@ -561,7 +551,9 @@ export function loadSkillIndex(): Record<string, SkillMeta> {
     }
     return out;
   } catch (err) {
-    log.error({ context: 'store', err: (err as Error).message }, 'skills/index.json is corrupt — treating as empty');
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === 'ELOOP') log.error({ context: 'store', path }, 'skills/index.json is a symlink — refusing to read it');
+    else if (code !== 'ENOENT') log.error({ context: 'store', err: (err as Error).message }, 'skills/index.json is corrupt — treating as empty');
     return {};
   }
 }
@@ -598,7 +590,7 @@ export function readSkill(name: string): string | null {
   // reader (and host-side edits are possible even if the agent cannot write).
   // O_NOFOLLOW also closes the race where the path is swapped to a symlink
   // after canonicalPath ran.
-  if (!isPathInside(skillsDir, real) || !existsSync(real)) return null;
+  if (!isPathInside(skillsDir, real)) return null;
   let fd: number;
   try {
     fd = openSync(real, constants.O_RDONLY | constants.O_NOFOLLOW);

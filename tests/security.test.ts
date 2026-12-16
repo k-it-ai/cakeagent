@@ -3,8 +3,9 @@ import assert from 'node:assert/strict';
 import { sanitizeMemory, redactSecrets, INJECTION_PATTERNS, CREDENTIAL_PATTERNS } from '../src/types.js';
 import { findBashDeny, findProtectedPath, findSensitivePath, isUnsafeGlob, normalizeCommand } from '../src/hooks.js';
 import { isSafeOutboundUrl, isAllowedOutboundFile, isDangerousMcpInvocation, isSafeMcpEnvEntry } from '../src/tools.js';
-import { isPublicIpAddress, canonicalPath } from '../src/security.js';
+import { isPublicIpAddress, canonicalPath, readFileNoFollow } from '../src/security.js';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync, symlinkSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -718,4 +719,23 @@ test('bash: deny rules stay fast on hostile input; overlong commands are refused
   assert.ok(findBashDeny('echo ' + 'a'.repeat(20_001)));
   for (const c of ['env -0', 'env -u FOO', 'env -u FOO -0']) assert.ok(findBashDeny(c), c);
   for (const c of ['env -u FOO npm test', 'env NODE_ENV=production npm run build']) assert.equal(findBashDeny(c), null, c);
+});
+
+test('readFileNoFollow: reads the file it checks; links, folders and pipes are refused', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'cakeagent-nofollow-'));
+  try {
+    writeFileSync(join(dir, 'real'), 'A=1\n', { mode: 0o600 });
+    const r = readFileNoFollow(join(dir, 'real'));
+    assert.equal(r.text, 'A=1\n');
+    assert.equal(r.mode & 0o777, 0o600);
+    symlinkSync(join(dir, 'real'), join(dir, 'link'));
+    const code = (fn: () => unknown) => { try { fn(); return 'none'; } catch (e) { return (e as NodeJS.ErrnoException).code; } };
+    assert.equal(code(() => readFileNoFollow(join(dir, 'link'))), 'ELOOP');
+    assert.equal(code(() => readFileNoFollow(join(dir, 'missing'))), 'ENOENT');
+    assert.equal(code(() => readFileNoFollow(dir)), 'EINVAL');
+    execFileSync('mkfifo', [join(dir, 'pipe')]);
+    assert.equal(code(() => readFileNoFollow(join(dir, 'pipe'))), 'EINVAL', 'a pipe must not block the read');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

@@ -11,7 +11,7 @@ A personal AI agent you can actually read — around 13,000 lines of TypeScript 
 
 CakeAgent connects Claude to Telegram and gives it tools, voice, scheduling, file access, web fetch, and code execution. It can also read and send your mail, keep your calendar, file receipts, make phone calls and browse the web — each one asks you before it acts for you. New capabilities come from two ecosystems: **MCP** (runtime tool servers) and **skills.sh** (knowledge-driven CLI integrations). Ask "add Google Calendar" in chat and it installs itself.
 
-Runs as a single Node.js 22+ process under a dedicated system user. No web UI, no open ports. (The optional browser runs in a rootless Podman container.)
+Runs as a single Node.js 22+ process under a dedicated system user. No web UI, no open ports (the model-key relay listens on 127.0.0.1 only). The optional browser runs in a rootless Podman container.
 
 ---
 
@@ -102,7 +102,7 @@ Admin steps that need root run as short-lived systemd jobs (`cakeagent-job@<name
 sudo bash /opt/cakeagent/setup.sh uninstall
 ```
 
-Removes the service and root jobs, the `cakeagent` users, the sudoers entry, the vault key, the update mirror and `/opt/cakeagent` entirely (data included; restore from a backup if you reinstall). System packages stay.
+Removes the service and root jobs, the `cakeagent` users, the sudoers entry, the vault key, the update mirror, `/opt/cakeagent-docs`, `/opt/cakeagent-whisper` and `/opt/cakeagent` entirely (data included; restore from a backup if you reinstall). System packages stay.
 
 ---
 
@@ -126,7 +126,7 @@ Removes the service and root jobs, the `cakeagent` users, the sudoers entry, the
        │              Tool Layer                   │
        │                                           │
        │  ┌─────────────┐ ┌───────────┐ ┌───────┐  │
-       │  │ ~50 Built-in│ │ External  │ │Skills │  │
+       │  │ ~70 Built-in│ │ External  │ │Skills │  │
        │  │  MCP Tools  │ │ MCP (.mcp)│ │(.sh)  │  │
        │  └─────────────┘ └───────────┘ └───────┘  │
        └───────────────────────────────────────────┘
@@ -292,7 +292,7 @@ CakeAgent:  Installed. Available now.
 | `list_audit_events` | What was blocked, approved or installed (main only) |
 | `connect_mail` / `connect_calendar` / `connect_drive` | Connect mail, calendar and a cloud drive from the chat |
 | `setup_backup` / `restore_backup` | Encrypted backup to your drive; restore a snapshot |
-| `server_job` | Root jobs on a button: update, browser, privilege split, cloud tools |
+| `server_job` | Root jobs on a button: update, browser, privilege split, cloud tools, voice |
 | `ask_owner` | Ask you a yes/no question with buttons and wait for the answer |
 | `task_add` / `task_list` / `task_done` / `task_update` / `offer_ideas` | Tasks and follow-ups; ideas with ➕ buttons |
 | `mail_routine` | Standing instructions for incoming (verified) mail |
@@ -313,13 +313,12 @@ CakeAgent:  Installed. Available now.
 | `ask_secret` / `forget_secret` | Collect a key from you without it entering the chat history |
 | `create_login` / `list_logins` | Website accounts with generated passwords (vault) |
 | `browse` | Isolated browser (when set up), incl. hand-off to you |
-| `search_messages` / `list_audit_events` | Full-text message search (FTS5) and security audit review |
 
 ---
 
 ## Security
 
-CakeAgent gives Claude real system access — it installs packages, manages services, writes files, runs bash, and adds integrations. Five independent layers ensure this works without making the server a target.
+CakeAgent gives Claude real system access — it installs packages, manages services, writes files, runs bash, and adds integrations. Independent layers keep this from making the server a target:
 
 | Layer | What it does |
 |-------|-------------|
@@ -373,13 +372,14 @@ Every tool call is logged to the SQLite `audit_log` table. Injection attempts ar
 sudo bash /opt/cakeagent/setup.sh update    # Same as /update, plus a health check after restart
 sudo bash /opt/cakeagent/setup.sh browser   # Install Podman and build the browser container
 sudo bash /opt/cakeagent/setup.sh privsep   # Run the agent as a second, weaker user
+sudo bash /opt/cakeagent/setup.sh voice     # Speech recognition (ffmpeg, whisper.cpp, model)
 sudo journalctl -u cakeagent -f             # Live logs
 sudo systemctl status cakeagent             # Service status
 ```
 
 ### Updates
 
-`/update` and `setup.sh update` fetch, build and run the test suite before restarting. If the build or tests fail, the previous version is restored. The new version must also report healthy within 90 seconds, or it is rolled back. The database is copied before the restart (service stopped) and put back on a rollback, so a migration can't strand the old version. `/update` runs `setup.sh update` as a root job, so installer changes (root helper, service file, system packages) are applied too, and the result is reported in the chat after the restart. Servers installed before root jobs existed need `sudo bash /opt/cakeagent/setup.sh update` over SSH once; until then `/update` updates the bot's code only and says so.
+`/update` and `setup.sh update` fetch, build and run the test suite before restarting. If the build or tests fail, the previous version is restored. The new version must also report healthy within 90 seconds, or it is rolled back. The database is copied before the restart (service stopped) and put back on a rollback, so a migration can't strand the old version. `/update` runs `setup.sh update` as a root job, so installer changes (root helper, service file, system packages) are applied too, and the result is reported in the chat after the restart.
 
 **Signed releases (optional).** Put your SSH public key in a root-owned file and the server installs only release tags you signed:
 
@@ -416,4 +416,4 @@ The agent downloads the snapshot, checks the database and re-encrypts saved deta
 
 CakeAgent is intentionally small. Before adding a feature, ask: can the agent do this via an MCP server instead? If yes, don't add it to the codebase.
 
-You can read the entire source in an hour. Please do before submitting a PR.
+You can read the entire source in an afternoon. Please do before submitting a PR.
