@@ -152,7 +152,7 @@ export function addWatch(w: { item: string; url: string; target?: number; curren
   const cron = `${randomInt(0, 60)} 10 * * *`;
   const next = computeNextCronRun(parseCronExpression(cron)!, now)!;
   const scheduleId = addSchedule({
-    groupFolder: 'main', chatId, task: watchPrompt(getWatch(id)!), scheduleType: 'cron', scheduleValue: cron,
+    chatId, task: watchPrompt(getWatch(id)!), scheduleType: 'cron', scheduleValue: cron,
     contextMode: 'isolated', nextRun: next.toISOString(), status: 'active', recurring: true, system: false, systemKey: null,
   });
   db().prepare('UPDATE price_watches SET schedule_id = ? WHERE id = ?').run(scheduleId, id);

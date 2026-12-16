@@ -304,25 +304,21 @@ const SYSTEM_TASKS: Array<{
   key: string;
   settingsField: 'morningCheckinCron' | 'dreamCron' | 'eveningNoteCron';
   task: string;
-  contextMode: 'group' | 'isolated';
 }> = [
   {
     key: 'system:morning-checkin',
     settingsField: 'morningCheckinCron',
     task: 'Morning brief. Check watch_digest (sinceHours 14), today\'s calendar (calendar_list, if available), list_schedules and task_list. For each of today\'s meetings with other people, run one search_mail (the person or the meeting title), read_mail the latest match if it looks relevant, and add at most one line of prep: what is open or was last agreed. Send one short, friendly message with: today\'s appointments (with that prep line), tasks due today or overdue, things the owner is waiting on that have gone quiet (offer to send a polite nudge), mail that needs attention, and any deadlines. Skip empty sections. Be concise. Then, only if you have something genuinely useful for today or the weekend (from memory, calendar gaps, open tasks), call offer_ideas with 1–3 concrete ideas.',
-    contextMode: 'isolated',
   },
   {
     key: 'system:evening-note',
     settingsField: 'eveningNoteCron',
     task: 'Evening note. Be humble, warm and brief — a thoughtful friend, not a report. Open with a natural greeting such as "Good evening" and vary it from day to day. Look at watch_digest (sinceHours 12), tomorrow\'s calendar (calendar_list, if available), list_schedules, open tasks (task_list) and upcoming due dates (list_receipts). Mention only what is useful for tonight or tomorrow morning, at most one gentle suggestion. If there is nothing worth saying, send a short kind good-night line. Use send_message exactly once.',
-    contextMode: 'isolated',
   },
   {
     key: 'system:dream',
     settingsField: 'dreamCron',
     task: 'Tidy memory. The [MEMORY] block lists the topics. For each topic that changed recently or looks messy: read_memory, then rewrite_memory with merged duplicates, corrected contradictions and outdated facts removed. Move misplaced facts to the right topic (e.g. sort "general" into topics). Keep "profile" short: name, how to address them, language, home city, key people. Only use send_message if you found something the owner should know.',
-    contextMode: 'isolated',
   },
 ];
 
@@ -379,7 +375,7 @@ function ensureSystemTasks(chatId: string): void {
       // Keep the installed prompt/context in sync with the code. Existing
       // installations otherwise retain an old system prompt forever.
       if (existing.task !== def.task) updates.task = def.task;
-      if (existing.contextMode !== def.contextMode) updates.contextMode = def.contextMode;
+      if (existing.contextMode !== 'isolated') updates.contextMode = 'isolated';
       if (existing.status === 'paused' || existing.status === 'completed') updates.status = 'active';
       if (existing.scheduleValue !== cronExpr) updates.scheduleValue = cronExpr;
       if (!existing.nextRun || Number.isNaN(Date.parse(existing.nextRun))) updates.nextRun = next.toISOString();
@@ -392,12 +388,11 @@ function ensureSystemTasks(chatId: string): void {
     }
 
     store.addSchedule({
-      groupFolder: 'main',
       chatId,
       task: def.task,
       scheduleType: 'cron',
       scheduleValue: cronExpr,
-      contextMode: def.contextMode,
+      contextMode: 'isolated',
       nextRun: next.toISOString(),
       status: 'active',
       recurring: true,
@@ -559,7 +554,7 @@ async function selfUpdate(chatId: string): Promise<void> {
       return;
     }
     // Clear all sessions — old context is stale after code update
-    store.setSession('main', '');
+    store.setSession('');
     savePendingUpdate(config.dataDir, { chatId, before: r.before!, after: r.after!, message: r.message });
     await telegram.send(chatId, `${r.message} Tests passed. Restarting…`);
     abortController.abort();
@@ -744,7 +739,7 @@ async function handleChatCommand(cmd: string, chatId: string): Promise<boolean> 
       return true;
     }
     case 'reset': {
-      store.setSession('main', '');
+      store.setSession('');
       await telegram.send(chatId, 'Session reset.');
       return true;
     }
@@ -890,7 +885,7 @@ function usageDeps(lane: Lane, label: string) {
 }
 
 function taskLane(task: ScheduledTask): Lane {
-  return task.contextMode === 'group' ? 'chat' : 'background';
+  return task.contextMode === 'chat' ? 'chat' : 'background';
 }
 
 function enqueueTask(task: ScheduledTask): void {
@@ -1027,7 +1022,6 @@ async function flushRunState(state: RunState, fallbackChatId: string): Promise<v
         store.addSchedule({
           ...op.task,
           chatId: op.task.chatId || fallbackChatId,
-          groupFolder: 'main',
           recurring: op.task.recurring ?? (op.task.scheduleType !== 'once'),
           system: op.task.system ?? false,
         });
@@ -1139,7 +1133,7 @@ async function processChat(chatId: string, lastProcessed: Map<string, number>) {
     const memoryBlock = `[MEMORY]\n${memory || '(empty)'}\n[/MEMORY]`;
     const prompt = `${memoryBlock}${skills ? `\n[SKILLS]\n${skills}\n[/SKILLS]` : ''}${injectionWarning}\n\n${messagesXml}`;
 
-    const sessionId = store.getSession('main') ?? undefined;
+    const sessionId = store.getSession() ?? undefined;
     run = makeRunContext(chatId);
     // Call transcripts are what a stranger said: same rule as web content.
     if (recent.some(m => m.sender_name === 'Phone call')) run.state.tainted = 'a phone call transcript';
@@ -1163,7 +1157,7 @@ async function processChat(chatId: string, lastProcessed: Map<string, number>) {
 
     // Keep the new SDK session even if delivery fails: re-running the same
     // prompt would duplicate work and could duplicate side effects.
-    if (newSessionId) store.setSession('main', newSessionId);
+    if (newSessionId) store.setSession(newSessionId);
 
     await flushRunState(run.state, chatId);
 
@@ -1266,7 +1260,7 @@ async function executeScheduledTask(task: ScheduledTask): Promise<void> {
     if (!currentTask || currentTask.status !== 'active') return;
     const lang = store.loadSettings().language;
     const prompt = `[SCHEDULED TASK]\n\n${task.task}${task.system && lang !== 'en' ? `\n\nWrite in the owner's language: ${lang}.` : ''}`;
-    const sessionId = task.contextMode === 'group' ? (store.getSession('main') ?? undefined) : undefined;
+    const sessionId = task.contextMode === 'chat' ? (store.getSession() ?? undefined) : undefined;
     const currentSettings = store.loadSettings();
     run = makeRunContext(task.chatId);
     run.state.label = label;
@@ -1292,7 +1286,7 @@ async function executeScheduledTask(task: ScheduledTask): Promise<void> {
     );
     // Group-context scheduled runs share the chat's SDK session. Persist a
     // newly created session even when the chat had no prior conversation.
-    if (task.contextMode === 'group' && newSessionId) store.setSession('main', newSessionId);
+    if (task.contextMode === 'chat' && newSessionId) store.setSession(newSessionId);
 
     // Capture explicit sends before flush drains them so a final result that
     // merely repeats send_message is not delivered twice.
@@ -1503,7 +1497,7 @@ function onRoutineMail(m: MailCandidate): void {
   for (const r of routinesFor(m)) {
     const now = new Date().toISOString();
     store.addSchedule({
-      groupFolder: 'main', chatId: config.telegramChatId, task: routinePrompt(r, m),
+      chatId: config.telegramChatId, task: routinePrompt(r, m),
       scheduleType: 'once', scheduleValue: now, nextRun: now, contextMode: 'isolated',
       status: 'active', recurring: false, system: false, systemKey: null,
     });

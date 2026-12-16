@@ -89,12 +89,11 @@ export interface CallbackQuery {
 
 export interface ScheduledTask {
   id: number;
-  groupFolder: string;
   chatId: string;
   task: string;
   scheduleType: 'interval' | 'once' | 'cron';
   scheduleValue: string;
-  contextMode: 'group' | 'isolated';
+  contextMode: 'chat' | 'isolated';
   nextRun: string;
   status: 'active' | 'paused' | 'completed';
   recurring: boolean;

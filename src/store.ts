@@ -34,12 +34,11 @@ export function initDb(dir: string): void {
 
     CREATE TABLE IF NOT EXISTS schedules (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
-      group_folder TEXT NOT NULL,
       chat_id TEXT NOT NULL,
       task TEXT NOT NULL,
       schedule_type TEXT NOT NULL,
       schedule_value TEXT NOT NULL,
-      context_mode TEXT DEFAULT 'group',
+      context_mode TEXT DEFAULT 'chat',
       next_run TEXT,
       status TEXT DEFAULT 'active',
       last_run TEXT,
@@ -48,11 +47,6 @@ export function initDb(dir: string): void {
       recurring INTEGER DEFAULT 1,
       system INTEGER DEFAULT 0,
       system_key TEXT
-    );
-
-    CREATE TABLE IF NOT EXISTS sessions (
-      group_folder TEXT PRIMARY KEY,
-      session_id TEXT NOT NULL
     );
 
     CREATE TABLE IF NOT EXISTS rate_limits (
@@ -252,30 +246,30 @@ export function searchMessages(
 
 // --- Sessions ---
 
-export function getSession(groupFolder: string): string | null {
-  const row = db.prepare(`SELECT session_id FROM sessions WHERE group_folder = ?`).get(groupFolder) as { session_id: string } | undefined;
-  return row?.session_id ?? null;
+/** The chat's Claude Code session id ('' after /new). */
+export function getSession(): string | null {
+  return getKv('session');
 }
 
-export function setSession(groupFolder: string, sessionId: string): void {
-  db.prepare(`INSERT OR REPLACE INTO sessions (group_folder, session_id) VALUES (?, ?)`).run(groupFolder, sessionId);
+export function setSession(sessionId: string): void {
+  setKv('session', sessionId);
 }
 
 // --- Schedules ---
 
 export function addSchedule(task: Omit<ScheduledTask, 'id' | 'lastRun' | 'lastError' | 'createdAt'>): number {
   const result = db.prepare(
-    `INSERT INTO schedules (group_folder, chat_id, task, schedule_type, schedule_value, context_mode, next_run, status, recurring, system, system_key)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    `INSERT INTO schedules (chat_id, task, schedule_type, schedule_value, context_mode, next_run, status, recurring, system, system_key)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   ).run(
-    task.groupFolder, task.chatId, task.task, task.scheduleType, task.scheduleValue,
+    task.chatId, task.task, task.scheduleType, task.scheduleValue,
     task.contextMode, task.nextRun, task.status, task.recurring ? 1 : 0,
     task.system ? 1 : 0, task.systemKey ?? null,
   );
   return Number(result.lastInsertRowid);
 }
 
-const SCHEDULE_SELECT = `SELECT id, group_folder as groupFolder, chat_id as chatId, task,
+const SCHEDULE_SELECT = `SELECT id, chat_id as chatId, task,
   schedule_type as scheduleType, schedule_value as scheduleValue,
   context_mode as contextMode, next_run as nextRun, status,
   COALESCE(recurring, 1) as recurring, COALESCE(system, 0) as system,

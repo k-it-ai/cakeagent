@@ -34,7 +34,7 @@ test('/activity: plain-word counts, blocked steps, upcoming schedules', () => {
   logAudit('mail_sent', 'a'); logAudit('mail_sent', 'b'); logAudit('receipt_filed', 'x');
   logAudit('bash_denied', 'rm'); logAudit('injection_detected', 'y');
   logAudit('agent_run_error', 'z'); logAudit('vault_read', 'internal');
-  addSchedule({ groupFolder: 'main', chatId: '1', task: '[PRICE WATCH] #3\nsecret stuff', scheduleType: 'cron', scheduleValue: '5 10 * * *',
+  addSchedule({ chatId: '1', task: '[PRICE WATCH] #3\nsecret stuff', scheduleType: 'cron', scheduleValue: '5 10 * * *',
     contextMode: 'isolated', nextRun: new Date(Date.now() + 3600_000).toISOString(), status: 'active', recurring: true, system: false, systemKey: null });
   const t = activityText();
   assert.match(t, /• 2 mails sent/);

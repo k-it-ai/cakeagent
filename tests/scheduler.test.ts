@@ -19,7 +19,6 @@ after(() => {
 
 function add(overrides: Partial<ScheduledTask>): number {
   return store.addSchedule({
-    groupFolder: 'main',
     chatId: 'chat1',
     task: 'test task',
     scheduleType: 'cron',

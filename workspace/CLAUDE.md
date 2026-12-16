@@ -55,7 +55,7 @@ When user asks to connect to a service: search MCP registry AND skills.sh in par
 - Prefer `cron` schedule type for flexible schedules: `"0 9 * * 1-5"` = weekdays at 9am, `"*/30 * * * *"` = every 30 min.
 - Use `once` for one-time reminders, `interval` for simple repeats in ms.
 - For cron tasks, `nextRun` is auto-computed — you don't need to calculate it.
-- **Context mode defaults**: recurring tasks → `group` (runs with chat history); one-shot → `isolated` (fresh session). You can override with `contextMode`.
+- **Context mode defaults**: recurring tasks → `chat` (runs with chat history); one-shot → `isolated` (fresh session). You can override with `contextMode`.
 - System tasks (morning check-in, dream) run automatically. Don't recreate them.
 
 ## Tasks & Follow-ups

@@ -100,36 +100,22 @@ test('store: skill index loads and saves', () => {
   assert.equal(idx.outlook?.summary, 'Email integration');
 });
 
-// --- Group registration ---
+// --- Session ---
 
-// --- Sessions ---
-
-test('store: getSession returns null when no session exists', () => {
-  assert.equal(store.getSession('no-such-group'), null);
-});
-
-test('store: setSession + getSession roundtrip', () => {
-  store.setSession('sess-group', 'session-abc-123');
-  assert.equal(store.getSession('sess-group'), 'session-abc-123');
-});
-
-test('store: setSession overwrites previous session', () => {
-  store.setSession('overwrite-group', 'old-session');
-  store.setSession('overwrite-group', 'new-session');
-  assert.equal(store.getSession('overwrite-group'), 'new-session');
-});
-
-test('store: setSession with empty string clears session', () => {
-  store.setSession('clear-group', 'some-session');
-  store.setSession('clear-group', '');
-  assert.equal(store.getSession('clear-group'), '');
+test('store: the chat session is stored, replaced and cleared', () => {
+  assert.equal(store.getSession(), null);
+  store.setSession('old-session');
+  store.setSession('session-abc-123');
+  assert.equal(store.getSession(), 'session-abc-123');
+  store.setSession('');
+  assert.equal(store.getSession(), '');
 });
 
 // --- Schedule management ---
 
 test('store: addSchedule + lookup roundtrip', () => {
   store.addSchedule({
-    groupFolder: 'main', chatId: 'sched1', task: 'unique-test-task-abc',
+    chatId: 'sched1', task: 'unique-test-task-abc',
     scheduleType: 'cron', scheduleValue: '0 9 * * *', contextMode: 'isolated',
     nextRun: new Date(Date.now() + 60_000).toISOString(), status: 'active',
     recurring: true, system: false,
@@ -144,7 +130,7 @@ test('store: addSchedule + lookup roundtrip', () => {
 
 test('store: getScheduleById returns active and completed rows', () => {
   const id = store.addSchedule({
-    groupFolder: 'main', chatId: '1', task: 'by id', scheduleType: 'once',
+    chatId: '1', task: 'by id', scheduleType: 'once',
     scheduleValue: new Date().toISOString(), contextMode: 'isolated',
     nextRun: new Date().toISOString(), status: 'active', recurring: false, system: false,
   });
@@ -154,7 +140,7 @@ test('store: getScheduleById returns active and completed rows', () => {
 });
 test('store: updateSchedule changes status', () => {
   const id = store.addSchedule({
-    groupFolder: 'main', chatId: 'sched2', task: 'pause-me-task',
+    chatId: 'sched2', task: 'pause-me-task',
     scheduleType: 'cron', scheduleValue: '0 8 * * *', contextMode: 'isolated',
     nextRun: new Date(Date.now() + 60_000).toISOString(), status: 'active',
     recurring: true, system: true,
@@ -166,7 +152,7 @@ test('store: updateSchedule changes status', () => {
 
 test('store: updateSchedule changes cron value and nextRun', () => {
   const id = store.addSchedule({
-    groupFolder: 'main', chatId: 'sched3', task: 'update-cron-task',
+    chatId: 'sched3', task: 'update-cron-task',
     scheduleType: 'cron', scheduleValue: '0 8 * * *', contextMode: 'isolated',
     nextRun: '2026-04-17T08:00:00Z', status: 'active',
     recurring: true, system: true,
@@ -182,12 +168,12 @@ test('store: getDueSchedules returns tasks with nextRun <= now', () => {
   const past = new Date(Date.now() - 60_000).toISOString();
   const future = new Date(Date.now() + 3600_000).toISOString();
   store.addSchedule({
-    groupFolder: 'main', chatId: 'due1', task: 'due-past-task',
+    chatId: 'due1', task: 'due-past-task',
     scheduleType: 'once', scheduleValue: '0', contextMode: 'isolated',
     nextRun: past, status: 'active', recurring: false, system: false,
   });
   store.addSchedule({
-    groupFolder: 'main', chatId: 'due2', task: 'due-future-task',
+    chatId: 'due2', task: 'due-future-task',
     scheduleType: 'once', scheduleValue: '0', contextMode: 'isolated',
     nextRun: future, status: 'active', recurring: false, system: false,
   });
@@ -199,7 +185,7 @@ test('store: getDueSchedules returns tasks with nextRun <= now', () => {
 test('store: getMissedSchedules returns overdue active tasks', () => {
   const past = new Date(Date.now() - 120_000).toISOString();
   store.addSchedule({
-    groupFolder: 'main', chatId: 'miss1', task: 'missed-task-xyz',
+    chatId: 'miss1', task: 'missed-task-xyz',
     scheduleType: 'once', scheduleValue: '0', contextMode: 'isolated',
     nextRun: past, status: 'active', recurring: false, system: false,
   });
@@ -209,7 +195,7 @@ test('store: getMissedSchedules returns overdue active tasks', () => {
 
 test('store: deleteSchedule removes a task', () => {
   const id = store.addSchedule({
-    groupFolder: 'main', chatId: 'del1', task: 'delete-me-task',
+    chatId: 'del1', task: 'delete-me-task',
     scheduleType: 'once', scheduleValue: '0', contextMode: 'isolated',
     nextRun: new Date(Date.now() + 60_000).toISOString(), status: 'active',
     recurring: false, system: false,
@@ -221,7 +207,7 @@ test('store: deleteSchedule removes a task', () => {
 test('store: countActiveSchedules counts only active tasks', () => {
   const before = store.countActiveSchedules();
   const id = store.addSchedule({
-    groupFolder: 'main', chatId: 'cnt1', task: 'count-test-task',
+    chatId: 'cnt1', task: 'count-test-task',
     scheduleType: 'cron', scheduleValue: '0 0 * * *', contextMode: 'isolated',
     nextRun: new Date(Date.now() + 60_000).toISOString(), status: 'active',
     recurring: true, system: false,
@@ -233,7 +219,7 @@ test('store: countActiveSchedules counts only active tasks', () => {
 
 test('store: getAllSchedules excludes completed tasks', () => {
   const id = store.addSchedule({
-    groupFolder: 'main', chatId: 'all1', task: 'all-sched-test',
+    chatId: 'all1', task: 'all-sched-test',
     scheduleType: 'once', scheduleValue: '0', contextMode: 'isolated',
     nextRun: new Date().toISOString(), status: 'active',
     recurring: false, system: false,

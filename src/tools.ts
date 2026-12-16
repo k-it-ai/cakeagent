@@ -284,8 +284,8 @@ export function createTools(
           scheduleValue: z.string().min(1).max(200).describe('Cron expression (e.g. "30 9 * * *"), interval in ms, or ISO timestamp for once'),
           nextRun: z.string().optional().describe('ISO 8601 timestamp of the next execution (auto-computed for cron)'),
           recurring: z.boolean().optional().describe('Whether the task repeats (default: true for cron/interval, false for once)'),
-          contextMode: z.enum(['group', 'isolated']).optional()
-            .describe('group = run with chat history, isolated = fresh session (default: group for recurring, isolated for one-shot)'),
+          contextMode: z.enum(['chat', 'isolated']).optional()
+            .describe('chat = run with chat history, isolated = fresh session (default: chat for recurring, isolated for one-shot)'),
         },
         async (args) => {
           const th = throttle('schedule_task', 30, 60_000);
@@ -335,7 +335,7 @@ export function createTools(
           }
 
           const recurring = args.scheduleType === 'once' ? false : (args.recurring ?? true);
-          const contextMode = args.contextMode ?? (recurring ? 'group' : 'isolated');
+          const contextMode = args.contextMode ?? (recurring ? 'chat' : 'isolated');
           const display = args.scheduleType === 'cron' ? cronToHuman(scheduleValue) : scheduleValue;
           // A scheduled task runs later without the taint: after outside
           // content, the owner sees what would be scheduled.
@@ -345,7 +345,6 @@ export function createTools(
           state.pendingSchedules.push({
             action: 'create',
             task: {
-              groupFolder: '',
               chatId: '',
               task: args.task,
               scheduleType: args.scheduleType,

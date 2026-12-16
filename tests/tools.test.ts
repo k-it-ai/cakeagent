@@ -101,7 +101,7 @@ test('update_settings: model takes a known model or an OpenRouter id, nothing el
 
 test('delete_schedule: a tainted run cannot delete without the owner', async () => {
   const store = await import('../src/store.js');
-  const id = store.addSchedule({ groupFolder: 'main', chatId: '1', task: 'Water the plants', scheduleType: 'cron', scheduleValue: '0 9 * * *',
+  const id = store.addSchedule({ chatId: '1', task: 'Water the plants', scheduleType: 'cron', scheduleValue: '0 9 * * *',
     contextMode: 'isolated', nextRun: new Date(Date.now() + 86_400_000).toISOString(), status: 'active', recurring: true, system: false, systemKey: null } as never);
   const refused = await toolIn('delete_schedule', false, 'an incoming mail');
   assert.match(await refused.call({ id }), /did not approve/);
