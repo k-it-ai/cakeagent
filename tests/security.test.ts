@@ -590,7 +590,7 @@ test('mcp install: loader and path environment variables are rejected', () => {
 test('safeFetch pin: the socket goes to the checked address, not a fresh DNS answer', async () => {
   const { createServer } = await import('node:http');
   const { fetch: undiciFetch } = await import('undici');
-  const { pinnedAgent } = await import('../src/tools.js');
+  const { pinnedAgent } = await import('../src/security.js');
   const srv = createServer((req, res) => res.end(`host=${req.headers.host}`)).listen(0, '127.0.0.1');
   await new Promise(r => srv.once('listening', r));
   const port = (srv.address() as { port: number }).port;

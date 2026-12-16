@@ -273,7 +273,7 @@ You:       "Yes"
 CakeAgent:  Installed. Available now.
 ```
 
-**MCP servers** — The agent searches the [official MCP Registry](https://registry.modelcontextprotocol.io) for tool servers. Installed servers go into `.mcp.json`, load automatically on the next message, and get their own `/command` in the Telegram menu.
+**MCP servers** — The agent searches the [official MCP Registry](https://registry.modelcontextprotocol.io) for tool servers. It prefers the service's own hosted server (Notion, Linear, Atlassian and others): it sends you their sign-in link, you sign in on your phone, and the page that opens afterwards does not load — that is expected. Copy its address, or share it to the chat; the sign-in finishes and your message is deleted. Without a hosted server, or when its sign-in fails, the agent installs a package from the registry, pinned to its version; keys you send it are stored in the vault. Servers go into `.mcp.json`, load on the next message, and get their own `/command` in the Telegram menu.
 
 **Skills** — Knowledge packs from [skills.sh](https://skills.sh) inject documentation and CLI knowledge directly into the agent's prompt. Used when no MCP server exists for a service.
 
@@ -285,6 +285,7 @@ CakeAgent:  Installed. Available now.
 | `schedule_task` / `list_schedules` / `update_schedule` / `delete_schedule` | Task scheduling with cron expressions (e.g. `0 9 * * 1-5` = weekdays at 9am) |
 | `search_mcp_registry` | Search the official MCP registry |
 | `web_fetch` | Fetch HTTPS pages/APIs with SSRF protection |
+| `connect_service` | Connect a hosted MCP server with your sign-in |
 | `install_tool` / `remove_tool` / `list_tools` | Manage MCP servers |
 | `install_skill` / `remove_skill` / `list_skills` / `read_skill` | Manage skills.sh integrations |
 | `update_settings` | Change settings (main only) |
@@ -332,7 +333,7 @@ CakeAgent gives Claude real system access — it installs packages, manages serv
 | **Structured logging** | JSON lines to stdout/stderr (`log.info/warn/error({fields}, message)`); `LOG_LEVEL` env var; secrets auto-redacted |
 | **Approvals** | Placing calls, uploading files, any `sudo` command, new mail routines, installing an integration, and write actions of external MCP tools show you a card with ✅ / ❌ and wait (10 min, then no). Mail and invitations are cards that stay until you tap 📤 Send or a time. |
 | **Approval rules** | `/rules`: per external tool or integration — *allow* (no card), *ask* (always a card, even for reads) or *block*. Cards offer ♾ Always / 🚫 Never. Paying, deleting, sending, sharing and permission changes can never be set to *allow*. |
-| **External tool servers** | With the privilege split, MCP servers run as a third user, `cakeagent-mcp`, with its own home; they see neither the bot's data nor the agent's files. |
+| **External tool servers** | Hosted servers are reached by the bot itself, through the address check, with their sign-ins kept in the vault. With the privilege split, installed MCP servers run as a third user, `cakeagent-mcp`, with its own home; they see neither the bot's data nor the agent's files. |
 | **Verified triggers** | Mail routines fire only for senders your provider authenticated (DMARC/DKIM, the topmost `Authentication-Results` header, which must carry your provider's own server name, learned from your newest mail when you add the first routine); a forged From: or a "pass" written by another server does nothing. If your provider marks no mail, routines are refused. |
 | **Taint rule** | Once a task has read outside content (web, mail, calendar, browser, external tools), every shell command beyond simple reads needs your OK, and so does anything that would last beyond the task: new scheduled tasks, settings changes, new group chats, skill installs, price watches, mail rules and every deletion. A web page cannot quietly make the agent run `curl … | sh`, plant a task for later, or wipe what you keep. |
 | **Untrusted fences** | Outside content reaches the model wrapped in `[UNTRUSTED …]` markers; markers inside the content are defused so it cannot close its own fence. |

@@ -175,10 +175,11 @@ async function runOnce(
   if (deps.allowedTools) externalMcp = {};
   // The in-process server must win if a config tries to shadow it.
   delete externalMcp.cakeagent;
-  // Privilege split: the agent user must not hold the servers' tokens. The
-  // orchestrator starts them as their own user and relays their tools.
+  // Hosted servers are always relayed by the orchestrator (their keys and
+  // sign-ins stay here). Under the privilege split local servers are too:
+  // they run as their own user, so the agent user never holds their tokens.
   const mcp = mcpUser();
-  if (agentUser() && mcp && Object.keys(externalMcp).length) externalMcp = relayServers(externalMcp, mcp);
+  if (Object.keys(externalMcp).length) externalMcp = relayServers(externalMcp, agentUser() && mcp ? mcp : null);
 
   let sessionId = params.sessionId ?? '';
   let result = '';

@@ -171,13 +171,15 @@ export async function interceptSecret(chatId: string, text: string | undefined, 
     await notifier?.send(chatId, '✅ Got it — continuing. I deleted your message.');
     return true;
   }
-  const problem = value ? plausibleSecret(value) : 'Please send it as a text message.';
+  // A sign-in reply may be shared from the browser with the page title: keep only the address.
+  const stored = p.name === 'oauth_reply' ? (/https?:\/\/(?:127\.0\.0\.1|localhost):\d+\/\S*/.exec(value)?.[0] ?? value) : value;
+  const problem = stored ? plausibleSecret(stored) : 'Please send it as a text message.';
   if (problem) {
     await notifier?.send(chatId, `${problem} Try again, or /cancel.`);
     return true;
   }
   try {
-    setSecret(p.name, value);
+    setSecret(p.name, stored);
   } catch (err) {
     finish(chatId, p, false);
     await notifier?.send(chatId, `Could not store it: ${(err as Error).message}`);

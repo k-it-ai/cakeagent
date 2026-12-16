@@ -1,5 +1,6 @@
 import { chmodSync, closeSync, constants, fstatSync, mkdirSync, openSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
-import { isIP } from 'node:net';
+import { lookup } from 'node:dns/promises';
+import { isIP, type LookupFunction } from 'node:net';
 import { basename, dirname, join, resolve, sep } from 'node:path';
 import { agentUser } from './privsep.js';
 
@@ -160,4 +161,75 @@ export function readFileNoFollow(path: string): { text: string; mode: number } {
   } finally {
     closeSync(fd);
   }
+}
+
+// Follow redirects manually and validate every hop. Checking only the initial
+// URL lets a public endpoint (or an attacker-controlled path) redirect the
+// agent to 127.0.0.1, RFC1918, or a cloud metadata service.
+// DNS rebinding: each hop is resolved once, checked, and the connection goes
+// to exactly that address (TLS still verifies the original hostname).
+export async function safeFetch(url: string, init: RequestInit = {}, maxRedirects = 5, timeoutMs = 30_000): Promise<Response> {
+  let current = url;
+  for (let hop = 0; hop <= maxRedirects; hop++) {
+    const safe = isSafeOutboundUrl(current);
+    if (!safe.ok) throw new Error(`Outbound URL denied: ${safe.reason}`);
+
+    const host = new URL(current).hostname.toLowerCase().replace(/\.$/, '');
+    let addresses: Array<{ address: string }>;
+    try {
+      addresses = await lookup(host, { all: true, verbatim: true });
+    } catch {
+      throw new Error(`Could not resolve outbound host: ${host}`);
+    }
+    const publicAddrs = addresses.filter(a => isPublicIpAddress(a.address));
+    if (publicAddrs.length === 0) {
+      throw new Error(`Outbound URL denied: ${host} resolves to a private/reserved address`);
+    }
+    const res = await fetchPinned(current, init, publicAddrs[0]!.address, timeoutMs);
+
+    if ([301, 302, 303, 307, 308].includes(res.status)) {
+      const location = res.headers.get('location');
+      if (!location) throw new Error(`Redirect from ${current} had no Location header`);
+      current = new URL(location, current).toString();
+      continue;
+    }
+    return res;
+  }
+  throw new Error('Too many redirects');
+}
+
+/**
+ * An undici Agent whose sockets connect only to `ip`, whatever the hostname.
+ * undici passes the URL's hostname as `host` to net/tls.connect, so pinning
+ * has to happen in `lookup`, which those call to resolve it.
+ */
+export async function pinnedAgent(ip: string) {
+  const { Agent } = await import('undici');
+  const family = isIP(ip);
+  if (!family) throw new Error('pinnedAgent needs an IP address');
+  return new Agent({
+    connect: {
+      lookup: ((_host: string, opts: { all?: boolean }, cb: (...args: unknown[]) => void) => {
+        if (opts?.all) cb(null, [{ address: ip, family }]);
+        else cb(null, ip, family);
+      }) as unknown as LookupFunction,
+    },
+    keepAliveTimeout: 1,
+    keepAliveMaxTimeout: 1,
+  });
+}
+
+async function fetchPinned(url: string, init: RequestInit, ip: string, timeoutMs: number): Promise<Response> {
+  const { fetch: undiciFetch } = await import('undici');
+  const agent = await pinnedAgent(ip);
+  const res = await undiciFetch(url, {
+    ...(init as object),
+    redirect: 'manual',
+    // 0: the caller's own signal (long-lived MCP streams) decides.
+    signal: timeoutMs ? AbortSignal.timeout(timeoutMs) : init.signal,
+    dispatcher: agent,
+  });
+  // Close once the body has been read (or dropped); close() waits for it.
+  agent.close().catch(() => {});
+  return res as unknown as Response;
 }

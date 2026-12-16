@@ -87,6 +87,15 @@ test('secrets: capture stores the next message, deletes it, never passes it on',
   assert.equal(await interceptSecret('42', 'normal message', 12), false, 'capture is over');
 });
 
+test('secrets: a sign-in page shared from the browser keeps only its address', async () => {
+  fakeChat();
+  const p = requestSecret('42', 'oauth_reply', 'the address of that page', '');
+  await new Promise(r => setImmediate(r));
+  assert.equal(await interceptSecret('42', 'Cannot connect\nhttp://127.0.0.1:53683/callback?code=c0de&state=s7', 20), true);
+  assert.equal(await p, 'saved');
+  assert.equal(getSecret('oauth_reply'), 'http://127.0.0.1:53683/callback?code=c0de&state=s7');
+});
+
 test('secrets: /cancel is swallowed; other commands end capture and still run', async () => {
   fakeChat();
   let p = requestSecret('42', 'sip_password', 'SIP password', '');
