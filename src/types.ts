@@ -234,6 +234,9 @@ export const VALID_THINKING_LEVELS = new Set(['off', 'low', 'medium', 'high']);
 export const VALID_TTS_VOICE_RE = /^[a-z]{2,3}-[A-Z]{2,4}-\w+Neural$/;
 // Speech models the voice job can download (setup.sh pins a sha256 for each).
 export const STT_MODELS = new Set(['tiny', 'base', 'small', 'medium', 'large-v3-turbo', 'large-v3']);
+/** Vapi's active voices (docs.vapi.ai/providers/voice/vapi-voices); retired ones fail every call. */
+export const CALL_VOICES = ['Clara', 'Dan', 'Elliot', 'Emma', 'Godfrey', 'Gustavo', 'Jess', 'Kai', 'Layla', 'Leah', 'Leo',
+  'Mia', 'Naina', 'Neil', 'Nico', 'Rohan', 'Sagar', 'Savannah', 'Sid', 'Tara', 'Zac', 'Zoe'] as const;
 export const MAX_SKILL_BYTES = 50 * 1024;
 export const MAX_SCHEDULE_INTERVAL_MS = 365 * 24 * 60 * 60_000;
 
@@ -266,7 +269,7 @@ export const CakeSettingsSchema = z.object({
   watchMail: z.boolean(),
   autoFileInvoices: z.enum(['ask', 'on', 'off']),
   quietHours: z.string().regex(/^(|\d{1,2}-\d{1,2})$/, 'use "22-7" or "" for none'),
-  callVoice: z.string().regex(/^[A-Za-z0-9_-]{1,40}$/, 'invalid voice id'),
+  callVoice: z.enum(CALL_VOICES),
   callMaxMinutes: z.number().int().min(1).max(30),
 });
 

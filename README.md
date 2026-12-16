@@ -216,6 +216,8 @@ Flights, trains, hotels, restaurants, "the best X near me": a short comparison w
 
 With [Vapi](https://vapi.ai) set up, the agent can call a business for you — book an appointment, ask opening hours, reschedule. You approve each call (number, goal, and what it may share). The voice agent says up front that it is an AI assistant calling on your behalf, never pays or agrees to contracts, and hangs up after the time limit (10 min by default). When the call ends you get the summary and transcript.
 
+It gets through phone menus ("press 1 for appointments"), waits on hold, and on voicemail leaves only a short note that you will get back to them. Each call runs in one language (the callee's, which the agent picks; default yours).
+
 Pipeline: Deepgram Nova-3 (speech-to-text, many languages) → Claude Haiku (conversation) → Vapi voice.
 
 **Setup happens in the chat.** Answer "yes" to phone calls in the installer and the agent walks you through it:
