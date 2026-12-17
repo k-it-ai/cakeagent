@@ -311,13 +311,13 @@ test('store: prune drops answered invoice prompts and old routine counters only'
   const today = new Date().toISOString().slice(0, 10);
   store.setKv('inv:1', ''); store.setKv('inv:2', '{"uid":2}');
   store.setKv('routine:3:2020-01-01', '4'); store.setKv(`routine:3:${today}`, '2');
-  store.setKv('chat_cursor:x', '5');
+  store.setKv('chat_cursor', '5');
   store.pruneOldData(30);
   assert.equal(store.getKv('inv:1'), null);
   assert.equal(store.getKv('inv:2'), '{"uid":2}');
   assert.equal(store.getKv('routine:3:2020-01-01'), null);
   assert.equal(store.getKv(`routine:3:${today}`), '2');
-  assert.equal(store.getKv('chat_cursor:x'), '5');
+  assert.equal(store.getKv('chat_cursor'), '5');
 });
 
 test('store: prune drops old usage totals and notification markers', () => {

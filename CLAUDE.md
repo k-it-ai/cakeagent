@@ -22,7 +22,7 @@ src/agent.ts        — Agent SDK wrapper: query(), session resume, streaming
 src/tools.ts        — In-process MCP server: core tools (schedule/skills/MCP/memory/search/audit/web_fetch) + feature tools via extraTools
 src/cron.ts         — 5-field cron parser + @nicknames + cronToHuman()
 src/hooks.ts        — Security hooks: 8 PreToolUse matcher groups + PostToolUse (taint) + SubagentStart + PreCompact
-src/store.ts        — SQLite CRUD (messages, schedules, sessions, audit, skills); monotonic message_seq
+src/store.ts        — SQLite CRUD (messages, schedules, KV, audit, skills); monotonic message_seq
 src/voice.ts        — STT (whisper-cli) + TTS (edge-tts); temp files in a private 0700 folder per job
 src/types.ts        — Shared types + validation constants
 src/security.ts     — URL/IP validation, canonicalPath, safeFetch helpers
@@ -132,7 +132,7 @@ npm test             # Run test suite (tsx)
 - Concurrency guard per lane (`busy.chat` / `busy.background`)
 - `.env` permission check on startup (refuses to start if not 600; root-owned file read by systemd, agent falls back to process.env)
 - `unhandledRejection` handler with audit logging (secrets redacted)
-- Message cursors stored in SQLite `message_seq` (AUTOINCREMENT) and KV (`chat_cursor:<chatId>`); survives pruning
+- Message cursor: SQLite `message_seq` (AUTOINCREMENT) and KV `chat_cursor`; survives pruning. The chat session id is KV `session`
 - **Approvals**: place_call, drive_upload, any `sudo` Bash, mail_routine add, set_rule allow, install_tool, and non-read external MCP tools wait for a Telegram ✅/❌ card (10-min timeout → deny); wait time excluded from the run deadline
 - **Cards instead of waits**: send_mail → draft card (📤/✏️/🗑), propose_meeting → invite card (3 free slots, iMIP .ics). Stored in SQLite `cards`; the orchestrator sends exactly what was shown; a double tap sends once
 - **Approval rules** (`src/rules.ts`): KV `approval_rules`; tool rule beats integration rule; NEVER_ALLOW (pay/delete/send/share/permission… word parts) can't be allowed; own `cakeagent:` tools can only be blocked

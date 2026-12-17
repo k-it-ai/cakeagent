@@ -82,8 +82,7 @@ export function releaseBackupLock(): void { running = false; }
 
 export async function runBackup(rootDir: string, dataDir: string): Promise<BackupStatus> {
   if (!backupConfigured()) return { at: new Date().toISOString(), ok: false, error: 'Backup is not set up yet. Ask me in the chat to set it up.' };
-  if (running) return { at: new Date().toISOString(), ok: false, error: 'A backup is already running.' };
-  running = true;
+  if (!claimBackupLock()) return { at: new Date().toISOString(), ok: false, error: 'A backup is already running.' };
   const started = Date.now();
   const staging = join(dataDir, 'backup');
   let status: BackupStatus;
@@ -129,7 +128,7 @@ export async function runBackup(rootDir: string, dataDir: string): Promise<Backu
     // The staged copies are in the snapshot now; do not leave a second
     // plaintext copy of the key lying around.
     rmSync(join(staging, 'vault.key'), { force: true });
-    running = false;
+    releaseBackupLock();
   }
   setKv(LAST_KEY, JSON.stringify(status));
   return status;

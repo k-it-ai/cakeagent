@@ -519,7 +519,7 @@ async function selfUpdate(chatId: string): Promise<void> {
       await telegram.send(chatId, r.message);
       return;
     }
-    // Clear all sessions — old context is stale after code update
+    // Start a fresh chat session: the old context predates the new code.
     store.setSession('');
     savePendingUpdate(config.dataDir, { chatId, before: r.before!, after: r.after!, message: r.message });
     await telegram.send(chatId, `${r.message} Tests passed. Restarting…`);

@@ -1,4 +1,4 @@
-// External MCP servers under the privilege split.
+// External MCP servers relayed by the orchestrator (hosted ones always, local ones under the privilege split).
 //
 // Without the split, Claude Code starts the servers in .mcp.json itself. With
 // it, Claude Code runs as the agent user, so a hijacked shell could read the

@@ -165,7 +165,7 @@ test('restore: full round trip onto a new server', { skip: !hasRestic && 'restic
   }
 });
 
-test('restore: shared group folders get group access, symlinks untouched', () => {
+test('restore: the shared workspace gets group access, symlinks untouched', () => {
   const t = mkdtempSync(join(tmpdir(), 'cakeagent-share-'));
   try {
     mkdirSync(join(t, 'g', 'sub'), { recursive: true, mode: 0o700 });
