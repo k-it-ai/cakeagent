@@ -3,22 +3,21 @@
 // Why a container: pages run arbitrary JavaScript and can push downloads.
 // The browser runs rootless, read-only, without capabilities, volumes or host
 // loopback, and an egress filter in the container keeps it off the home
-// network (container/egress-proxy.mjs); files it downloads never leave its tmpfs. Only screenshots are
-// copied out, after checking they are PNGs. The container stops after 10
-// idle minutes, taking cookies and downloads with it.
+// network (container/egress-proxy.mjs). Files it downloads never leave its
+// tmpfs; only screenshots are copied out, after checking they are PNGs. The
+// container stops after 10 idle minutes, taking cookies and downloads with it.
 //
 // Everything read from pages is untrusted and taints the run (see policy.ts).
 // Typing card numbers is refused; anything that submits a booking, order or
 // message must first be approved by the owner (ask_owner tool).
 
 import { tool } from '@anthropic-ai/claude-agent-sdk';
-import { untrustedBlock } from './security.js';
 import type { SdkMcpToolDefinition } from '@anthropic-ai/claude-agent-sdk';
 import * as z from 'zod';
 import { execFile } from 'node:child_process';
 import { closeSync, constants, fstatSync, mkdirSync, openSync, readSync, rmSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
-import { ensureSharedDir, isSafeOutboundUrl, sharedMode, writeNewFile } from './security.js';
+import { ensureSharedDir, isSafeOutboundUrl, sharedMode, untrustedBlock, writeNewFile } from './security.js';
 import { getKv, logAudit, setKv } from './store.js';
 import { requestApproval } from './approvals.js';
 import type { RunState } from './types.js';
@@ -314,7 +313,7 @@ export function browserTools(state: RunState, dataDir: string, ownerChatId = '')
             }, state);
             if (ok !== 'approved') return text('The owner did not confirm. Nothing stored.');
             setSecret(a.text, value);
-            logAudit('secret_captured', `${a.text} from ${new URL(here).hostname}`);
+            logAudit('secret_captured', `${a.text} from ${host}`);
             return text(`Stored as "${a.text}" (${value.length} characters). You will not see the value.`);
           }
           case 'select':

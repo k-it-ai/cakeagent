@@ -216,8 +216,7 @@ validateStartup();
 
 const releaseLock = acquireTelegramLock(config.telegramBotToken);
 // A personal agent: only the owner's own chat is ever read.
-const allowedChatIds = () => new Set([config.telegramChatId]);
-const telegram = createTelegramChannel(config.telegramBotToken, allowedChatIds, {
+const telegram = createTelegramChannel(config.telegramBotToken, config.telegramChatId, {
   load: () => Number(store.getKv('tg_offset') ?? '0'),
   save: (o) => store.setKv('tg_offset', String(o)),
 });

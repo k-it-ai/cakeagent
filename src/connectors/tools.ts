@@ -336,7 +336,7 @@ export function connectorTools(ctx: ConnectorContext) {
       ),
       tool(
         'drive_upload',
-        'Upload a local file (group folder, data/downloads or data/tmp) to a folder in the cloud drive. Needs the owner\'s approval.',
+        'Upload a local file (workspace, data/downloads, data/receipts or data/tmp) to a folder in the cloud drive. Needs the owner\'s approval.',
         { localPath: z.string().min(1).max(500), folder: z.string().max(500).describe('Destination folder in the drive') },
         async (a): Promise<Out> => {
           if (!drive.driveWritable()) return text('The connected drive is iCloud Photos, which is read-only.');

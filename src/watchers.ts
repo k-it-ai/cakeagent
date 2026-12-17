@@ -5,7 +5,7 @@
 //   1. the owner's rules (learned from the 👍/👎 buttons) — sender based;
 //   2. code signals — newsletters/no-reply/bulk are low, priority headers
 //      and words like "urgent", "invoice", "deadline" mark candidates;
-//   3. a small, tool-less Haiku call for the rest (batched), which can only
+//   3. a small, tool-less fast-model call for the rest (batched), which can only
 //      label items — injected text in an email cannot make it act.
 // Urgent → a normal message. Important → a silent message (or held during
 // quiet hours). Everything else goes into the morning/evening digest.
@@ -164,6 +164,8 @@ export class MailWatcher {
   private batch: MailCandidate[] = [];
   private batchTimer: NodeJS.Timeout | null = null;
   private checking = false;
+  /** New mail arrived during a check: run it again afterwards. */
+  private recheck = false;
 
   constructor(private deps: WatcherDeps) {}
 
@@ -205,8 +207,10 @@ export class MailWatcher {
 
   /** Fetch messages above the last seen UID. Runs on the IDLE connection. */
   private async check(): Promise<void> {
-    if (this.checking || !this.client) return;
+    if (!this.client) return;
+    if (this.checking) { this.recheck = true; return; }
     this.checking = true;
+    this.recheck = false;
     try {
       const last = Number(getKv('watch:mail:lastUid') ?? '0');
       let max = last;
@@ -232,6 +236,7 @@ export class MailWatcher {
       this.checking = false;
     }
     this.scheduleFlush();
+    if (this.recheck) await this.check();
   }
 
   /** Collect a burst for a minute, then triage once (30 at a time). */
@@ -276,8 +281,10 @@ export class MailWatcher {
     const push = r.importance === 'urgent' || (r.importance === 'important' && !quiet);
     const status = push ? 'pushed' : r.importance === 'important' ? 'held' : 'digest';
     const id = addItem({ source: 'mail', ref: String(m.uid), sender: m.from, title: m.subject, summary: r.summary, importance: r.importance, status });
-    if (m.docParts?.length && (r.invoice || looksLikeInvoice(m)) && ruleFor(m.sender) !== 'ignore') this.deps.onInvoice?.(m, id);
-    if (ruleFor(m.sender) !== 'ignore') this.deps.onMail?.(m);
+    if (ruleFor(m.sender) !== 'ignore') {
+      if (m.docParts?.length && (r.invoice || looksLikeInvoice(m))) this.deps.onInvoice?.(m, id);
+      this.deps.onMail?.(m);
+    }
     if (!push) return;
     const icon = r.importance === 'urgent' ? '❗' : '📬';
     const text = `${icon} *${m.from.replace(/\s*<.*>$/, '')}*: ${m.subject}${r.summary ? `\n${r.summary}` : ''}`;
@@ -377,8 +384,6 @@ export function watchTools(state: RunState): Array<SdkMcpToolDefinition<any>> { 
   ];
 }
 
-const TRIAGE_SCHEMA = /\[[\s\S]*\]/;
-
 /** Build the tool-less triage prompt. Email text is escaped and fenced. */
 export function triagePrompt(items: MailCandidate[], ownerHints: string): string {
   const esc = (s: string) => s.replace(/[<>]/g, c => (c === '<' ? '‹' : '›')).slice(0, 1500);
@@ -400,7 +405,7 @@ Reply with only a JSON array: [{"uid": 123, "importance": "important", "summary"
 }
 
 export function parseTriage(text: string, uids: number[]): TriageResult[] {
-  const m = TRIAGE_SCHEMA.exec(text);
+  const m = /\[[\s\S]*\]/.exec(text);
   if (!m) return [];
   try {
     const arr = JSON.parse(m[0]) as Array<{ uid?: unknown; importance?: unknown; summary?: unknown; invoice?: unknown }>;

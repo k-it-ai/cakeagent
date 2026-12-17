@@ -1,7 +1,9 @@
 import type { Channel, TelegramUpdate, BotCommand, CakeSettings, Button, SendOptions } from '../src/types.js';
 import { closeSync, constants, fstatSync, openSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
+import { basename, extname } from 'node:path';
 import { log } from '../src/logger.js';
+import { MODELS } from '../src/provider.js';
 
 /** Acquire a single-instance lock for the given bot token.
  * Creates a lock file at /tmp/cakeagent-<sha256(token)>.lock (or in `dir`).
@@ -160,6 +162,9 @@ function buildButtons(rows: Button[][]): any {
   };
 }
 
+const settingsText = (s: CakeSettings) =>
+  `⚙️ <b>Settings</b>\nModel: <code>${s.model}</code>\nThinking: <code>${s.thinkingLevel}</code>`;
+
 function buildSettingsKeyboard(settings: CakeSettings): any {
   const btn = (label: string, data: string) => ({ text: label, callback_data: data });
   const mark = (active: boolean, label: string) => active ? `${label} ✓` : label;
@@ -169,9 +174,9 @@ function buildSettingsKeyboard(settings: CakeSettings): any {
   return {
     inline_keyboard: [
       [
-        btn(mark(isModel('haiku'), 'Haiku'), 'model:claude-haiku-5-5'),
-        btn(mark(isModel('sonnet'), 'Sonnet'), 'model:claude-sonnet-5-5'),
-        btn(mark(isModel('opus'), 'Opus'), 'model:claude-opus-5-5'),
+        btn(mark(isModel('haiku'), 'Haiku'), `model:${MODELS.haiku}`),
+        btn(mark(isModel('sonnet'), 'Sonnet'), `model:${MODELS.sonnet}`),
+        btn(mark(isModel('opus'), 'Opus'), `model:${MODELS.opus}`),
       ],
       [
         btn(mark(isThink('off'), 'Think: Off'), 'thinking:off'),
@@ -193,7 +198,7 @@ function buildSettingsKeyboard(settings: CakeSettings): any {
 
 export function createTelegramChannel(
   token: string,
-  allowedChatIds: () => Set<string>,
+  ownerChatId: string,
   persistOffset?: { load: () => number; save: (offset: number) => void },
 ): Channel {
   let offset = persistOffset?.load() ?? 0;
@@ -217,7 +222,7 @@ export function createTelegramChannel(
             if (u.callback_query) {
               const cq = u.callback_query;
               const chatId = String(cq.message?.chat?.id ?? '');
-              if (!allowedChatIds().has(chatId)) {
+              if (chatId !== ownerChatId) {
                 persistOffset?.save(offset);
                 continue;
               }
@@ -240,7 +245,7 @@ export function createTelegramChannel(
             if (u.message) {
               const m = u.message;
               const chatId = String(m.chat.id);
-              if (!allowedChatIds().has(chatId)) {
+              if (chatId !== ownerChatId) {
                 persistOffset?.save(offset);
                 continue;
               }
@@ -314,10 +319,9 @@ export function createTelegramChannel(
     },
 
     async sendFile(chatId: string, filePath: string, caption?: string): Promise<void> {
-      const { basename, extname } = await import('node:path');
       const maxBytes = 50 * 1024 * 1024;
       // Re-open with O_NOFOLLOW at send time. The path was validated when the
-      // tool was called, but the agent can still change its own group folder
+      // tool was called, but the agent can still change its own workspace
       // before queued side effects are flushed; this prevents swapping in a
       // symlink to .env between validation and upload.
       const fd = openSync(filePath, constants.O_RDONLY | constants.O_NOFOLLOW);
@@ -328,7 +332,7 @@ export function createTelegramChannel(
         if (st.size > maxBytes) throw new Error(`File too large to send: ${st.size} bytes (max ${maxBytes})`);
         data = readFileSync(fd);
         // The file can grow between fstat() and the read (the agent owns its
-        // group directory), so enforce the cap again on the bytes in hand.
+        // workspace), so enforce the cap again on the bytes in hand.
         if (data.byteLength > maxBytes) throw new Error(`File too large to send: over ${maxBytes} bytes`);
       } finally {
         closeSync(fd);
@@ -396,7 +400,7 @@ export function createTelegramChannel(
     async sendSettingsKeyboard(chatId: string, settings: CakeSettings): Promise<number> {
       const result = await tg(token, 'sendMessage', {
         chat_id: chatId,
-        text: `⚙️ <b>Settings</b>\nModel: <code>${settings.model}</code>\nThinking: <code>${settings.thinkingLevel}</code>`,
+        text: settingsText(settings),
         parse_mode: 'HTML',
         reply_markup: buildSettingsKeyboard(settings),
       });
@@ -407,7 +411,7 @@ export function createTelegramChannel(
       await tg(token, 'editMessageText', {
         chat_id: chatId,
         message_id: messageId,
-        text: `⚙️ <b>Settings</b>\nModel: <code>${settings.model}</code>\nThinking: <code>${settings.thinkingLevel}</code>`,
+        text: settingsText(settings),
         parse_mode: 'HTML',
         reply_markup: buildSettingsKeyboard(settings),
       }).catch(err => log.error({ context: 'telegram', err: err.message }, 'Settings keyboard update failed'));

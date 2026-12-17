@@ -126,7 +126,7 @@ const authservKey = () => `mail_authserv:${(configValue('MAIL_IMAP_HOST') ?? '')
 
 export function routineMatches(r: Routine, sender: string, subject: string): boolean {
   const s = sender.toLowerCase();
-  const who = r.sender.startsWith('@') ? s.endsWith(r.sender) || aligned(domainOf(s), r.sender.slice(1)) : s === r.sender;
+  const who = r.sender.startsWith('@') ? aligned(domainOf(s), r.sender.slice(1)) : s === r.sender;
   return who && (!r.subject || subject.toLowerCase().includes(r.subject.toLowerCase()));
 }
 

@@ -47,19 +47,19 @@ function db() {
 }
 
 const ROW = 'id, kind, title, who, due, source, status, created_at AS createdAt, done_at AS doneAt';
-const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const clean = (s: string | undefined, max: number) => s ? s.replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, max) || null : null;
 
-export function validDay(s: string): boolean {
-  if (!DATE_RE.test(s)) return false;
-  const d = new Date(`${s}T12:00:00Z`);
-  return !isNaN(d.getTime()) && d.toISOString().slice(0, 10) === s;
+/** A real calendar date as YYYY-MM-DD. */
+export function realDate(d: unknown): d is string {
+  if (typeof d !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(d)) return false;
+  const t = new Date(`${d}T12:00:00Z`);
+  return !Number.isNaN(t.getTime()) && t.toISOString().slice(0, 10) === d;
 }
 
 export function addTask(t: { kind: TaskKind; title: string; who?: string; due?: string; source?: string }, now = Date.now()): Task | string {
   const title = clean(t.title, 200);
   if (!title) return 'A task needs a title.';
-  if (t.due && !validDay(t.due)) return 'due must be YYYY-MM-DD.';
+  if (t.due && !realDate(t.due)) return 'due must be YYYY-MM-DD.';
   const open = (db().prepare("SELECT COUNT(*) AS n FROM tasks WHERE status = 'open'").get() as { n: number }).n;
   if (open >= MAX_OPEN) return `There are already ${MAX_OPEN} open tasks. Close some first.`;
   // The same open task twice (e.g. from the chat and from the mail) is one task.
@@ -90,7 +90,7 @@ export function completeTask(id: number, now = Date.now()): Task | null {
 export function updateTask(id: number, f: { title?: string; due?: string | null; kind?: TaskKind; who?: string }): Task | string {
   const t = getTask(id);
   if (!t || t.status !== 'open') return 'No open task with that id.';
-  if (f.due && !validDay(f.due)) return 'due must be YYYY-MM-DD.';
+  if (f.due && !realDate(f.due)) return 'due must be YYYY-MM-DD.';
   const title = f.title !== undefined ? clean(f.title, 200) : t.title;
   if (!title) return 'A task needs a title.';
   db().prepare('UPDATE tasks SET title = ?, due = ?, kind = ?, who = ? WHERE id = ?').run(
@@ -120,7 +120,7 @@ export function taskLine(t: Task, now = new Date()): string {
 }
 
 /** /tasks: grouped text plus one row of buttons per task (max 15). */
-export function tasksView(now = new Date()): { text: string; buttons: Array<Array<{ text: string; data: string }>> } {
+export function tasksView(now = new Date()): { text: string; buttons: Button[][] } {
   const open = listTasks('open', 100);
   if (!open.length) return { text: 'Nothing open. Tell me what to keep track of — e.g. "remind me to call the landlord on Friday" or "I\'m waiting for Bob\'s offer".', buttons: [] };
   const groups: Array<[TaskKind, string]> = [['todo', 'To do'], ['promised', 'You promised'], ['waiting', 'Waiting on others']];
@@ -158,7 +158,7 @@ const ideaCards = (): IdeaCard[] => JSON.parse(getKv('ideas') ?? '[]') as IdeaCa
 
 export async function offerIdeas(ideas: Idea[]): Promise<string> {
   if (!ideaSender) return 'Ideas need the Telegram chat.';
-  const list = ideas.slice(0, 3).map(i => ({ title: clean(i.title, 120), why: clean(i.why, 200), due: i.due && validDay(i.due) ? i.due : null }))
+  const list = ideas.slice(0, 3).map(i => ({ title: clean(i.title, 120), why: clean(i.why, 200), due: i.due && realDate(i.due) ? i.due : null }))
     .filter((i): i is { title: string; why: string | null; due: string | null } => !!i.title);
   if (!list.length) return 'No usable ideas.';
   if (!checkRateLimit('ideas_card', 3, 86_400_000)) return 'Enough ideas for today (3 cards max).';

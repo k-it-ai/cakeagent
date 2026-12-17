@@ -1,6 +1,6 @@
 // Persona: the assistant's name and face in Telegram.
 //
-// On first start the agent introduces itself, proposes a name and draws an
+// On first start the agent introduces itself, proposes a name and draws
 // up to three avatar drafts as SVG. Code checks each SVG (no scripts, no
 // external references) and renders it to PNG with rsvg-convert; the owner
 // picks one with a button and it becomes the bot's profile photo. The bot
@@ -14,6 +14,7 @@ import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
 import { loadSettings, saveSettings, logAudit } from './store.js';
+import type { Button } from './types.js';
 
 export function checkSvg(svg: string): string | null {
   if (Buffer.byteLength(svg, 'utf-8') > 100 * 1024) return 'SVG is larger than 100 KB.';
@@ -39,7 +40,7 @@ export interface PersonaDeps {
   setName(name: string): Promise<void>;
   setPhoto(pngPath: string): Promise<void>;
   sendPhoto(pngPath: string, caption?: string): Promise<void>;
-  sendButtons(text: string, buttons: Array<Array<{ text: string; data: string }>>): Promise<number>;
+  sendButtons(text: string, buttons: Button[][]): Promise<number>;
   setDescription(description: string, short: string): Promise<void>;
 }
 

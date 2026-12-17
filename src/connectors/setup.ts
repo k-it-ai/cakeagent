@@ -110,7 +110,7 @@ export function connectionTools(state: RunState, onChanged: () => void): Array<S
         setConfig('MAIL_SMTP_PORT', String(smtpPort));
         logAudit('connect_mail', `${a.address} via ${imap}/${smtp}`);
         onChanged();
-        const cal = preset && preset.caldav ? ` This provider also has a calendar: offer connect_calendar (same app password, same_as_mail=true).` : '';
+        const cal = preset?.caldav ? ` This provider also has a calendar: offer connect_calendar (same app password, same_as_mail=true).` : '';
         return text(`Mail connected and tested. I now watch the inbox for important mail.${cal}`);
       },
     ),
@@ -126,8 +126,8 @@ export function connectionTools(state: RunState, onChanged: () => void): Array<S
       async (a) => {
         const mailAddress = configValue('MAIL_ADDRESS') ?? undefined;
         const username = a.username ?? mailAddress;
-        const presetUrl = mailAddress ? (() => { const p = mailPreset(mailAddress); return p && p !== 'oauth' ? p.caldav : undefined; })() : undefined;
-        const url = a.url ?? presetUrl;
+        const preset = mailAddress ? mailPreset(mailAddress) : null;
+        const url = a.url ?? (preset && preset !== 'oauth' ? preset.caldav : undefined);
         if (!url || !username) return text('Need the CalDAV URL and the username (usually the email address).');
         if (!validCaldavUrl(url)) return text('The calendar URL must be an https address of a public server.');
         const pass = a.same_as_mail ? configValue('MAIL_PASSWORD') : configValue('CALDAV_PASSWORD');

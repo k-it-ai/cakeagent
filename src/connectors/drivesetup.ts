@@ -196,10 +196,8 @@ async function settle(dataDir: string, q: RcloneQuestion | null): Promise<Rclone
   return q;
 }
 
-const clean = rcloneError;
-
 async function finishIfDone(dataDir: string, q: RcloneQuestion | null, provider: string, stderr = ''): Promise<string> {
-  if (!q) return `rclone did not finish: ${clean(stderr) || 'no answer'}. Start again.`;
+  if (!q) return `rclone did not finish: ${rcloneError(stderr) || 'no answer'}. Start again.`;
   if (q.Error) return `rclone: ${q.Error.slice(0, 300)}`;
   if (q.Option) {
     lastQuestion = { state: q.State, name: q.Option.Name };
@@ -306,7 +304,7 @@ export function driveSetupTools(state: RunState, dataDir: string): Array<SdkMcpT
               const p = pending;
               await loopbackGet(`/?${query}`);
               const out = await Promise.race([p.output, new Promise<{ stdout: string; stderr: string }>(r => setTimeout(() => r({ stdout: '', stderr: 'timed out' }), 60_000))]);
-              clearTimeout(p.timer); pending = null;
+              cancelPending(); // rclone has exited, or is stopped after the timeout
               return text(await finishIfDone(dataDir, await settle(dataDir, parseQuestion(out.stdout)), p.provider, out.stderr));
             }
             case 'answer': {
