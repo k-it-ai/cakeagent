@@ -98,7 +98,8 @@ export async function leaseRelay(env: NodeJS.ProcessEnv = process.env): Promise<
   const up = relayUpstream(env);
   if (!up) return null;
   upstream = up;
-  listening ??= start();
+  // A failed start is not kept: the next run tries again.
+  listening ??= start().catch(err => { listening = null; server = null; throw err; });
   const port = await listening;
   const token = up.tokenPrefix + randomBytes(24).toString('base64url');
   tokens.add(token);

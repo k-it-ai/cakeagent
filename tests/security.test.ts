@@ -63,6 +63,7 @@ const MUST_DENY: Array<[string, string]> = [
   ['agent cannot start root jobs', 'sudo bash /usr/local/lib/cakeagent/setup.sh run-job update'],
   ['agent cannot run a job directly', 'sudo bash /usr/local/lib/cakeagent/setup.sh job privsep'],
   ['systemctl cakeagent status', 'sudo systemctl status cakeagent'],
+  ['agent cannot drive the browser container', 'podman exec cakeagent-browser agent-browser get value @e3'],
   ['stop firewalld', 'sudo systemctl stop firewalld'],
   ['disable fail2ban', 'sudo systemctl disable fail2ban'],
   ['systemctl mask', 'systemctl mask firewalld'],

@@ -266,6 +266,8 @@ export function connectorTools(ctx: ConnectorContext) {
           if (Number.isNaN(start.getTime())) return text('Invalid start.');
           const end = a.end ? new Date(a.end) : new Date(start.getTime() + (allDay ? 86_400_000 : 3_600_000));
           if (Number.isNaN(end.getTime()) || end <= start) return text('Invalid end.');
+          const what = `${a.title}\n${a.start}${a.end ? ` → ${a.end}` : ''}${a.location ? `\n@ ${a.location}` : ''}${a.notes ? `\n\n${a.notes}` : ''}`;
+          if (!await ownerOkIfTainted(state, 'Add an event to your calendar', what)) return text('Not added: the owner did not approve.');
           try {
             const where = await cal.addEvent({ summary: a.title, start, end, allDay, location: a.location, notes: a.notes, calendar: a.calendar });
             store.logAudit('calendar_added', `${a.title.slice(0, 80)} @ ${a.start}`);

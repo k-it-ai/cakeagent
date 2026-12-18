@@ -309,6 +309,9 @@ const BASH_DENY = [
 
   // System administration — allow service management, protect critical services
   /\bsystemctl\b.*\bcakeagent\b/,
+  // The browser container runs as this user (without the privilege split):
+  // only the browse tool drives it, so the agent never reads a filled password.
+  /\bpodman\b.*\bcakeagent\b/,
   // Root jobs (update/browser/privsep) start only via the server_job tool,
   // which asks the owner first.
   /\brun-job\b/,

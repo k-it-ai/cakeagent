@@ -136,7 +136,8 @@ export async function stopBrowser(): Promise<void> {
 async function ab(args: string[], timeoutMs = 60_000): Promise<string> {
   await ensureContainer();
   // Chromium's own sandbox needs privileges the container does not have; the
-  // container is the sandbox.
+  // container is the sandbox. Callers put free text after '--': agent-browser
+  // reads global flags (--proxy, --executable-path, …) anywhere on the line.
   return podman(['exec', CONTAINER, 'agent-browser', '--args', CHROME_ARGS, ...args], timeoutMs);
 }
 
@@ -276,7 +277,7 @@ export function browserTools(state: RunState, dataDir: string, ownerChatId = '')
           case 'fill': case 'type':
             if (!ref || a.text === undefined) return text(`${a.action} needs ref and text.`);
             if (looksLikeCard(a.text)) { logAudit('browse_card_refused', ''); return text('Refused: that looks like a payment card number. Payments are not automated.'); }
-            return run([a.action, ref, a.text], false);
+            return run([a.action, ref, '--', a.text], false);
           case 'fill_secret': {
             if (!ref || !a.text) return text('fill_secret needs ref and text ("login:<site>").');
             const secret = resolveSecretRef(a.text);
@@ -289,7 +290,7 @@ export function browserTools(state: RunState, dataDir: string, ownerChatId = '')
               return text(`Refused: this page is not on ${secret.site} over https.`);
             }
             logAudit('secret_filled', secret.site);
-            try { await ab(['fill', ref, secret.value]); } catch (err) {
+            try { await ab(['fill', ref, '--', secret.value]); } catch (err) {
               return text(`Browser error: ${scrubSecrets((err as Error).message, [secret.value])}`);
             }
             return text('Filled.');
@@ -318,7 +319,7 @@ export function browserTools(state: RunState, dataDir: string, ownerChatId = '')
           }
           case 'select':
             if (!ref || !a.text) return text('select needs ref and text.');
-            return run(['select', ref, a.text], false);
+            return run(['select', ref, '--', a.text], false);
           case 'press':
             if (!a.text || !KEYS.test(a.text)) return text('press needs a key such as Enter, Tab, Escape, ArrowDown.');
             return run(['press', a.text], false);
@@ -354,7 +355,7 @@ export function browserTools(state: RunState, dataDir: string, ownerChatId = '')
               if (u.protocol !== 'https:' || u.hostname !== host) return text(`Not typed: the page moved away from https://${host} meanwhile.`);
             } catch { return text('Not typed: the page is gone.'); }
             rememberHandoff(answer);
-            try { await ab(['fill', ref, answer]); } catch (err) {
+            try { await ab(['fill', ref, '--', answer]); } catch (err) {
               return text(`Browser error: ${scrubSecrets((err as Error).message, [answer])}`);
             }
             logAudit('browser_handoff_typed', host);
