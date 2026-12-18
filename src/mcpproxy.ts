@@ -174,9 +174,17 @@ export function relayServers(configs: Record<string, unknown>, user: string | nu
   return out;
 }
 
-/** Stop every relayed server (shutdown). */
-export async function closeRelays(): Promise<void> {
+/**
+ * Stop every relayed server (shutdown). Some servers never finish closing
+ * (seen with npx-started ones), so a stop or restart waits at most `ms`.
+ */
+export async function closeRelays(ms = 5000): Promise<void> {
   const all = [...pool.values()];
   pool.clear();
-  await Promise.allSettled(all.map(e => e.client.then(c => c.close())));
+  let timer: NodeJS.Timeout | undefined;
+  await Promise.race([
+    Promise.allSettled(all.map(e => e.client.then(c => c.close()))),
+    new Promise<void>(resolve => { timer = setTimeout(resolve, ms); }),
+  ]);
+  clearTimeout(timer);
 }
