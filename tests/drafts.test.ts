@@ -39,8 +39,11 @@ test('draft card: send is the approval, exactly what was shown', async () => {
   assert.equal(cards[0]!.text, '✉️ *Draft*\n```\nTo: anna@example.com\nSubject: Contract\n\nHi Anna,\nhere it is.\nAlex\n```');
   assert.deepEqual(cards[0]!.data, [`dr:${id}:s`, `dr:${id}:e`, `dr:${id}:d`]);
   assert.equal(sent.length, 0, 'nothing sent before the tap');
+  const stale = await handleCardButton(`dr:${id}:s`, 999);
+  assert.equal(stale.toast, 'No longer open', 'a button on another message (an id reused after a restore) does nothing');
+  assert.equal(sent.length, 0);
   failNext = true;
-  const fail = await handleCardButton(`dr:${id}:s`);
+  const fail = await handleCardButton(`dr:${id}:s`, cards.length);
   assert.match(fail.text, /Not sent:\* SMTP down/);
   assert.ok(fail.buttons, 'can try again');
   const ok = await handleCardButton(`dr:${id}:s`);

@@ -92,7 +92,7 @@ const aligned = (senderDomain: string, d: string) => {
 export function authenticatedSender(authResults: string | undefined, sender: string): boolean {
   if (!authResults || !sender.includes('@')) return false;
   const dom = domainOf(sender);
-  const parts = authResults.split(';').map(p => p.trim().toLowerCase());
+  const parts = authResultsParts(authResults);
   for (const p of parts) {
     const m = /^(dmarc|dkim|spf)\s*=\s*pass\b(.*)$/.exec(p);
     if (!m) continue;
@@ -104,9 +104,34 @@ export function authenticatedSender(authResults: string | undefined, sender: str
   return false;
 }
 
+/**
+ * The ";"-separated parts of an Authentication-Results value, lower-cased,
+ * without (comments) and with the inside of "quoted strings" left out. Both
+ * can carry the sender's own text (Gmail's spf comment quotes the envelope
+ * address), which must not read as a result or split one.
+ */
+export function authResultsParts(value: string): string[] {
+  const parts: string[] = [];
+  let cur = '';
+  let depth = 0;
+  let quoted = false;
+  for (let i = 0; i < value.length; i++) {
+    const ch = value[i]!;
+    if (ch === '\\') { if (!depth && !quoted) cur += value.slice(i, i + 2); i++; continue; }
+    if (depth) { if (ch === '(') depth++; else if (ch === ')') depth--; continue; }
+    if (quoted) { if (ch === '"') { quoted = false; cur += ch; } continue; }
+    if (ch === '"') { quoted = true; cur += ch; }
+    else if (ch === '(') { depth = 1; cur += ' '; }
+    else if (ch === ';') { parts.push(cur.trim().toLowerCase()); cur = ''; }
+    else cur += ch;
+  }
+  parts.push(cur.trim().toLowerCase());
+  return parts;
+}
+
 /** The authserv-id that starts an Authentication-Results value ("" when there is none, as with Microsoft). */
 export function authservId(value: string): string {
-  const first = value.split(';')[0]!.trim().toLowerCase();
+  const first = authResultsParts(value)[0]!;
   return first.includes('=') ? '' : (first.split(/\s+/)[0] ?? '');
 }
 

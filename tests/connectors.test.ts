@@ -57,6 +57,9 @@ test('calendar: built events escape text and cannot inject properties', () => {
   assert.doesNotMatch(ics, /\r\nATTENDEE/);
   assert.match(ics, /SUMMARY:Lunch\\nATTENDEE:mailto:x@evil\.example/);
   assert.match(ics, /DTSTART:20261214T120000Z/);
+  const cr = buildEventIcs({ summary: 'Lunch\rATTENDEE:mailto:x@evil.example', start: new Date('2026-12-14T12:00:00Z'), end: new Date('2026-12-14T13:00:00Z') });
+  assert.doesNotMatch(cr, /\rATTENDEE/, 'a lone CR is escaped too (some clients end lines on it)');
+  assert.equal(parseIcsEvents('BEGIN:VEVENT\rSUMMARY:Old Mac\rDTSTART:20261214T120000Z\rEND:VEVENT\r')[0]?.SUMMARY?.value, 'Old Mac');
   const semi = buildEventIcs({ summary: 'Dentist; bring card, 10€', start: new Date('2026-12-14T12:00:00Z'), end: new Date('2026-12-14T13:00:00Z') });
   assert.match(semi, /SUMMARY:Dentist\\; bring card\\, 10€/);
   const back = parseIcsEvents(semi)[0];

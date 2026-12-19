@@ -148,10 +148,14 @@ const MAIL_DONE: Record<string, string> = {
 };
 
 /** A tap on a draft or invite card. Returns the new card text (buttons gone). */
-export async function handleCardButton(data: string): Promise<{ text: string; toast: string; buttons?: Button[][] }> {
+export async function handleCardButton(data: string, messageId?: number): Promise<{ text: string; toast: string; buttons?: Button[][] }> {
   const m = /^(dr|iv):(\d{1,9}):([sedx0-2])$/.exec(data);
   const c = m ? getCard(Number(m[2])) : null;
-  if (!m || !c || !deps) return { text: 'This card is no longer open.', toast: 'No longer open' };
+  // The button must sit on this card's own message: after a restore the
+  // database hands out ids again, and an older message's button would
+  // otherwise act on a newer card. (Telegram never reuses message ids.)
+  const foreign = !!c && c.messageId !== null && messageId !== undefined && c.messageId !== messageId;
+  if (!m || !c || !deps || foreign) return { text: 'This card is no longer open.', toast: 'No longer open' };
   if (c.status !== 'open' && c.status !== 'editing') {
     const label = MAIL_DONE[c.status] ?? `✉️ *${c.status[0]!.toUpperCase()}${c.status.slice(1)}*`;
     return { text: c.payload.kind === 'mail' ? mailCardText(c.payload.mail, label) : `${inviteCardText(c.payload)}\n\n_(${c.status})_`, toast: `Already ${c.status}` };

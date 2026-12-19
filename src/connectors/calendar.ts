@@ -54,7 +54,7 @@ function calName(cal: DAVCalendar): string {
 
 /** Unfold lines (RFC 5545 §3.1) and return the property lines of each VEVENT. */
 export function parseIcsEvents(ics: string): Array<Record<string, { value: string; params: string }>> {
-  const lines = ics.replace(/\r?\n[ \t]/g, '').split(/\r?\n/);
+  const lines = ics.replace(/(?:\r\n|\r|\n)[ \t]/g, '').split(/\r\n|\r|\n/);
   const events: Array<Record<string, { value: string; params: string }>> = [];
   let cur: Record<string, { value: string; params: string }> | null = null;
   let depth = 0; // skip nested VALARM
@@ -80,7 +80,7 @@ function unescapeText(v: string): string {
 }
 
 function escapeText(v: string): string {
-  return v.replace(/\\/g, '\\\\').replace(/;/g, '\\;').replace(/,/g, '\\,').replace(/\r?\n/g, '\\n');
+  return v.replace(/\\/g, '\\\\').replace(/;/g, '\\;').replace(/,/g, '\\,').replace(/\r\n|\r|\n/g, '\\n');
 }
 
 /** ICS date → ISO string. Floating/TZID times are reported as local wall time. */

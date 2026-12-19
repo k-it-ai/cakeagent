@@ -28,6 +28,11 @@ test('routines: authentication uses the sender domain', () => {
   assert.ok(!authenticatedSender('mx; dmarc=fail header.from=bank.de; dkim=fail header.d=bank.de', 'a@bank.de'));
   assert.ok(!authenticatedSender('mx; dmarc=pass header.from=notbank.de', 'a@bank.de'), 'suffix without a dot is another domain');
   assert.ok(!authenticatedSender(undefined, 'a@bank.de'));
+  // Comments and quoted strings carry the sender's own text (Gmail quotes the envelope address).
+  assert.ok(!authenticatedSender('mx.google.com; spf=pass (google.com: domain of "x smtp.mailfrom=bank.de "@evil.com designates 1.2.3.4) smtp.mailfrom="x smtp.mailfrom=bank.de "@evil.com', 'a@bank.de'), 'address text in a comment or quotes');
+  assert.ok(!authenticatedSender('mx; spf=pass smtp.mailfrom="a;dmarc=pass header.from=bank.de"@evil.com', 'a@bank.de'), 'a ; inside quotes does not start a result');
+  assert.ok(!authenticatedSender('mx; spf=pass (x; dmarc=pass header.from=bank.de) smtp.mailfrom=evil.com', 'a@bank.de'), 'a ; inside a comment does not start a result');
+  assert.ok(authenticatedSender('mx; dkim=pass (2048-bit key; unprotected) header.d=bank.de header.s=s1', 'a@bank.de'), 'a real comment is skipped');
 });
 
 test('routines: add, match, list, remove', () => {
@@ -50,6 +55,7 @@ test('routines: add, match, list, remove', () => {
 test('routines: the provider\'s authserv-id is learned from recent mail', () => {
   assert.equal(authservId('mx.google.com; dkim=pass header.i=@bank.de'), 'mx.google.com');
   assert.equal(authservId('mx.example.test 1; spf=pass'), 'mx.example.test');
+  assert.equal(authservId('mx.example.test (comment; x) ; spf=pass'), 'mx.example.test');
   assert.equal(authservId('spf=pass (sender IP is 1.2.3.4) smtp.mailfrom=bank.de; dmarc=pass'), '', 'Microsoft writes none');
   const g = 'mx.google.com; dmarc=pass header.from=x.de';
   assert.equal(learnAuthserv([g, g, g, g, undefined]), 'mx.google.com');

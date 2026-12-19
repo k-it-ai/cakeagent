@@ -23,6 +23,9 @@ export function whisperModelPath(settings: CakeSettings): { name: string; path: 
 // Edge TTS is installed into a virtualenv under the data directory. The
 // service runs with ProtectHome=true, so a ~/.local install would be visible
 // to the installer but invisible to the running process.
+/** The edge-tts release installed into the bot's venv (bumped with CakeAgent updates). */
+export const EDGE_TTS_VERSION = '7.4.2';
+
 export function edgeTtsPath(): string {
   if (process.env.EDGE_TTS_BIN) return resolve(process.env.EDGE_TTS_BIN);
   return join(DATA_DIR || resolve('data'), 'venv', 'bin', 'edge-tts');

@@ -11,7 +11,7 @@ Minimal, secure personal AI assistant built on the Claude Agent SDK. Connects to
 - **Telegram**: Raw `fetch()` — no framework, 0 deps
 - **Mail/Calendar**: `imapflow` (IMAP IDLE), `nodemailer` (SMTP + MailComposer), `tsdav` (CalDAV)
 - **External CLIs (optional)**: `rclone` (cloud files), `restic` (backup), `podman` + agent-browser (browser), `rsvg-convert` (avatar)
-- **Voice (optional)**: `edge-tts` for TTS (bot's venv), local `whisper-cli` for STT — built by the `voice` root job from a pinned whisper.cpp commit into root-owned `/opt/cakeagent-whisper`, model sha256-checked — no API keys
+- **Voice (optional)**: `edge-tts` for TTS (bot's venv, version pinned), local `whisper-cli` for STT — built by the `voice` root job from a pinned whisper.cpp commit into root-owned `/opt/cakeagent-whisper`, model sha256-checked — no API keys
 - **Security**: `src/security.ts` (URL/IP validation), `src/scheduler.ts` (schedule advancement)
 
 ## Directory Layout
@@ -134,13 +134,13 @@ npm test             # Run test suite (tsx)
 - `unhandledRejection` handler with audit logging (secrets redacted)
 - Message cursor: SQLite `message_seq` (AUTOINCREMENT) and KV `chat_cursor`; survives pruning. The chat session id is KV `session`
 - **Approvals**: place_call, drive_upload, any `sudo` Bash, mail_routine add, set_rule allow, install_tool, and non-read external MCP tools wait for a Telegram ✅/❌ card (10-min timeout → deny); wait time excluded from the run deadline, also while a card is open; open cards and secret captures end with their run (Stop, timeout). A card shows its whole text: a detail over 3000 characters is refused, never cut
-- **Cards instead of waits**: send_mail → draft card (📤/✏️/🗑), propose_meeting → invite card (3 free slots, iMIP .ics). Stored in SQLite `cards`; the orchestrator sends exactly what was shown; a double tap sends once
+- **Cards instead of waits**: send_mail → draft card (📤/✏️/🗑), propose_meeting → invite card (3 free slots, iMIP .ics). Stored in SQLite `cards`; the orchestrator sends exactly what was shown; a double tap sends once; a button only acts on its own message (ids repeat after a restore)
 - **Approval rules** (`src/rules.ts`): KV `approval_rules`; tool rule beats integration rule; NEVER_ALLOW (pay/delete/send/share/permission… word parts) can't be allowed; own `cakeagent:` tools can only be blocked
 - **MCP user**: with privsep, stdio MCP servers run as `cakeagent-mcp` (`sudo -n -u cakeagent-mcp --preserve-env=NAMES`), home `/var/lib/cakeagent-mcp` 0700, own subuid range 300000–365535 for rootless podman, `.mcp.json` 0600
 - **Browser egress**: Chromium only through `container/egress-proxy.mjs` (net.BlockList, plus the server's own addresses via `EGRESS_BLOCK`; resolve once, connect to the checked IP); WebRTC non-proxied UDP off; image label `cakeagent.browser.version` — outdated images refused and rebuilt, weekly refresh
 - **Browser per lane**: the chat and each background task get their own browser (a switch restarts the container); background runs cannot hand off, fill or capture secrets
 - **Browser hand-off**: `browse handoff` — screenshot + real host (https only) to the owner; answer captured like a secret (deleted, never stored or shown), typed only if the page is still https on that host, scrubbed from output for 30 min
-- **Mail routines**: fire only when the topmost Authentication-Results carries the provider's authserv-id (learned at the first add from the newest inbox mail: ≥3 and ≥80% stamped, one id; KV `mail_authserv:<imap host>`, otherwise add is refused) and passes DMARC (or DKIM/SPF for the From domain); max 10/day each; the task starts tainted
+- **Mail routines**: fire only when the topmost Authentication-Results carries the provider's authserv-id (learned at the first add from the newest inbox mail: ≥3 and ≥80% stamped, one id; KV `mail_authserv:<imap host>`, otherwise add is refused) and passes DMARC (or DKIM/SPF for the From domain; comments and quoted strings in the header are ignored); max 10/day each; the task starts tainted
 - **Constrained tasks**: `[PRICE WATCH]` tasks get only web_fetch/browse/price_watch (and may only record their own watch); a result starting `[QUIET]` is not delivered; markers can only narrow a run
 - **Recordings**: ≥5 min audio in the main chat is transcribed in the background (one at a time) and handed over as a new `[Meeting recording` message (transcript fenced as untrusted) that taints the run
 - **Documents**: python-docx/openpyxl/pypdf/reportlab from apt, python-pptx + typing-extensions hash-pinned (`--no-deps --require-hashes`) in root-owned `/opt/cakeagent-docs`

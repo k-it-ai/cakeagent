@@ -22,7 +22,7 @@ import { closeRelays } from './mcpproxy.js';
 import { loadRules, removeRule, ruleTools, rulesText } from './rules.js';
 import { personaTools, pickAvatar } from './persona.js';
 import { secretTools, initSecretCapture, interceptSecret, cancelAllCaptures } from './secrets.js';
-import { initVoice, transcribeAudio, synthesizeSpeech, checkVoiceDeps, edgeTtsPath } from './voice.js';
+import { initVoice, transcribeAudio, synthesizeSpeech, checkVoiceDeps, edgeTtsPath, EDGE_TTS_VERSION } from './voice.js';
 import { createTelegramChannel, acquireTelegramLock } from '../channels/telegram.js';
 import { log } from './logger.js';
 import { ensureSharedDir, readFileNoFollow, sharedMode, untrustedBlock, writeNewFile } from './security.js';
@@ -579,7 +579,8 @@ async function installVoiceDeps(chatId: string, toggleKey: 'voiceReceive' | 'voi
     if (!existsSync(join(venvDir, 'bin', 'python'))) {
       await runCmd('python3', ['-m', 'venv', venvDir], { timeout: 120_000 });
     }
-    await runCmd(join(venvDir, 'bin', 'pip'), ['install', '--upgrade', 'edge-tts'], { timeout: 300_000 });
+    // Pinned: a new release reaches the server with a CakeAgent update, not on its own.
+    await runCmd(join(venvDir, 'bin', 'pip'), ['install', '--disable-pip-version-check', `edge-tts==${EDGE_TTS_VERSION}`], { timeout: 300_000 });
     if (!existsSync(edgeTtsPath())) throw new Error('edge-tts installation did not produce a runnable binary');
 
     const s = store.loadSettings();
@@ -1569,7 +1570,7 @@ async function handleUpdate(update: TelegramUpdate) {
       return;
     }
     if (cq.data.startsWith('dr:') || cq.data.startsWith('iv:')) {
-      const r = await handleCardButton(cq.data);
+      const r = await handleCardButton(cq.data, cq.messageId);
       await telegram.answerCallback(cq.id, r.toast.slice(0, 190));
       await telegram.editMessage(cq.chatId, cq.messageId, r.text, r.buttons);
       return;
