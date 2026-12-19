@@ -585,6 +585,9 @@ test('mcp install: loader and path environment variables are rejected', () => {
   for (const key of ['NODE_OPTIONS', 'LD_PRELOAD', 'PYTHONPATH', 'PATH', 'DOCKER_HOST', 'BASH_ENV']) {
     assert.equal(isSafeMcpEnvEntry(key, 'x'), false, key);
   }
+  for (const key of ['HOME', 'npm_config_registry', 'NPM_CONFIG_USERCONFIG', 'UV_INDEX_URL', 'PIP_INDEX_URL', 'XDG_CONFIG_HOME', 'YARN_REGISTRY']) {
+    assert.equal(isSafeMcpEnvEntry(key, 'x'), false, key);
+  }
   assert.equal(isSafeMcpEnvEntry('GITHUB_TOKEN', 'ghp_abcdefghijklmnopqrstuvwxyz'), true);
   assert.equal(isSafeMcpEnvEntry('bad-key', 'x'), false);
   assert.equal(isSafeMcpEnvEntry('OK', 'x'.repeat(4097)), false);
@@ -758,4 +761,12 @@ test('safeFetch redirects: credentials stay with their origin; 303 becomes a GET
   assert.equal(seeOther.method, 'GET');
   assert.equal(seeOther.body, undefined);
   assert.equal(redirectInit(302, 'https://a.example.com/', 'https://a.example.com/x', { method: 'PUT', body: 'b' }).method, 'PUT');
+});
+
+test('mcp install: server names cannot pose as our own tools', async () => {
+  const { isValidMcpServerName } = await import('../src/policy.js');
+  for (const n of ['github', 'my-server', 'gitlab_2', 'a']) assert.equal(isValidMcpServerName(n), true, n);
+  for (const n of ['cakeagent', 'CakeAgent', 'cakeagent_', 'cakeagent-x', 'a__b', '_x', 'x_', '', 'x'.repeat(65), 'a b']) {
+    assert.equal(isValidMcpServerName(n), false, n);
+  }
 });

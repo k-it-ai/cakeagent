@@ -16,7 +16,7 @@ import { connectionTools } from './connectors/setup.js';
 import { driveReminder, driveSetupTools } from './connectors/drivesetup.js';
 import { backupConfigured, backupDue, backupReport, backupRunning, checkDue, lastBackup, lastCheck, runBackup, runBackupCheck } from './backup.js';
 import { backupTools, cleanupPreRestore, takeRestoreNote } from './restore.js';
-import { initApprovals, resolveApproval, rejectAllApprovals, approvalTools } from './approvals.js';
+import { initApprovals, resolveApproval, rejectAllApprovals, approvalTools, ownerOkIfTainted } from './approvals.js';
 import { browserTools, maybeRefreshBrowser, stopBrowser } from './browser.js';
 import { closeRelays } from './mcpproxy.js';
 import { loadRules, removeRule, ruleTools, rulesText } from './rules.js';
@@ -32,6 +32,7 @@ import { existsSync, writeFileSync, readFileSync, mkdirSync, chmodSync, lstatSyn
 import { execFile } from 'node:child_process';
 import { join, resolve } from 'node:path';
 import type { RunState, TelegramUpdate, CakeSettings, IncomingMessage, ScheduledTask, Config } from './types.js';
+import { heldMs, endOwnerWaits } from './types.js';
 import {
   DEFAULT_SETTINGS, VALID_MODELS, VALID_THINKING_LEVELS, INJECTION_PATTERNS,
   MAX_SCHEDULE_INTERVAL_MS, createRunState, redactSecrets,
@@ -100,8 +101,15 @@ function loadConfig(): Config {
       log.error({ context: 'config', path: envPath }, '.env is a symlink; refusing to start');
       process.exit(1);
     }
-    if (code === 'EACCES') log.warn({ context: 'config' }, '.env is not readable by the service user; using systemd-provided environment');
-    else if (code !== 'ENOENT') throw err;
+    if (code === 'EACCES') {
+      // Unreadable to us is expected (root's file); readable to others is not.
+      const mode = lstatSync(envPath).mode & 0o777;
+      if (mode !== 0o600) {
+        log.error({ context: 'config', path: envPath, mode: mode.toString(8) }, '.env must be 0600 (root:root); refusing to start');
+        process.exit(1);
+      }
+      log.warn({ context: 'config' }, '.env is not readable by the service user; using systemd-provided environment');
+    } else if (code !== 'ENOENT') throw err;
   }
 
   const get = (key: string): string | undefined => process.env[key] || env[key];
@@ -347,9 +355,14 @@ function ensureSystemTasks(chatId: string): void {
       // installations otherwise retain an old system prompt forever.
       if (existing.task !== def.task) updates.task = def.task;
       if (existing.contextMode !== 'isolated') updates.contextMode = 'isolated';
-      if (existing.status === 'paused' || existing.status === 'completed') updates.status = 'active';
+      const reactivated = existing.status === 'paused' || existing.status === 'completed';
+      if (reactivated) updates.status = 'active';
       if (existing.scheduleValue !== cronExpr) updates.scheduleValue = cronExpr;
-      if (!existing.nextRun || Number.isNaN(Date.parse(existing.nextRun))) updates.nextRun = next.toISOString();
+      // A new time or a task coming back from a pause starts from the next
+      // occurrence, not from a stale time that would fire it at once.
+      if (reactivated || updates.scheduleValue || !existing.nextRun || Number.isNaN(Date.parse(existing.nextRun))) {
+        updates.nextRun = next.toISOString();
+      }
       if (existing.lastError) updates.lastError = null;
       if (Object.keys(updates).length > 0) {
         store.updateSchedule(existing.id, updates);
@@ -901,6 +914,7 @@ function featureTools(state: RunState) {
       sendPhoto: (png, caption) => telegram.sendFile(config.telegramChatId, png, caption),
       sendButtons: (t, b) => telegram.sendButtons(config.telegramChatId, t, b),
       setDescription: (d, sd) => telegram.setDescription(d, sd),
+      confirm: (title, detail) => ownerOkIfTainted(state, title, detail),
     }),
   ];
 }
@@ -1030,13 +1044,14 @@ async function processChat(): Promise<void> {
   const clearStop = offerStop(chatId, ctrl);
   let run: ReturnType<typeof makeRunContext> | null = null;
   let moreMessagesQueued = false;
+  let recent: ReturnType<typeof store.getMessagesAfterRow> = [];
 
   try {
     telegram.startTyping(chatId);
     const currentSettings = store.loadSettings();
 
     const cursor = chatCursor();
-    const recent = cursor === undefined
+    recent = cursor === undefined
       ? store.getMessagesSinceAsc(chatId, Date.now() - 30 * 60_000, 50)
       : store.getMessagesAfterRow(chatId, cursor, 50);
     if (recent.length === 0) return;
@@ -1071,7 +1086,7 @@ async function processChat(): Promise<void> {
       { prompt, chatId, sessionId },
       {
         picoServer: run.picoServer, hooks: run.hooks, settings: currentSettings, workspaceDir,
-        signal: ctrl.signal, heldMs: () => run?.state.approvalWaitMs ?? 0,
+        signal: ctrl.signal, heldMs: () => (run ? heldMs(run.state) : 0),
         ...usageDeps('chat', 'chat'),
       },
       async (text) => {
@@ -1146,7 +1161,9 @@ async function processChat(): Promise<void> {
     }
     if (err instanceof StoppedError) {
       // /stop already answered. Mark the messages as handled so they do not
-      // re-run on the next message.
+      // re-run on the next message (other errors leave them for a retry).
+      const newest = recent.at(-1)?.rowId;
+      if (newest !== undefined) store.setKv('chat_cursor', String(newest));
       store.logAudit('agent_stopped', `chat=${chatId}`);
     } else {
       const message = redactSecrets((err as Error).message);
@@ -1155,6 +1172,8 @@ async function processChat(): Promise<void> {
       telegram.send(chatId, `Sorry — I hit an error: ${message.slice(0, 300)}`).catch(() => {});
     }
   } finally {
+    // A card or secret request still open belongs to a run that is gone.
+    if (run) endOwnerWaits(run.state);
     clearStop();
     telegram.stopTyping();
     activeRuns.delete(ctrl);
@@ -1201,7 +1220,7 @@ async function executeScheduledTask(task: ScheduledTask): Promise<void> {
       {
         picoServer: run.picoServer, hooks: run.hooks, settings: currentSettings, workspaceDir,
         allowedTools: constrainedTools,
-        signal: ctrl.signal, heldMs: () => run?.state.approvalWaitMs ?? 0,
+        signal: ctrl.signal, heldMs: () => (run ? heldMs(run.state) : 0),
         ...usageDeps('background', label),
       },
     );
@@ -1222,6 +1241,11 @@ async function executeScheduledTask(task: ScheduledTask): Promise<void> {
       await telegram.send(task.chatId, result);
     }
     advanceScheduledTask(task);
+    // The chat session was compacted during this run (PreCompact): save the
+    // facts from the recent chat before they are gone, as a chat run does.
+    if (task.contextMode === 'chat' && run.state.pendingMemoryExtraction && currentSettings.memoryExtractionEnabled) {
+      await extractMemory(task.chatId, currentSettings);
+    }
   } catch (err) {
     // Discard side effects from a failed run rather than leaking them later.
     if (run) {
@@ -1239,6 +1263,7 @@ async function executeScheduledTask(task: ScheduledTask): Promise<void> {
       telegram.send(task.chatId, `Scheduled task #${task.id} failed: ${errMsg.slice(0, 200)}`).catch(() => {});
     }
   } finally {
+    if (run) endOwnerWaits(run.state);
     activeRuns.delete(ctrl);
     inFlightTasks.delete(task.id);
     busy[lane] = false;
@@ -1609,8 +1634,6 @@ async function handleUpdate(update: TelegramUpdate) {
     if (handled) return;
   }
 
-  store.saveMessage(msg);
-
   // A long recording (a meeting, a lecture): transcribe in the background so
   // the bot stays responsive, then hand the transcript over.
   if (msg.voiceFileId && currentSettings.voiceReceive && isLongRecording(msg)) {
@@ -1669,8 +1692,8 @@ async function handleUpdate(update: TelegramUpdate) {
     msg.text = `[${label}: "${snippet}"]\n${msg.text ?? ''}`.trim();
   }
 
-  // Persist any transcript, download path, or reply enrichment. The sequence
-  // number stays unchanged, so the cursor still points at this message.
+  // Stored only now, with its transcript, download path and reply context: a
+  // run started meanwhile must not answer (and move past) a bare placeholder.
   store.saveMessage(msg, msg.text);
 
   // Debounce: batch rapid-fire messages before triggering agent

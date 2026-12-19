@@ -2,7 +2,7 @@ import type { HookInput } from '@anthropic-ai/claude-agent-sdk';
 import type { RunState } from './types.js';
 import { logAudit } from './store.js';
 import { isSafeOutboundUrl, canonicalPath, isPathInside } from './security.js';
-import { requestApproval, DEFAULT_APPROVAL_TIMEOUT_MS } from './approvals.js';
+import { requestApproval, DEFAULT_APPROVAL_TIMEOUT_MS, MAX_CARD_DETAIL } from './approvals.js';
 import { bashApproval, mcpApproval, taintSource } from './policy.js';
 import { neverAllow, ruleFor, setRule } from './rules.js';
 import { homedir } from 'node:os';
@@ -684,6 +684,9 @@ export function createHooks(state: RunState, workspaceDir = './workspace', dataD
               : 'Command matches a blocked pattern');
           }
           const ask = bashApproval(command, state);
+          if (ask && command.length > MAX_CARD_DETAIL) {
+            return deny('Too long to show on an approval card: write it to a script file with Write, then run that file');
+          }
           if (ask) {
             const decision = await requestApproval(ask, state);
             if (decision !== 'approved') {

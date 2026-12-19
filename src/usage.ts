@@ -63,6 +63,9 @@ export function recordRun(opts: {
   outputTokens: number;
 }): number {
   ensureTable();
+  // A run that failed before the model answered reports zeros: no cost, and
+  // no new baseline (the next run would count the whole session again).
+  if (opts.totalCostUsd <= 0 && opts.inputTokens <= 0 && opts.outputTokens <= 0) return 0;
   const key = `usage:session:${opts.sessionId}`;
   let prev: SessionTotals = { cost: 0, input: 0, output: 0 };
   try { prev = { ...prev, ...JSON.parse(getKv(key) ?? '{}') }; } catch { /* first run */ }

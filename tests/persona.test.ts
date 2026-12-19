@@ -25,10 +25,11 @@ test('persona: three avatar drafts, owner picks one with a button; description s
   const { personaTools, pickAvatar } = await import('../src/persona.js');
   const dir = mkdtempSync(join(tmpdir(), 'persona-'));
   initDb(dir);
-  const photos: string[] = []; let buttons: Array<Array<{ text: string; data: string }>> = []; let profile = ''; let desc: string[] = [];
+  const photos: string[] = []; let buttons: Array<Array<{ text: string; data: string }>> = []; let profile = ''; let desc: Array<string | undefined> = []; let approve = true;
   const [t] = personaTools(dir, {
     setName: async () => {}, setPhoto: async (p) => { profile = p; }, sendPhoto: async (p) => { photos.push(p); },
     sendButtons: async (_t, b) => { buttons = b; return 1; }, setDescription: async (d, s) => { desc = [d, s]; },
+    confirm: async () => approve,
   });
   const svg = (c: string) => `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><rect width="512" height="512" fill="${c}"/><circle cx="256" cy="256" r="120" fill="#fff"/></svg>`;
   const out = await (t as any).handler({ avatarSvgs: [svg('#f80'), svg('#08f'), svg('#0a5')], description: 'I keep your mail, calendar and errands in order.', shortDescription: 'Your personal assistant' }, {});
@@ -42,5 +43,11 @@ test('persona: three avatar drafts, owner picks one with a button; description s
   assert.match(await pickAvatar(buttons[0]![1]!.data), /expired/);
   const bad = await (t as any).handler({ avatarSvgs: [svg('#000').replace('<circle', '<script>x</script><circle')] }, {});
   assert.match(bad.content[0].text, /Draft 1 rejected/);
+  // One text alone leaves the other as it is; a refused confirmation changes nothing.
+  await (t as any).handler({ shortDescription: 'Your helper' }, {});
+  assert.deepEqual(desc, [undefined, 'Your helper']);
+  approve = false;
+  const refused = await (t as any).handler({ name: 'Evil' }, {});
+  assert.match(refused.content[0].text, /did not approve/);
   closeDb();
 });

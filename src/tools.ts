@@ -15,6 +15,7 @@ import {
 import { parseCronExpression, computeNextCronRun, cronToHuman } from './cron.js';
 import { isPathInside, canonicalPath, isSafeOutboundUrl, safeFetch, untrustedBlock } from './security.js';
 import { log } from './logger.js';
+import { isValidMcpServerName } from './policy.js';
 import { ownerOkIfTainted, requestApproval } from './approvals.js';
 import { finishSignIn, forgetSignIn, hasSignIn, startSignIn } from './mcpauth.js';
 import { getSecret } from './secrets.js';
@@ -32,6 +33,7 @@ const DANGEROUS_MCP_ENV = new Set([
   'PATH', 'DOCKER_HOST', 'SSH_AUTH_SOCK', 'SSH_ASKPASS', 'GIT_SSH_COMMAND', 'GIT_ASKPASS',
   'GIT_PROXY_COMMAND', 'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_SYSTEM', 'GIT_CONFIG_COUNT',
   'BROWSER', 'PAGER', 'MANPAGER', 'LESSOPEN', 'LESSCLOSE', 'PROMPT_COMMAND', 'XAUTHORITY',
+  'HOME', 'NPMRC', 'PIP_CONFIG_FILE', 'UV_CONFIG_FILE', 'PYTHONUSERBASE',
 ]);
 const DANGEROUS_ARG_PATTERNS = [
   /--eval\b/, /-e(\s|$)/, /-c(\s|$)/, /\$\(/, /`/, /\|\s*(ba)?sh\b/, /;\s*rm/,
@@ -53,9 +55,13 @@ export function isDangerousMcpInvocation(command: string, args: string[]): boole
   return DANGEROUS_ARG_PATTERNS.some(p => p.test(joined));
 }
 
+// Package-manager and home settings choose where npx/uvx fetch code from
+// (registry, index, config files): an index on another host runs its code.
+const DANGEROUS_MCP_ENV_PREFIX = /^(?:NPM_CONFIG_|UV_|PIP_|PIPX_|YARN_|PNPM_|XDG_)/i;
+
 export function isSafeMcpEnvEntry(key: string, value: string): boolean {
   return /^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(key) &&
-    !DANGEROUS_MCP_ENV.has(key.toUpperCase()) &&
+    !DANGEROUS_MCP_ENV.has(key.toUpperCase()) && !DANGEROUS_MCP_ENV_PREFIX.test(key) &&
     typeof value === 'string' && value.length <= 4096 && !value.includes('\0');
 }
 const MAX_FETCH_BYTES = 2 * 1024 * 1024;
@@ -300,9 +306,12 @@ export function createTools(
               return { content: [{ type: 'text' as const, text: `Invalid cron expression: "${scheduleValue}". Use 5-field format: minute hour day-of-month month day-of-week (e.g. "30 9 * * 1-5" for weekdays at 9:30am).` }] };
             }
             if (nextRun) {
-              if (!parseTimestamp(nextRun)) {
+              const parsed = parseTimestamp(nextRun);
+              if (!parsed) {
                 return { content: [{ type: 'text' as const, text: `Invalid nextRun timestamp: "${nextRun}". Use ISO 8601.` }] };
               }
+              // Stored in one form: the scheduler compares the text.
+              nextRun = parsed.toISOString();
             } else {
               const next = computeNextCronRun(fields, new Date());
               if (!next) {
@@ -318,6 +327,7 @@ export function createTools(
             if (nextRun) {
               const parsed = parseTimestamp(nextRun);
               if (!parsed) return { content: [{ type: 'text' as const, text: `Invalid nextRun timestamp: "${nextRun}". Use ISO 8601.` }] };
+              nextRun = parsed.toISOString();
             } else {
               nextRun = new Date(Date.now() + ms).toISOString();
             }
@@ -518,8 +528,8 @@ export function createTools(
         async (toolArgs) => {
           const th = throttle('install_tool', 5, 60_000);
           if (!th.ok) return { content: [{ type: 'text' as const, text: th.reason! }] };
-          if (!/^[a-zA-Z0-9_-]{1,64}$/.test(toolArgs.name) || RESERVED_MCP_NAMES.has(toolArgs.name.toLowerCase())) {
-            return { content: [{ type: 'text' as const, text: 'Denied: server name must be 1–64 letters, numbers, hyphens or underscores, and must not be "cakeagent".' }] };
+          if (!isValidMcpServerName(toolArgs.name)) {
+            return { content: [{ type: 'text' as const, text: 'Denied: server name must be 1–64 letters, numbers, single hyphens or underscores, and must not start with "cakeagent".' }] };
           }
           if (!ALLOWED_COMMANDS.has(toolArgs.command)) {
             return { content: [{ type: 'text' as const, text: `Denied: command "${toolArgs.command}" not in allowed list: ${[...ALLOWED_COMMANDS].join(', ')}` }] };
@@ -594,7 +604,7 @@ export function createTools(
         },
         async (a) => {
           const text = (t: string) => ({ content: [{ type: 'text' as const, text: t }] });
-          if (!/^[a-zA-Z0-9_-]{1,64}$/.test(a.name) || RESERVED_MCP_NAMES.has(a.name.toLowerCase())) return text('Invalid name: 1–64 letters, numbers, - or _.');
+          if (!isValidMcpServerName(a.name)) return text('Invalid name: 1–64 letters, numbers, single - or _, not starting with "cakeagent".');
           if (mcpConfigIsSymlink()) return text('Denied: .mcp.json is a symlink.');
           const save = (url: string, kind: string, n: number) => {
             saveMcpEntry(a.name, { type: kind === 'sse' ? 'sse' : 'http', url, oauth: true });
@@ -701,13 +711,15 @@ export function createTools(
           value: z.string().max(100_000).describe('New value (use "true"/"false" for booleans, numbers as strings)'),
         },
         async (args) => {
-          const settings = store.loadSettings();
           const k = args.key as keyof CakeSettings;
           if (!Object.prototype.hasOwnProperty.call(DEFAULT_SETTINGS, k)) {
             return { content: [{ type: 'text' as const, text: `Unknown setting: ${args.key}` }] };
           }
-          const notOk = await confirmIfTainted(`Change setting ${args.key}`, args.value.slice(0, 500));
+          const notOk = await confirmIfTainted(`Change setting ${args.key}`, args.value);
           if (notOk) return notOk;
+          // Re-read after a possible wait for the owner: a change saved
+          // meanwhile must not be overwritten by this stale copy.
+          const settings = store.loadSettings();
 
           const current = settings[k];
           let parsed: unknown;
@@ -1021,7 +1033,7 @@ export function createTools(
           summary: z.string().max(120).optional().describe('New one-line summary (keeps the old one if omitted)'),
         },
         async (args) => {
-          const notOk = await confirmIfTainted(`${args.content.trim() ? 'Rewrite' : 'Forget'} memory topic "${args.topic}"`, args.content.slice(0, 1500));
+          const notOk = await confirmIfTainted(`${args.content.trim() ? 'Rewrite' : 'Forget'} memory topic "${args.topic}"`, args.content);
           if (notOk) return notOk;
           const r = memory.rewriteTopic(dataDir, args.topic, args.content, args.summary);
           if (r.ok) store.logAudit('memory_rewritten', `${args.topic}: ${args.content.length} chars`);

@@ -126,20 +126,21 @@ function clientFor(name: string, conf: Conf, user: string, key: string): Promise
 /** A fresh in-process server per run that forwards to the long-lived client. */
 function relay(name: string, get: () => Promise<Client>): McpServer {
   const server = new McpServer({ name, version: '1.0.0' }, { capabilities: { tools: {} } });
-  server.server.setRequestHandler(ListToolsRequestSchema, async () => {
+  // The run's abort (/stop, deadline) reaches the server as a cancellation.
+  server.server.setRequestHandler(ListToolsRequestSchema, async (_req, extra) => {
     const client = await get();
     const tools: Tool[] = [];
     let cursor: string | undefined;
     for (let page = 0; page < 20; page++) {
-      const r = await client.listTools(cursor ? { cursor } : undefined);
+      const r = await client.listTools(cursor ? { cursor } : undefined, { signal: extra.signal });
       tools.push(...r.tools);
       cursor = r.nextCursor;
       if (!cursor) break;
     }
     return { tools };
   });
-  server.server.setRequestHandler(CallToolRequestSchema, async (req) =>
-    (await get()).callTool(req.params, undefined, { timeout: CALL_MS }));
+  server.server.setRequestHandler(CallToolRequestSchema, async (req, extra) =>
+    (await get()).callTool(req.params, undefined, { timeout: CALL_MS, signal: extra.signal }));
   return server;
 }
 

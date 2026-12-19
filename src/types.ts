@@ -41,7 +41,7 @@ export interface Channel {
   editMessage(chatId: string, messageId: number, text: string, buttons?: Button[][]): Promise<void>;
   setProfilePhoto(pngPath: string): Promise<void>;
   setName(name: string): Promise<void>;
-  setDescription(description: string, short: string): Promise<void>;
+  setDescription(description: string | undefined, short: string | undefined): Promise<void>;
   deleteMessage(chatId: string, messageId: number): Promise<boolean>;
   sendFile(chatId: string, filePath: string, caption?: string): Promise<void>;
   sendVoice(chatId: string, audio: Buffer): Promise<void>;
@@ -302,9 +302,13 @@ export interface RunState {
   // Signalled by the PreCompact hook so the main loop can extract facts from
   // messages about to be lost. Processed once and cleared.
   pendingMemoryExtraction?: boolean;
-  // Total time this run spent waiting for the owner's approval; excluded
-  // from the run's timeout.
+  // Total time this run spent waiting for the owner (cards, secrets,
+  // hand-offs); excluded from the run's timeout. See waitForOwner.
   approvalWaitMs: number;
+  waitsOpen?: number;
+  waitStart?: number;
+  // Ends each open wait (as a rejection) when the run is over.
+  cancelWaits?: Set<() => void>;
   // Set once the run has read content from outside (web pages, mail,
   // downloaded files, browser). After that, shell commands and outbound
   // actions need approval: injected text must not be able to act alone.
@@ -317,6 +321,34 @@ export interface RunState {
 
 export function createRunState(): RunState {
   return { pendingMessages: [], pendingFiles: [], pendingSchedules: [], approvalWaitMs: 0 };
+}
+
+/** Time the run has spent waiting for the owner, a wait still open included. */
+export function heldMs(state: RunState): number {
+  return state.approvalWaitMs + (state.waitsOpen ? Date.now() - (state.waitStart ?? Date.now()) : 0);
+}
+
+/**
+ * Wait for the owner on behalf of a run: the time does not count against its
+ * deadline, and `cancel` ends the wait when the run stops or times out (so a
+ * late tap cannot act for a run that is gone).
+ */
+export async function waitForOwner<T>(state: RunState | undefined, wait: Promise<T>, cancel: () => void): Promise<T> {
+  if (!state) return wait;
+  if (!state.waitsOpen) { state.waitsOpen = 0; state.waitStart = Date.now(); }
+  state.waitsOpen++;
+  (state.cancelWaits ??= new Set()).add(cancel);
+  try {
+    return await wait;
+  } finally {
+    state.cancelWaits.delete(cancel);
+    if (--state.waitsOpen === 0) state.approvalWaitMs += Date.now() - (state.waitStart ?? Date.now());
+  }
+}
+
+/** The run is over: end its open waits for the owner. */
+export function endOwnerWaits(state: RunState): void {
+  for (const cancel of [...(state.cancelWaits ?? [])]) cancel();
 }
 
 // === Config ===

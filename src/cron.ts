@@ -161,10 +161,9 @@ export function computeNextCronRun(
   const domWild = fields.dayOfMonth.length === 31;
   const dowWild = fields.dayOfWeek.length === 7;
 
-  // Round up to the next whole minute (strictly after `from`)
-  const t = new Date(from.getTime());
-  t.setSeconds(0, 0);
-  t.setMinutes(t.getMinutes() + 1);
+  // The next whole minute strictly after `from`, in epoch time: local-time
+  // setters on an hour repeated at the DST change can jump an hour back.
+  const t = new Date(Math.floor(from.getTime() / 60_000) * 60_000 + 60_000);
 
   const maxIter = 8 * 366 * 24 * 60;
   for (let i = 0; i < maxIter; i++) {
@@ -198,10 +197,15 @@ export function computeNextCronRun(
     }
 
     if (!minuteSet.has(t.getMinutes())) {
-      t.setMinutes(t.getMinutes() + 1);
+      t.setTime(t.getTime() + 60_000);
       continue;
     }
 
+    // Never now or earlier (the hour and day jumps use local time too).
+    if (t.getTime() <= from.getTime()) {
+      t.setTime(Math.floor(from.getTime() / 60_000) * 60_000 + 60_000 * (i + 1));
+      continue;
+    }
     return t;
   }
 

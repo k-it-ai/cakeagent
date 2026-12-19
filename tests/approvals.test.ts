@@ -7,7 +7,7 @@ import { initDb, closeDb } from '../src/store.js';
 import { initApprovals, requestApproval, resolveApproval, rejectAllApprovals } from '../src/approvals.js';
 import { bashApproval, mcpApproval, isSimpleReadCommand, usesSudo, taintSource } from '../src/policy.js';
 import { createHooks } from '../src/hooks.js';
-import { createRunState } from '../src/types.js';
+import { createRunState, heldMs, endOwnerWaits } from '../src/types.js';
 import type { HookInput } from '@anthropic-ai/claude-agent-sdk';
 
 let tmp: string;
@@ -79,6 +79,27 @@ test('approvals: approve, reject, stale buttons', async () => {
   await new Promise(r => setImmediate(r));
   assert.ok(resolveApproval(cards.at(-1)!.data[1]!));
   assert.equal(await q, 'rejected');
+});
+
+test('approvals: a detail too long to show is refused, never cut', async () => {
+  const before = cards.length;
+  const d = await requestApproval({ title: 'Run a command', detail: 'x'.repeat(3001) });
+  assert.equal(d, 'rejected');
+  assert.equal(cards.length, before + 1);
+  assert.match(cards.at(-1)!.text, /too long to show you in full \(3001 characters\)/);
+  assert.deepEqual(cards.at(-1)!.data, []);
+});
+
+test('approvals: an open card pauses the run deadline and ends with the run', async () => {
+  const state = createRunState();
+  const p = requestApproval({ title: 'Place a call' }, state);
+  await new Promise(r => setTimeout(r, 30));
+  assert.ok(heldMs(state) >= 25, 'open wait counts as held time');
+  endOwnerWaits(state);
+  assert.equal(await p, 'rejected');
+  assert.ok(state.approvalWaitMs >= 25);
+  assert.equal(state.waitsOpen, 0);
+  assert.equal(resolveApproval(`ap:${/^ap:([0-9a-f]{12}):/.exec(cards.at(-1)!.data[0]!)![1]}:y`), false, 'a late tap does nothing');
 });
 
 test('approvals: timeout and /stop', async () => {

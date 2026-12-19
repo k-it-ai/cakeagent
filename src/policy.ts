@@ -34,6 +34,16 @@ export function taintSource(toolName: string): string | null {
   return null;
 }
 
+/**
+ * A name for an external MCP server. Its tools are called mcp__<name>__<tool>,
+ * so a name starting with "cakeagent" (cakeagent_x gives mcp__cakeagent___…)
+ * would pass as one of our own tools, and "__" would split wrongly.
+ */
+export function isValidMcpServerName(name: string): boolean {
+  return /^[a-zA-Z0-9](?:[a-zA-Z0-9_-]{0,62}[a-zA-Z0-9])?$/.test(name) &&
+    !name.includes('__') && !/^cakeagent/i.test(name);
+}
+
 export function isExternalMcpTool(toolName: string): boolean {
   return toolName.startsWith('mcp__') && !toolName.startsWith('mcp__cakeagent__');
 }
@@ -77,7 +87,7 @@ export function mcpApproval(toolName: string, input: unknown, force = false): Ap
   const [, server = '', tool = ''] = toolName.split('__');
   if (!force && READ_ONLY_VERB.test(tool.charAt(0).toLowerCase() + tool.slice(1))) return null;
   let detail = '';
-  try { detail = JSON.stringify(input, null, 1).slice(0, 1500); } catch { /* unprintable */ }
+  try { detail = JSON.stringify(input, null, 1); } catch { /* unprintable */ }
   return {
     title: `Use ${server}: ${tool.replace(/_/g, ' ')}`,
     detail,

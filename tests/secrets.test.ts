@@ -87,6 +87,19 @@ test('secrets: capture stores the next message, deletes it, never passes it on',
   assert.equal(await interceptSecret('42', 'normal message', 12), false, 'capture is over');
 });
 
+test('secrets: a capture ends with the run that asked (Stop), so the next message is normal', async () => {
+  fakeChat();
+  const { createRunState, endOwnerWaits } = await import('../src/types.js');
+  const state = createRunState();
+  const p = requestSecret('42', 'vapi_api_key', 'Vapi key', '', state);
+  await new Promise(r => setImmediate(r));
+  assert.equal(captureActive('42'), true);
+  endOwnerWaits(state);
+  assert.equal(await p, 'cancelled');
+  assert.equal(captureActive('42'), false);
+  assert.equal(await interceptSecret('42', 'remind me to call Anna', 13), false);
+});
+
 test('secrets: a sign-in page shared from the browser keeps only its address', async () => {
   fakeChat();
   const p = requestSecret('42', 'oauth_reply', 'the address of that page', '');

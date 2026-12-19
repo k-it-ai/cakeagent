@@ -6,6 +6,7 @@ import { resolve } from 'node:path';
 import { readFileNoFollow } from './security.js';
 import type { AgentRunParams, CakeSettings } from './types.js';
 import { log } from './logger.js';
+import { isValidMcpServerName } from './policy.js';
 import { leaseRelay, type RelayLease } from './keyrelay.js';
 import { detectProvider, providerEnv, providerModelId } from './provider.js';
 import type { RateLimitInfo } from './usage.js';
@@ -156,7 +157,12 @@ async function runOnce(
   try {
     const raw = JSON.parse(readFileNoFollow(MCP_JSON_PATH).text);
     if (raw?.mcpServers && typeof raw.mcpServers === 'object' && !Array.isArray(raw.mcpServers)) {
-      externalMcp = raw.mcpServers;
+      // A hand-edited name that could pose as our own tools is skipped.
+      externalMcp = Object.fromEntries(Object.entries(raw.mcpServers).filter(([name]) => {
+        if (isValidMcpServerName(name)) return true;
+        log.warn({ context: 'agent', name: name.slice(0, 80) }, 'Skipping MCP server with an invalid name');
+        return false;
+      }));
     }
   } catch (err) {
     const code = (err as NodeJS.ErrnoException).code;
@@ -174,8 +180,10 @@ async function runOnce(
   // Hosted servers are always relayed by the orchestrator (their keys and
   // sign-ins stay here). Under the privilege split local servers are too:
   // they run as their own user, so the agent user never holds their tokens.
+  // Every full run reconciles the pool, also with no servers left, so a
+  // removed server's process (and its sign-in) does not stay up.
   const mcp = mcpUser();
-  if (Object.keys(externalMcp).length) externalMcp = relayServers(externalMcp, agentUser() && mcp ? mcp : null);
+  if (!deps.allowedTools) externalMcp = relayServers(externalMcp, agentUser() && mcp ? mcp : null);
 
   let sessionId = params.sessionId ?? '';
   let result = '';

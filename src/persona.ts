@@ -41,7 +41,9 @@ export interface PersonaDeps {
   setPhoto(pngPath: string): Promise<void>;
   sendPhoto(pngPath: string, caption?: string): Promise<void>;
   sendButtons(text: string, buttons: Button[][]): Promise<number>;
-  setDescription(description: string, short: string): Promise<void>;
+  setDescription(description: string | undefined, short: string | undefined): Promise<void>;
+  /** After the run read outside content, the owner confirms a change (ownerOkIfTainted). */
+  confirm(title: string, detail: string): Promise<boolean>;
 }
 
 // Drafts waiting for the owner's pick (av:<id>:<n>). Kept for an hour.
@@ -86,6 +88,12 @@ export function personaTools(dataDir: string, deps: PersonaDeps): Array<SdkMcpTo
         shortDescription: z.string().regex(SHORT_RE).optional(),
       },
       async (a) => {
+        // Name and descriptions are public and outlive the run.
+        const change = [a.name && `name: ${a.name}`, a.description && `description: ${a.description}`,
+          a.shortDescription && `short description: ${a.shortDescription}`].filter(Boolean).join('\n');
+        if (change && !await deps.confirm('Change my Telegram profile', change)) {
+          return text('The owner did not approve the profile change.');
+        }
         const done: string[] = [];
         if (a.name) {
           try {
@@ -99,7 +107,7 @@ export function personaTools(dataDir: string, deps: PersonaDeps): Array<SdkMcpTo
         }
         if (a.description || a.shortDescription) {
           try {
-            await deps.setDescription(a.description ?? '', a.shortDescription ?? '');
+            await deps.setDescription(a.description, a.shortDescription);
             done.push('description set');
             logAudit('persona_description', (a.shortDescription ?? '').slice(0, 120));
           } catch (err) { done.push(`description not changed: ${(err as Error).message.slice(0, 150)}`); }

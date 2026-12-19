@@ -21,6 +21,7 @@ import * as z from 'zod';
 import { vaultDelete, vaultGet, vaultList, vaultSet } from './vault.js';
 import { getKv, logAudit, setKv } from './store.js';
 import type { RunState } from './types.js';
+import { waitForOwner } from './types.js';
 import { ownerOkIfTainted } from './approvals.js';
 
 export const SECRET_NAME_RE = /^[a-z][a-z0-9_]{1,40}$/;
@@ -104,7 +105,6 @@ export async function requestSecret(chatId: string, name: string, label: string,
   timeoutMs = CAPTURE_TIMEOUT_MS): Promise<'saved' | 'cancelled' | 'timeout'> {
   if (!notifier) return 'cancelled';
   supersede(chatId);
-  const started = Date.now();
   await notifier.send(chatId,
     `🔑 *Send me your ${label}* as the next message.\n${hint ? hint + '\n' : ''}` +
     `I store it encrypted and delete your message right away. It never goes into the chat history or to the AI model.\n` +
@@ -113,11 +113,11 @@ export async function requestSecret(chatId: string, name: string, label: string,
     (name === 'oauth_reply' ? '/cancel to stop.'
       : `/cancel to stop. Prefer a terminal? Run \`sudo bash /usr/local/lib/cakeagent/setup.sh secret ${name}\`, then tell me here.`));
   let timedOut = false;
-  const saved = await new Promise<boolean>(resolve => {
+  let entry: PendingCapture | undefined;
+  const saved = await waitForOwner(state, new Promise<boolean>(resolve => {
     const timer = setTimeout(() => { timedOut = true; release(chatId, timer); resolve(false); }, timeoutMs);
-    captures.set(chatId, { name, label, resolve, timer });
-  });
-  if (state) state.approvalWaitMs += Date.now() - started;
+    captures.set(chatId, entry = { name, label, resolve, timer });
+  }), () => endOwn(chatId, entry));
   logAudit('secret_capture', `${name}: ${saved ? 'saved' : timedOut ? 'timeout' : 'cancelled'}`);
   return saved ? 'saved' : timedOut ? 'timeout' : 'cancelled';
 }
@@ -131,16 +131,15 @@ export async function requestAnswer(chatId: string, prompt: string, photo: strin
   timeoutMs = CAPTURE_TIMEOUT_MS): Promise<string | null> {
   if (!notifier) return null;
   supersede(chatId);
-  const started = Date.now();
   const caption = `🙋 ${prompt}\nSend it as your next message — I delete it right away and it never goes to the AI. /cancel to stop.`;
   if (photo && notifier.sendFile) await notifier.sendFile(chatId, photo, caption);
   else await notifier.send(chatId, caption);
   let value: string | null = null;
-  await new Promise<boolean>(resolve => {
+  let entry: PendingCapture | undefined;
+  await waitForOwner(state, new Promise<boolean>(resolve => {
     const timer = setTimeout(() => { release(chatId, timer); resolve(false); }, timeoutMs);
-    captures.set(chatId, { name: 'handoff', label: 'answer', resolve, timer, answer: v => { value = v; } });
-  });
-  if (state) state.approvalWaitMs += Date.now() - started;
+    captures.set(chatId, entry = { name: 'handoff', label: 'answer', resolve, timer, answer: v => { value = v; } });
+  }), () => endOwn(chatId, entry));
   logAudit('browser_handoff', value === null ? 'no answer' : 'answered');
   return value;
 }
@@ -198,6 +197,11 @@ function supersede(chatId: string): void {
 /** A timeout removes only its own capture, never a newer one. */
 function release(chatId: string, timer: NodeJS.Timeout): void {
   if (captures.get(chatId)?.timer === timer) captures.delete(chatId);
+}
+
+/** The run that armed a capture is over: end it, unless a newer one took its place. */
+function endOwn(chatId: string, p: PendingCapture | undefined): void {
+  if (p && captures.get(chatId) === p) finish(chatId, p, false);
 }
 
 function finish(chatId: string, p: PendingCapture, saved: boolean): void {
