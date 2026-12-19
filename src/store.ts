@@ -255,6 +255,11 @@ export function setSession(sessionId: string): void {
   setKv('session', sessionId);
 }
 
+/** Save a run's new session only if the chat still uses the one it started from (a /reset meanwhile wins). */
+export function replaceSession(started: string | undefined, next: string | undefined): void {
+  if (next && (getSession() ?? undefined) === started) setSession(next);
+}
+
 // --- Schedules ---
 
 export function addSchedule(task: Omit<ScheduledTask, 'id' | 'lastRun' | 'lastError' | 'createdAt'>): number {

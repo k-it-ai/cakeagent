@@ -41,7 +41,7 @@ export function taintSource(toolName: string): string | null {
  */
 export function isValidMcpServerName(name: string): boolean {
   return /^[a-zA-Z0-9](?:[a-zA-Z0-9_-]{0,62}[a-zA-Z0-9])?$/.test(name) &&
-    !name.includes('__') && !/^cakeagent/i.test(name);
+    !name.includes('__') && !/^cakeagent/i.test(name) && !/^(?:prototype|constructor)$/i.test(name);
 }
 
 export function isExternalMcpTool(toolName: string): boolean {

@@ -116,7 +116,6 @@ export async function maybeRefreshBrowser(rootDir: string, now = new Date()): Pr
     const ctx = join(rootDir, 'container');
     await podman(['build', '--quiet', '--pull=always', '-t', 'cakeagent-browser', '-f', join(ctx, 'browser.Containerfile'), ctx], 30 * 60_000);
     setKv('browser:built_at', String(now.getTime()));
-    setKv('browser:retry_after', '');
     available = null; outdated = false;
     logAudit('browser_rebuild', wasOutdated ? 'outdated image' : 'weekly');
     return wasOutdated && await browserAvailable() ? 'The browser got its security update and is ready again.' : null;
@@ -271,15 +270,15 @@ export function browserTools(state: RunState, dataDir: string, ownerChatId = '')
           }
           return text('The browser is not set up yet. Offer to set it up: server_job "browser" (the owner confirms; takes a few minutes).');
         }
-        // Scheduled and constrained runs work unattended: nothing that waits
-        // for the owner's next message or types their stored passwords.
-        if ((state.scheduleId !== undefined || state.allowedTools) && ['handoff', 'fill_secret', 'capture_secret'].includes(a.action)) {
-          return text('Not in a background task: the owner is not watching. Say in your result what they need to do, and they can continue in the chat.');
-        }
         // The chat and each background task get their own browser: a task
         // never acts inside a page or sign-in the chat left open (or the
         // other way round). Chat runs share one, so browsing goes on across messages.
         const owner = state.scheduleId !== undefined ? `task:${state.scheduleId}` : state.allowedTools ? 'constrained' : 'chat';
+        // Scheduled and constrained runs work unattended: nothing that waits
+        // for the owner's next message or types their stored passwords.
+        if (owner !== 'chat' && ['handoff', 'fill_secret', 'capture_secret'].includes(a.action)) {
+          return text('Not in a background task: the owner is not watching. Say in your result what they need to do, and they can continue in the chat.');
+        }
         if (browserOwner !== owner) {
           if (browserOwner) await stopBrowser().catch(() => {});
           browserOwner = owner;

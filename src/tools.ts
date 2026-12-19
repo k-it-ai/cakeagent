@@ -65,6 +65,7 @@ export function isSafeMcpEnvEntry(key: string, value: string): boolean {
     typeof value === 'string' && value.length <= 4096 && !value.includes('\0');
 }
 const MAX_FETCH_BYTES = 2 * 1024 * 1024;
+// Names that would clash with object internals or our own server (remove_tool, skills).
 const RESERVED_MCP_NAMES = new Set(['cakeagent', '__proto__', 'prototype', 'constructor']);
 
 interface ToolDeps {
@@ -126,9 +127,10 @@ function parseBoolean(value: string): boolean | null {
   return null;
 }
 
-function parseTimestamp(value: string): Date | null {
+/** A timestamp in the one form the scheduler compares (ISO, UTC), or null. */
+function isoTimestamp(value: string): string | null {
   const d = new Date(value);
-  return Number.isNaN(d.getTime()) ? null : d;
+  return Number.isNaN(d.getTime()) ? null : d.toISOString();
 }
 
 async function readLimitedText(res: Response, maxBytes = MAX_FETCH_BYTES): Promise<string> {
@@ -297,22 +299,20 @@ export function createTools(
             return { content: [{ type: 'text' as const, text: 'A "once" task cannot be recurring. Omit recurring or set it to false.' }] };
           }
 
+          const scheduleValue = args.scheduleValue.trim();
           let nextRun = args.nextRun?.trim() ?? '';
-          let scheduleValue = args.scheduleValue.trim();
+          if (nextRun) {
+            const iso = isoTimestamp(nextRun);
+            if (!iso) return { content: [{ type: 'text' as const, text: `Invalid nextRun timestamp: "${nextRun}". Use ISO 8601.` }] };
+            nextRun = iso;
+          }
 
           if (args.scheduleType === 'cron') {
             const fields = parseCronExpression(scheduleValue);
             if (!fields) {
               return { content: [{ type: 'text' as const, text: `Invalid cron expression: "${scheduleValue}". Use 5-field format: minute hour day-of-month month day-of-week (e.g. "30 9 * * 1-5" for weekdays at 9:30am).` }] };
             }
-            if (nextRun) {
-              const parsed = parseTimestamp(nextRun);
-              if (!parsed) {
-                return { content: [{ type: 'text' as const, text: `Invalid nextRun timestamp: "${nextRun}". Use ISO 8601.` }] };
-              }
-              // Stored in one form: the scheduler compares the text.
-              nextRun = parsed.toISOString();
-            } else {
+            if (!nextRun) {
               const next = computeNextCronRun(fields, new Date());
               if (!next) {
                 return { content: [{ type: 'text' as const, text: `Cron expression "${scheduleValue}" has no occurrence in the next eight years.` }] };
@@ -324,20 +324,14 @@ export function createTools(
             if (!Number.isFinite(ms) || !Number.isInteger(ms) || ms <= 0 || ms > MAX_SCHEDULE_INTERVAL_MS) {
               return { content: [{ type: 'text' as const, text: 'Interval scheduleValue must be a positive integer in milliseconds, at most 365 days.' }] };
             }
-            if (nextRun) {
-              const parsed = parseTimestamp(nextRun);
-              if (!parsed) return { content: [{ type: 'text' as const, text: `Invalid nextRun timestamp: "${nextRun}". Use ISO 8601.` }] };
-              nextRun = parsed.toISOString();
-            } else {
-              nextRun = new Date(Date.now() + ms).toISOString();
-            }
+            if (!nextRun) nextRun = new Date(Date.now() + ms).toISOString();
           } else {
             // once
-            if (!nextRun) nextRun = scheduleValue;
-            if (!parseTimestamp(nextRun)) {
-              return { content: [{ type: 'text' as const, text: 'For a one-time task, provide nextRun or scheduleValue as an ISO 8601 timestamp.' }] };
+            if (!nextRun) {
+              const iso = isoTimestamp(scheduleValue);
+              if (!iso) return { content: [{ type: 'text' as const, text: 'For a one-time task, provide nextRun or scheduleValue as an ISO 8601 timestamp.' }] };
+              nextRun = iso;
             }
-            nextRun = new Date(nextRun).toISOString();
           }
 
           const recurring = args.scheduleType === 'once' ? false : (args.recurring ?? true);
@@ -394,7 +388,7 @@ export function createTools(
           if (task.system) {
             return { content: [{ type: 'text' as const, text: `Cannot delete system task #${args.id} ("${task.task.slice(0, 40)}"). To disable it, use update_settings to set its cron to an empty string (e.g. morningCheckinCron="" or dreamCron="").` }] };
           }
-          const notOk = await confirmIfTainted(`Delete scheduled task #${args.id}`, task.task.slice(0, 500));
+          const notOk = await confirmIfTainted(`Delete scheduled task #${args.id}`, task.task);
           if (notOk) return notOk;
           store.deleteSchedule(args.id);
           store.logAudit('schedule_deleted', `#${args.id} ${task.task.slice(0, 100)}`);
@@ -444,16 +438,16 @@ export function createTools(
               updates.scheduleValue = value;
               updates.nextRun = new Date(Date.now() + ms).toISOString();
             } else {
-              const parsed = parseTimestamp(value);
-              if (!parsed) return { content: [{ type: 'text' as const, text: 'One-time scheduleValue must be an ISO 8601 timestamp.' }] };
+              const iso = isoTimestamp(value);
+              if (!iso) return { content: [{ type: 'text' as const, text: 'One-time scheduleValue must be an ISO 8601 timestamp.' }] };
               updates.scheduleValue = value;
-              updates.nextRun = parsed.toISOString();
+              updates.nextRun = iso;
             }
           }
           if (args.nextRun !== undefined) {
-            const parsed = parseTimestamp(args.nextRun);
-            if (!parsed) return { content: [{ type: 'text' as const, text: 'nextRun must be an ISO 8601 timestamp.' }] };
-            updates.nextRun = parsed.toISOString();
+            const iso = isoTimestamp(args.nextRun);
+            if (!iso) return { content: [{ type: 'text' as const, text: 'nextRun must be an ISO 8601 timestamp.' }] };
+            updates.nextRun = iso;
           }
           if (args.status !== undefined) updates.status = args.status;
           store.updateSchedule(args.id, updates);
@@ -653,6 +647,8 @@ export function createTools(
         async (args) => {
           if (!existsSync(MCP_JSON_PATH)) return { content: [{ type: 'text' as const, text: 'No .mcp.json found.' }] };
           if (mcpConfigIsSymlink()) return { content: [{ type: 'text' as const, text: 'Refusing to modify a symlinked .mcp.json.' }] };
+          // Looser than isValidMcpServerName on purpose: an entry added by
+          // hand with an odd name can still be removed.
           if (!/^[a-zA-Z0-9_-]{1,64}$/.test(args.name) || RESERVED_MCP_NAMES.has(args.name.toLowerCase())) {
             return { content: [{ type: 'text' as const, text: 'Invalid server name.' }] };
           }

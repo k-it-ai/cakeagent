@@ -98,7 +98,7 @@ test('approvals: an open card pauses the run deadline and ends with the run', as
   endOwnerWaits(state);
   assert.equal(await p, 'rejected');
   assert.ok(state.approvalWaitMs >= 25);
-  assert.equal(state.waitsOpen, 0);
+  assert.equal(state.cancelWaits?.size ?? 0, 0);
   assert.equal(resolveApproval(`ap:${/^ap:([0-9a-f]{12}):/.exec(cards.at(-1)!.data[0]!)![1]}:y`), false, 'a late tap does nothing');
 });
 

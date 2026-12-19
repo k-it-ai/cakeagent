@@ -305,7 +305,7 @@ export interface RunState {
   // Total time this run spent waiting for the owner (cards, secrets,
   // hand-offs); excluded from the run's timeout. See waitForOwner.
   approvalWaitMs: number;
-  waitsOpen?: number;
+  // Start of the current stretch with at least one wait open.
   waitStart?: number;
   // Ends each open wait (as a rejection) when the run is over.
   cancelWaits?: Set<() => void>;
@@ -325,7 +325,7 @@ export function createRunState(): RunState {
 
 /** Time the run has spent waiting for the owner, a wait still open included. */
 export function heldMs(state: RunState): number {
-  return state.approvalWaitMs + (state.waitsOpen ? Date.now() - (state.waitStart ?? Date.now()) : 0);
+  return state.approvalWaitMs + (state.cancelWaits?.size ? Date.now() - (state.waitStart ?? Date.now()) : 0);
 }
 
 /**
@@ -335,14 +335,15 @@ export function heldMs(state: RunState): number {
  */
 export async function waitForOwner<T>(state: RunState | undefined, wait: Promise<T>, cancel: () => void): Promise<T> {
   if (!state) return wait;
-  if (!state.waitsOpen) { state.waitsOpen = 0; state.waitStart = Date.now(); }
-  state.waitsOpen++;
-  (state.cancelWaits ??= new Set()).add(cancel);
+  const open = (state.cancelWaits ??= new Set());
+  if (!open.size) state.waitStart = Date.now();
+  const entry = () => cancel();   // own identity: the same cancel passed twice still counts twice
+  open.add(entry);
   try {
     return await wait;
   } finally {
-    state.cancelWaits.delete(cancel);
-    if (--state.waitsOpen === 0) state.approvalWaitMs += Date.now() - (state.waitStart ?? Date.now());
+    open.delete(entry);
+    if (!open.size) state.approvalWaitMs += Date.now() - (state.waitStart ?? Date.now());
   }
 }
 

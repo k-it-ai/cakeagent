@@ -1298,19 +1298,18 @@ fi
 # joined (--opt=v) or the next argument (--opt v).
 if [ "${1:-}" = "firewall-cmd" ]; then
   shift
+  fw_deny() { echo "Denied: firewall-cmd $1" >&2; exit 1; }
   ARGS=("$@")
   for i in "${!ARGS[@]}"; do
     arg="${ARGS[$i]}"
     key="${arg%%=*}"
     if [[ "$arg" == *=* ]]; then val="${arg#*=}"; else val="${ARGS[$((i + 1))]:-}"; fi
-    deny=0
     case "$key" in
       --panic-on*|--set-def*|--add-int*|--change-i*|--change-z*|--add-sou*|--change-s*|\
-      --*rich*|--dir*|--pas*|--*from-f*|--path*|*modprobe*) deny=1 ;;
-      --remove-se*) [ "${val,,}" = ssh ] && deny=1 ;;
-      --remove-po*) covers_ssh "$val" && deny=1 ;;
+      --*rich*|--dir*|--pas*|--*from-f*|--path*|*modprobe*) fw_deny "$arg" ;;
+      --remove-se*) [ "${val,,}" = ssh ] && fw_deny "$arg" ;;
+      --remove-po*) covers_ssh "$val" && fw_deny "$arg" ;;
     esac
-    if [ "$deny" = 1 ]; then echo "Denied: firewall-cmd $arg" >&2; exit 1; fi
   done
   firewall-cmd "$@"
   exit $?

@@ -112,6 +112,7 @@ function bashCdTargets(cmd: string, baseDir: string): string[] {
 // listed (a superset of bash: dotfiles always match) and checked too.
 class GlobTooBroad extends Error {}
 const GLOB_CHAR = /[*?[{]/;
+const SEGMENT_GLOB_CHAR = /[*?[]/;   // braces are expanded before segments are matched
 const MAX_GLOB_ENTRIES = 20_000;
 const MAX_BRACE_WORDS = 256;
 
@@ -174,7 +175,7 @@ function expandGlob(pattern: string, budget: { left: number }): string[] {
   let current = ['/'];
   for (const segment of pattern.split('/').filter(Boolean)) {
     const next: string[] = [];
-    if (!/[*?[]/.test(segment)) {
+    if (!SEGMENT_GLOB_CHAR.test(segment)) {
       for (const dir of current) next.push(join(dir, segment));
     } else {
       const re = segmentRegExp(segment);
@@ -805,10 +806,11 @@ export function createHooks(state: RunState, workspaceDir = './workspace', dataD
         // Taint rule: remember that this run has read outside content.
         matcher: '.*',
         hooks: [async (input: HookInput) => {
+          if (state.tainted) return {};   // first source wins; skip the path checks
           const toolName = 'tool_name' in input ? String(input.tool_name) : '';
           const ti = ('tool_input' in input ? input.tool_input : {}) as { file_path?: string; path?: string; command?: string };
           const source = taintSource(toolName) ?? (readsOutsideFile(toolName, ti, dataDir, baseDir) ? 'a downloaded file' : null);
-          if (source && !state.tainted) {
+          if (source) {
             state.tainted = source;
             logAudit('run_tainted', `${toolName} (${source})`);
           }

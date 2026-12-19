@@ -67,6 +67,11 @@ process.umask(0o077);
 function loadConfig(): Config {
   const envPath = resolve('.env');
   const env: Record<string, string> = {};
+  const require0600 = (mode: number): void => {
+    if ((mode & 0o777) === 0o600) return;
+    log.error({ context: 'config', path: envPath, mode: (mode & 0o777).toString(8) }, '.env must be 0600 (root:root); refusing to start');
+    process.exit(1);
+  };
 
   // In production systemd reads root-owned .env via EnvironmentFile and
   // passes it in process.env; the service user intentionally may not be able
@@ -74,10 +79,7 @@ function loadConfig(): Config {
   try {
     // The mode is checked on the file that is read, not on the path.
     const { text, mode } = readFileNoFollow(envPath);
-    if ((mode & 0o777) !== 0o600) {
-      log.error({ context: 'config', path: envPath, mode: (mode & 0o777).toString(8) }, '.env must be 0600 (root:root); refusing to start');
-      process.exit(1);
-    }
+    require0600(mode);
     for (const line of text.split('\n')) {
       const trimmed = line.trim();
       if (!trimmed || trimmed.startsWith('#')) continue;
@@ -103,11 +105,7 @@ function loadConfig(): Config {
     }
     if (code === 'EACCES') {
       // Unreadable to us is expected (root's file); readable to others is not.
-      const mode = lstatSync(envPath).mode & 0o777;
-      if (mode !== 0o600) {
-        log.error({ context: 'config', path: envPath, mode: mode.toString(8) }, '.env must be 0600 (root:root); refusing to start');
-        process.exit(1);
-      }
+      require0600(lstatSync(envPath).mode);
       log.warn({ context: 'config' }, '.env is not readable by the service user; using systemd-provided environment');
     } else if (code !== 'ENOENT') throw err;
   }
@@ -1105,7 +1103,7 @@ async function processChat(): Promise<void> {
     // prompt would duplicate work and could duplicate side effects.
     // Not after a /reset sent while this run worked: that would bring back
     // the conversation the owner just cleared.
-    if (newSessionId && (store.getSession() ?? undefined) === sessionId) store.setSession(newSessionId);
+    store.replaceSession(sessionId, newSessionId);
 
     await flushRunState(run.state, chatId);
 
@@ -1232,7 +1230,7 @@ async function executeScheduledTask(task: ScheduledTask): Promise<void> {
     );
     // Chat-context scheduled runs share the chat's SDK session. Persist a
     // newly created session even when the chat had no prior conversation.
-    if (task.contextMode === 'chat' && newSessionId && (store.getSession() ?? undefined) === sessionId) store.setSession(newSessionId);
+    if (task.contextMode === 'chat') store.replaceSession(sessionId, newSessionId);
 
     // Capture explicit sends before flush drains them so a final result that
     // merely repeats send_message is not delivered twice.
