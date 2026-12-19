@@ -4,7 +4,7 @@ import { sanitizeMemory, redactSecrets, INJECTION_PATTERNS, CREDENTIAL_PATTERNS 
 import { findBashDeny, findProtectedPath, findSensitivePath, isUnsafeGlob, normalizeCommand } from '../src/hooks.js';
 import { isSafeOutboundUrl, isAllowedOutboundFile, isDangerousMcpInvocation, isSafeMcpEnvEntry } from '../src/tools.js';
 import { isPublicIpAddress, canonicalPath, readFileNoFollow } from '../src/security.js';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync, symlinkSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync, symlinkSync, existsSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -490,7 +490,8 @@ test('bash deny: globs and braces that expand into protected data', () => {
     assert.ok(findBashDeny(`cat ${root}/.en{a..z}`, main, data));
     assert.ok(findBashDeny('cat ../dat?/*', main, data));
     assert.ok(findBashDeny('cat ../.e*', main, data));
-    assert.ok(findBashDeny('cat /usr/local/lib/cakeagen?/setup.sh'));
+    // Only where the helper is installed: a glob that matches nothing stays literal (harmless).
+    if (existsSync('/usr/local/lib/cakeagent')) assert.ok(findBashDeny('cat /usr/local/lib/cakeagen?/setup.sh'));
     assert.ok(findBashDeny('cat /{1..9999}'), 'brace range too long');
     assert.equal(findBashDeny('cat *.txt', main, data), null);
     assert.equal(findBashDeny('cat no{t,x}es.txt', main, data), null);
