@@ -139,7 +139,7 @@ export function jobTools(state: RunState, chatId: string, send: (chatId: string,
       'The result is reported in the chat automatically, also after a restart.',
       { job: z.enum(JOBS) },
       async (a) => {
-        if (!jobsAvailable()) return text('This server needs one update over SSH first: sudo bash /opt/cakeagent/setup.sh update');
+        if (!jobsAvailable()) return text('This server needs one update over SSH first: sudo bash /usr/local/lib/cakeagent/setup.sh update');
         const card = JOB_CARD[a.job];
         const ok = await requestApproval({ title: card.title, detail: card.detail, reason: 'Runs as root on the server.' }, state);
         if (ok !== 'approved') return text('Not approved. Nothing started.');

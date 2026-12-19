@@ -47,6 +47,8 @@ const denied: string[][] = [
   // jobs: fixed names only, one argument
   ['run-job', 'uninstall'],
   ['run-job', 'update', 'extra'],
+  ['run-job', 'update browser'],   // two names in one argument: not a substring match
+  ['job', 'update browser'],
   ['run-job', '../../tmp/x'],
   ['run-job'],
   ['systemctl', 'start', 'cakeagent-job@update.service'],

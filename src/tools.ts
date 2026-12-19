@@ -187,9 +187,12 @@ export function registryLine(s: RegistryServer, i: number): string {
 
 type McpEntry = Record<string, unknown>;
 
+/** The entry under this name, ignoring case: sign-ins are stored by lowercased name. */
 function mcpEntry(name: string): McpEntry | undefined {
   try {
-    const e = (JSON.parse(readFileSync(MCP_JSON_PATH, 'utf-8')) as { mcpServers?: Record<string, McpEntry> }).mcpServers?.[name];
+    const servers = (JSON.parse(readFileSync(MCP_JSON_PATH, 'utf-8')) as { mcpServers?: Record<string, McpEntry> }).mcpServers ?? {};
+    const key = Object.keys(servers).find(k => k.toLowerCase() === name.toLowerCase());
+    const e = key === undefined ? undefined : servers[key];
     return e && typeof e === 'object' && !Array.isArray(e) ? e : undefined;
   } catch { return undefined; }
 }
@@ -510,7 +513,7 @@ export function createTools(
           name: z.string().describe('Server name (key in .mcp.json)'),
           command: z.string().describe('Command to run the server (npx, node, python, python3, uvx, podman run)'),
           args: z.array(z.string()).describe('Command arguments'),
-          env: z.record(z.string(), z.string()).optional().describe('Settings for the server. Keys and tokens: ask_secret <name> first, then pass "vault:<name>" — never a key in plain text'),
+          env: z.record(z.string(), z.string()).optional().describe('Settings for the server. Keys and tokens: ask_secret "mcp_<server>_<what>" first (e.g. mcp_gitlab_token), then pass "vault:mcp_gitlab_token" — never a key in plain text'),
         },
         async (toolArgs) => {
           const th = throttle('install_tool', 5, 60_000);
@@ -527,12 +530,18 @@ export function createTools(
           if (mcpConfigIsSymlink()) {
             return { content: [{ type: 'text' as const, text: 'Denied: .mcp.json is a symlink.' }] };
           }
+          // What the owner sees on the card: plain values, and which stored key a setting uses.
+          const shown: string[] = [];
           if (toolArgs.env) {
-            // "vault:<name>": a key the owner sent through ask_secret, never seen by the model.
+            // "vault:mcp_<name>": a key the owner sent through ask_secret for an
+            // integration, never seen by the model. Only mcp_ keys: the mail
+            // password, backup password or call keys never go to a package.
             for (const [k, v] of Object.entries(toolArgs.env)) {
               const ref = /^vault:([a-z][a-z0-9_]{1,40})$/.exec(v);
-              if (!ref) continue;
-              const value = getSecret(ref[1]);
+              if (!ref) { shown.push(`${k} = ${v.slice(0, 80)}`); continue; }
+              if (!ref[1]!.startsWith('mcp_')) return { content: [{ type: 'text' as const, text: `Only keys stored for integrations can be used: ask_secret "mcp_${toolArgs.name.toLowerCase()}_key" and pass vault:mcp_${toolArgs.name.toLowerCase()}_key.` }] };
+              shown.push(`${k} ← your stored key "${ref[1]}"`);
+              const value = getSecret(ref[1]!);
               if (!value) return { content: [{ type: 'text' as const, text: `No stored key "${ref[1]}": ask_secret it first.` }] };
               toolArgs.env[k] = value;
             }
@@ -554,7 +563,7 @@ export function createTools(
           const envNames = Object.keys(toolArgs.env ?? {});
           const decision = await requestApproval({
             title: `Install integration "${toolArgs.name}"`,
-            detail: `${[toolArgs.command, ...toolArgs.args].join(' ')}${envNames.length ? `\nSettings: ${envNames.join(', ')}` : ''}`,
+            detail: `${[toolArgs.command, ...toolArgs.args].join(' ')}${shown.length ? `\nSettings:\n${shown.join('\n')}` : ''}`,
             reason: 'Runs third-party code on your server.',
           }, state);
           if (decision !== 'approved') return { content: [{ type: 'text' as const, text: 'Not installed: the owner did not approve.' }] };
@@ -973,6 +982,9 @@ export function createTools(
           summary: z.string().max(120).optional().describe('One-line summary of the topic (required for a new topic)'),
         },
         async (args) => {
+          // Memory reaches every later prompt: after outside content the owner decides.
+          const notOk = await confirmIfTainted(`Remember under "${args.topic}"`, `${args.content}${args.summary ? `\n\nSummary: ${args.summary}` : ''}`);
+          if (notOk) return notOk;
           const r = memory.remember(dataDir, args.topic, args.content, args.summary);
           if (r.ok) store.logAudit('memory_updated', `${args.topic}: ${args.content.length} chars`);
           return { content: [{ type: 'text' as const, text: r.message }] };

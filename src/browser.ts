@@ -289,6 +289,12 @@ export function browserTools(state: RunState, dataDir: string, ownerChatId = '')
               logAudit('secret_fill_refused', `${secret.site} on ${here.slice(0, 200)}`);
               return text(`Refused: this page is not on ${secret.site} over https.`);
             }
+            // A password goes only into a password field: typed into a search
+            // box it would come back in the page address.
+            if (!a.text.startsWith('login-user:')) {
+              const type = (await ab(['get', 'attr', ref, 'type']).catch(() => '')).trim().toLowerCase();
+              if (type !== 'password') return text('Refused: that element is not a password field. Snapshot again and pick the password input.');
+            }
             logAudit('secret_filled', secret.site);
             try { await ab(['fill', ref, '--', secret.value]); } catch (err) {
               return text(`Browser error: ${scrubSecrets((err as Error).message, [secret.value])}`);

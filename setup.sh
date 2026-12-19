@@ -57,13 +57,15 @@ Defaults:$MCP_USER !requiretty"
     fi
   fi
   cat <<SUDOERS > "$file"
+# Root jobs start only from the orchestrator (after the owner's card), never
+# from the agent's shell under the privilege split.
+$SERVICE_USER ALL=(ALL) NOPASSWD: $BASH_BIN $HELPER run-job *
 User_Alias CAKEAGENT_USERS = $users
 CAKEAGENT_USERS ALL=(ALL) NOPASSWD: \\
   $BASH_BIN $HELPER install-config *, \\
   $BASH_BIN $HELPER remove-config *, \\
   $BASH_BIN $HELPER certbot *, \\
   $BASH_BIN $HELPER harden-sshd, \\
-  $BASH_BIN $HELPER run-job *, \\
   $BASH_BIN $HELPER systemctl *, \\
   $BASH_BIN $HELPER apt *, \\
   $BASH_BIN $HELPER apt-get *, \\
@@ -107,10 +109,11 @@ ensure_vault() {
 }
 
 # Install the root-owned helper copy. The repository itself is owned by the
-# service user, so pointing sudoers at /opt/cakeagent/setup.sh would let a
-# compromised agent edit the helper and then execute it as root.
+# service user, so pointing sudoers (or the owner) at /opt/cakeagent/setup.sh
+# would let a compromised agent edit the helper and then have it run as root.
+# Every message that asks for a root step names $HELPER.
 install_helper() {
-  local src="${1:-$INSTALL_DIR/setup.sh}"
+  local src="$1"
   install -d -m 0755 "$HELPER_DIR"
   install -m 0755 -o root -g root "$src" "$HELPER"
   install_job_unit
@@ -137,7 +140,8 @@ TimeoutStartSec=1800
 UNIT
   systemctl daemon-reload 2>/dev/null || true
 }
-valid_job() { case " $JOBS " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
+# Exact names only: "update browser" must not pass as a substring.
+valid_job() { local j; for j in $JOBS; do [ "${1:-}" = "$j" ] && return 0; done; return 1; }
 
 # apt-get install that also works on a fresh server: a new machine (or an
 # image) may have no package lists yet, or stale ones. Retries once after an
@@ -589,7 +593,7 @@ fi
 # setup.sh job <name> — run by cakeagent-job@.service as root.
 if [ "${1:-}" = "job" ]; then
   JOB="${2:-}"
-  valid_job "$JOB" || { echo "unknown job" >&2; exit 1; }
+  if [ $# -ne 2 ] || ! valid_job "$JOB"; then echo "Denied: unknown job" >&2; exit 1; fi
   install -d -m 0755 -o root -g root "$JOB_DIR"
   # Run a private copy: `update` replaces the helper while it runs, and bash
   # reads scripts as it goes.
@@ -668,13 +672,16 @@ fi
 # .env could have been swapped for a link: refuse that, and replace the file
 # by rename (never write through a path the service user controls).
 set_env_var() {
-  local key="$1" value="$2" env="$INSTALL_DIR/.env" tmp
+  local key="$1" value="$2" env="$INSTALL_DIR/.env" tmp rest=""
   if [ -L "$env" ]; then echo "   ❌ $env is a symlink — refusing." >&2; return 1; fi
-  tmp=$(mktemp "$INSTALL_DIR/.env.XXXXXX") || return 1
-  if [ -f "$env" ]; then grep -v "^${key}=" "$env" > "$tmp" || true; fi
-  printf '%s="%s"\n' "$key" "$value" >> "$tmp"
-  chown root:root "$tmp"; chmod 600 "$tmp"
+  if [ -f "$env" ]; then rest=$(grep -v "^${key}=" "$env" || true); fi
+  # The folder belongs to the service user, who could swap a temp file for a
+  # symlink between writes. So the file is created in one step with O_EXCL
+  # (noclobber), already root-owned and 0600 (umask), and never reopened.
+  tmp="$INSTALL_DIR/.env.$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
+  ( umask 077; set -C; { [ -n "$rest" ] && printf '%s\n' "$rest"; printf '%s="%s"\n' "$key" "$value"; } > "$tmp" ) || return 1
   mv -f "$tmp" "$env"
+  if [ -L "$env" ] || [ "$(stat -c %u "$env")" != 0 ]; then rm -f "$env"; echo "   ❌ $env was tampered with — removed; run this again." >&2; return 1; fi
 }
 
 # --- Store a key from a terminal (instead of sending it in Telegram) ---
@@ -823,7 +830,7 @@ if [ "${1:-}" = "update" ]; then
 
   # Pick the target in root's mirror (see root_git), never in the checkout.
   if ! install -d -m 0755 -o root -g root /etc/cakeagent 2>/dev/null || ! touch /etc/cakeagent/.writetest 2>/dev/null; then
-    echo "   ❌ Run this as root over SSH: sudo bash $INSTALL_DIR/setup.sh update" >&2
+    echo "   ❌ Run this as root over SSH: sudo bash $HELPER update" >&2
     exit 1
   fi
   rm -f /etc/cakeagent/.writetest
@@ -1409,7 +1416,8 @@ echo "   ✅ Built"
 echo ""
 echo "5️⃣  Configuring agent permissions..."
 
-install_helper
+# From the file running now, not the copy the service user owns.
+install_helper "$SCRIPT_DIR/setup.sh"
 write_sudoers || exit 1
 echo "   ✅ Agent can install system packages with a scoped sudo policy"
 
@@ -1630,7 +1638,7 @@ ensure_vault
 echo ""
 if [ -n "$WANT_BROWSER" ]; then
   echo "   Building the browser container (a few minutes)..."
-  bash "$INSTALL_DIR/setup.sh" browser || echo "   ⚠️  Browser setup failed — retry later with: sudo bash setup.sh browser"
+  bash "$HELPER" browser || echo "   ⚠️  Browser setup failed — retry later with: sudo bash $HELPER browser"
 fi
 
 echo "9️⃣  Starting service..."
@@ -1660,4 +1668,4 @@ echo "   On first message, it guides you through personalization."
 echo ""
 echo "   Logs:      sudo journalctl -u $SERVICE_NAME -f"
 echo "   Restart:   /restart (via Telegram)"
-echo "   Uninstall: sudo bash setup.sh uninstall"
+echo "   Uninstall: sudo bash $HELPER uninstall"

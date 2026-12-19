@@ -117,7 +117,7 @@ export function apiErrorText(kind: string, provider = detectProvider()): string 
     case 'account_on_hold':
     case 'verification_required':
     case 'cloud_credential_error':
-      return `${where} refused the key or token. Renew it on the server: sudo bash /opt/cakeagent/setup.sh secret ${
+      return `${where} refused the key or token. Renew it on the server: sudo bash /usr/local/lib/cakeagent/setup.sh secret ${
         provider === 'openrouter' ? 'anthropic_auth_token' : provider === 'api' ? 'anthropic_api_key' : 'claude_code_oauth_token'}`;
     case 'model_not_found':
       return 'The chosen model is not available. Pick another one in /settings.';

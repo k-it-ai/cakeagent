@@ -8,7 +8,7 @@
 //
 // Telegram bot chats are encrypted between your phone and Telegram, not end
 // to end, so Telegram's servers see the message briefly. For the cautious,
-// `sudo bash setup.sh secret <name>` stores the same thing from a terminal.
+// `sudo bash /usr/local/lib/cakeagent/setup.sh secret <name>` stores the same thing from a terminal.
 //
 // Logins: create_login generates a strong password for one website. The
 // browser can type it (fill_secret) only into a page on that website's
@@ -111,7 +111,7 @@ export async function requestSecret(chatId: string, name: string, label: string,
     // The terminal route writes .env (read via configValue); a one-time
     // pasted address has no business there.
     (name === 'oauth_reply' ? '/cancel to stop.'
-      : `/cancel to stop. Prefer a terminal? Run \`sudo bash /opt/cakeagent/setup.sh secret ${name}\`, then tell me here.`));
+      : `/cancel to stop. Prefer a terminal? Run \`sudo bash /usr/local/lib/cakeagent/setup.sh secret ${name}\`, then tell me here.`));
   let timedOut = false;
   const saved = await new Promise<boolean>(resolve => {
     const timer = setTimeout(() => { timedOut = true; release(chatId, timer); resolve(false); }, timeoutMs);
@@ -288,9 +288,16 @@ export function allSecretValues(): string[] {
   return out;
 }
 
+/** The value as it can show up in a URL, a submitted form or HTML. */
+function encodings(v: string): string[] {
+  const url = encodeURIComponent(v);
+  const html = v.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+  return [...new Set([v, url, url.replace(/%20/g, '+'), url.toLowerCase(), html])];
+}
+
 export function scrubSecrets(text: string, values = allSecretValues()): string {
   let out = text;
-  for (const v of values) if (v) out = out.split(v).join('[secret]');
+  for (const v of values) if (v) for (const e of encodings(v)) out = out.split(e).join('[secret]');
   return out;
 }
 

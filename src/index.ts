@@ -550,7 +550,7 @@ async function installVoiceDeps(chatId: string, toggleKey: 'voiceReceive' | 'voi
   try {
     if (!(await checkVoiceDeps(store.loadSettings())).stt) {
       if (!jobsAvailable()) {
-        await telegram.send(chatId, 'Voice needs one step as root on the server: sudo bash /opt/cakeagent/setup.sh voice — then turn it on again.');
+        await telegram.send(chatId, 'Voice needs one step as root on the server: sudo bash /usr/local/lib/cakeagent/setup.sh voice — then turn it on again.');
         return;
       }
       store.setKv(VOICE_TOGGLE_KEY, toggleKey);
@@ -965,7 +965,10 @@ async function flushRunState(state: RunState, fallbackChatId: string): Promise<v
 async function extractMemory(chatId: string, currentSettings: CakeSettings): Promise<void> {
   try {
     const memory = readMemoryForPrompt();
-    const recent = store.getMessagesSince(chatId, Date.now() - 60 * 60_000, 20);
+    // Other people's words (call and recording transcripts) are not facts
+    // about the owner, and an untainted run must not store them as memory.
+    const recent = store.getMessagesSince(chatId, Date.now() - 60 * 60_000, 20)
+      .filter(m => m.sender_name !== 'Phone call' && !m.content?.startsWith(RECORDING_MARK));
     if (recent.length === 0) return;
 
     const messagesXml = formatPrompt(recent);

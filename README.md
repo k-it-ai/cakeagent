@@ -99,7 +99,7 @@ Admin steps that need root run as short-lived systemd jobs (`cakeagent-job@<name
 ### Uninstall
 
 ```bash
-sudo bash /opt/cakeagent/setup.sh uninstall
+sudo bash /usr/local/lib/cakeagent/setup.sh uninstall
 ```
 
 Removes the service and root jobs, the `cakeagent` users, the sudoers entry, the vault key, the update mirror, `/opt/cakeagent-docs`, `/opt/cakeagent-whisper` and `/opt/cakeagent` entirely (data included; restore from a backup if you reinstall). System packages stay.
@@ -232,14 +232,14 @@ There is no free option for outgoing calls: every provider that connects to the 
 
 ### Browser
 
-For sites without an API, the agent drives a real Chromium ([agent-browser](https://github.com/vercel-labs/agent-browser)) inside a rootless Podman container: read-only root, no capabilities, memory and process limits, destroyed after 10 idle minutes. All its traffic goes through a filter inside the container that only lets public internet addresses through — your home network, the server's loopback and cloud metadata addresses are blocked. The image is rebuilt weekly (03–06h) with fresh security updates. Page text is marked as untrusted. It refuses to type card numbers. **Hand-off:** on a CAPTCHA, an SMS/2FA code or "confirm in your app", you get a screenshot with the real website name; your answer is typed into the page, deleted from the chat and never shown to the AI. Ask the agent to set it up (a root job you confirm), or run `sudo bash /opt/cakeagent/setup.sh browser`.
+For sites without an API, the agent drives a real Chromium ([agent-browser](https://github.com/vercel-labs/agent-browser)) inside a rootless Podman container: read-only root, no capabilities, memory and process limits, destroyed after 10 idle minutes. All its traffic goes through a filter inside the container that only lets public internet addresses through — your home network, the server's loopback and cloud metadata addresses are blocked. The image is rebuilt weekly (03–06h) with fresh security updates. Page text is marked as untrusted. It refuses to type card numbers. **Hand-off:** on a CAPTCHA, an SMS/2FA code or "confirm in your app", you get a screenshot with the real website name; your answer is typed into the page, deleted from the chat and never shown to the AI. Ask the agent to set it up (a root job you confirm), or run `sudo bash /usr/local/lib/cakeagent/setup.sh browser`.
 
 ### Keys and passwords
 
 Never paste a key into a normal chat message — Telegram bot chats are encrypted between your phone and Telegram's servers, but not end to end, so Telegram can read them and they stay in your history. When the agent needs a key it asks for it explicitly; your **next message** is then caught before anything else sees it: it is stored encrypted, **deleted from the chat right away**, and never reaches the AI model or the message log. `/cancel` stops. If you prefer not to send it through Telegram at all:
 
 ```bash
-sudo bash /opt/cakeagent/setup.sh secret vapi_api_key
+sudo bash /usr/local/lib/cakeagent/setup.sh secret vapi_api_key
 ```
 
 Website accounts the agent creates for you (only when you ask) get a random 20-character password kept in the same vault. The agent types it into the page by reference (`login:<site>`) and only on that site over HTTPS; passwords are scrubbed from anything the browser returns. It hands captchas and phone/ID checks back to you.
@@ -338,7 +338,7 @@ CakeAgent gives Claude real system access — it installs packages, manages serv
 | **Untrusted fences** | Outside content reaches the model wrapped in `[UNTRUSTED …]` markers; markers inside the content are defused so it cannot close its own fence. |
 | **Secrets** | Mail/backup/Vapi credentials stay in the orchestrator; the agent sees names and tools, never values. Keys sent in Telegram are deleted at once and never logged; browser output is scrubbed of stored passwords; a site password is only typed on its own site. Everything is encrypted at rest. |
 | **Model key** | Claude Code never gets your Anthropic/OpenRouter key. Each task gets a throwaway token for a relay inside the bot (local address only), which swaps in the real key; the token dies when the task ends. With the privilege split the shell cannot reach the real key at all. |
-| **Privilege split (opt-in)** | Ask the agent, or `sudo bash setup.sh privsep`: runs Claude Code and its shell as a second user, `cakeagent-agent`. It cannot read the orchestrator's environment or `data/`, only `data/tmp` and `data/downloads`. |
+| **Privilege split (opt-in)** | Ask the agent, or `sudo bash /usr/local/lib/cakeagent/setup.sh privsep`: runs Claude Code and its shell as a second user, `cakeagent-agent`. It cannot read the orchestrator's environment or `data/`, only `data/tmp` and `data/downloads`. |
 
 Additional hooks: **SubagentStart** logs all subagent launches to audit. **PreCompact** queues a memory extraction before the session is compacted.
 
@@ -371,10 +371,10 @@ Every tool call is logged to the SQLite `audit_log` table. Injection attempts ar
 | `/help` | List commands |
 
 ```bash
-sudo bash /opt/cakeagent/setup.sh update    # Same as /update, plus a health check after restart
-sudo bash /opt/cakeagent/setup.sh browser   # Install Podman and build the browser container
-sudo bash /opt/cakeagent/setup.sh privsep   # Run the agent as a second, weaker user
-sudo bash /opt/cakeagent/setup.sh voice     # Speech recognition (ffmpeg, whisper.cpp, model)
+sudo bash /usr/local/lib/cakeagent/setup.sh update    # Same as /update, plus a health check after restart
+sudo bash /usr/local/lib/cakeagent/setup.sh browser   # Install Podman and build the browser container
+sudo bash /usr/local/lib/cakeagent/setup.sh privsep   # Run the agent as a second, weaker user
+sudo bash /usr/local/lib/cakeagent/setup.sh voice     # Speech recognition (ffmpeg, whisper.cpp, model)
 sudo journalctl -u cakeagent -f             # Live logs
 sudo systemctl status cakeagent             # Service status
 ```

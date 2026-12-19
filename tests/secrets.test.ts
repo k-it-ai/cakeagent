@@ -152,3 +152,10 @@ test('secrets: a new capture ends the old one; the old timeout cannot drop the n
   assert.equal(await interceptSecret('42', 'pw_0123456789', 9), true, 'the secret is still intercepted');
   assert.equal(await second, 'saved');
 });
+
+test('scrubSecrets: also the URL-, form- and HTML-encoded value', async () => {
+  const { scrubSecrets } = await import('../src/secrets.js');
+  const pw = 'Ab3#k!x y&<';
+  const out = scrubSecrets(`q=${encodeURIComponent(pw)} f=${encodeURIComponent(pw).replace(/%20/g, '+')} h=Ab3#k!x y&amp;&lt; raw=${pw}`, [pw]);
+  assert.equal(out, 'q=[secret] f=[secret] h=[secret] raw=[secret]');
+});

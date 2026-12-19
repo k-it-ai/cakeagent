@@ -30,7 +30,7 @@ When user asks to connect to a service: search MCP registry AND skills.sh in par
   2. Bash: `sudo bash /usr/local/lib/cakeagent/setup.sh install-config /etc/nginx/sites-available/myapp /opt/cakeagent/data/tmp/myapp.conf`
   3. Bash: `sudo systemctl reload nginx` (or `daemon-reload` for new units).
   
-  Simple single-line configs work via stdin: `echo "net.ipv4.ip_forward=1" | sudo bash /opt/cakeagent/setup.sh install-config /etc/sysctl.d/99-fwd.conf`. Heredocs with `{...;...}` (nginx, systemd) are caught by the brace-group guard — use the two-step flow instead. To delete: `sudo bash /usr/local/lib/cakeagent/setup.sh remove-config <path>`.
+  Simple single-line configs work via stdin: `echo "net.ipv4.ip_forward=1" | sudo bash /usr/local/lib/cakeagent/setup.sh install-config /etc/sysctl.d/99-fwd.conf`. Heredocs with `{...;...}` (nginx, systemd) are caught by the brace-group guard — use the two-step flow instead. To delete: `sudo bash /usr/local/lib/cakeagent/setup.sh remove-config <path>`.
 - Allowed `install-config` destinations (see `setup.sh`): nginx, apache2, caddy, systemd units/timers/sockets, letsencrypt hooks, sysctl.d, apt sources.list.d + keyrings, logrotate.d, fail2ban jails/filters, redis/mysql/postgres conf.d, prometheus/grafana, nftables.d. Critical files (sudoers, shadow, ssh/*, pam.d, cron.d, ld.so.preload, /etc/hosts, /etc/resolv.conf, /etc/fstab, /etc/sysctl.conf, the cakeagent unit) are always denied.
 - **Firewalls** — any of nft/iptables/ufw/firewalld work depending on distro. Rule-add/list/reload is allowed; destructive ops are blocked:
   - `sudo nft ...` / `sudo iptables -A/-D ...` — low-level (Linux native)

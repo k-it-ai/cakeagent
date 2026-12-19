@@ -143,7 +143,7 @@ export function findBashSelfWrite(cmd: string, baseDir = join(PROJECT_ROOT, 'wor
 }
 
 function commandWrites(cmd: string): boolean {
-  return /(>>?|\bsed\s+-i\b|\b(tee|cp|mv|rm|rmdir|mkdir|touch|chmod|chown|ln|truncate|install|dd|patch|rsync|unlink)\b|\bgit\s+(?:apply|checkout|restore|clean|reset|stash|switch)\b|\b(?:curl|wget)\b.*(?:\s-[A-Za-z]*[oO]\b|--output(?:=|\s)))/.test(cmd);
+  return /(>>?|\bsed\s+-i\b|\b(tee|cp|mv|rm|rmdir|mkdir|touch|chmod|chown|ln|truncate|install|dd|patch|rsync|unlink)\b|\bgit\s+(?:apply|checkout|restore|clean|reset|stash|switch)\b|\buniq\b|\bsort\b.*(?:\s-[A-Za-z]*o|--output)|\bfind\b.*\s-(?:fls|fprint0?|fprintf|delete)\b|\b(?:curl|wget)\b.*(?:\s-[A-Za-z]*[oO]\b|--output(?:=|\s)))/.test(cmd);
 }
 
 function searchRootAllowed(searchPath: string, baseDir: string, dataDir: string): boolean {
@@ -311,7 +311,10 @@ const BASH_DENY = [
   /\bsystemctl\b.*\bcakeagent\b/,
   // The browser container runs as this user (without the privilege split):
   // only the browse tool drives it, so the agent never reads a filled password.
-  /\bpodman\b.*\bcakeagent\b/,
+  // Addressing it by id still works; after outside content every podman
+  // command asks the owner anyway, and the privilege split closes it fully.
+  /\bpodman\b.*\bcakeagent-browser\b/,
+  /\bpodman\s+(?:container\s+)?(?:exec|attach|cp|export|commit|mount|top|logs)\b.*\s(?:-l|--latest)\b/,
   // Root jobs (update/browser/privsep) start only via the server_job tool,
   // which asks the owner first.
   /\brun-job\b/,
@@ -496,6 +499,21 @@ function allow() {
 
 const APPROVAL_HOOK_TIMEOUT_S = Math.ceil(DEFAULT_APPROVAL_TIMEOUT_MS / 1000) + 60;
 
+/**
+ * data/downloads and data/tmp hold files from outside: mail attachments,
+ * drive downloads, forwarded documents, transcripts. Reading one taints the run.
+ */
+export function readsOutsideFile(toolName: string, input: { file_path?: string; path?: string; command?: string }, dataDir: string): boolean {
+  const data = canonicalPath(resolve(dataDir));
+  const outside = (p: string) => isPathInside(join(data, 'downloads'), p) || isPathInside(join(data, 'tmp'), p);
+  if (toolName === 'Read' || toolName === 'Grep' || toolName === 'Glob') {
+    const p = input.file_path ?? input.path;
+    return !!p && outside(canonicalPath(resolve(p)));
+  }
+  if (toolName === 'Bash') return /(?:^|[\s/'"])(?:downloads|tmp)\//.test(input.command ?? '') && (input.command ?? '').includes('data/');
+  return false;
+}
+
 export function createHooks(state: RunState, workspaceDir = './workspace', dataDir = DEFAULT_DATA_DIR) {
   const baseDir = resolve(workspaceDir);
   const sensitive = sensitivePaths(dataDir);
@@ -658,7 +676,8 @@ export function createHooks(state: RunState, workspaceDir = './workspace', dataD
         matcher: '.*',
         hooks: [async (input: HookInput) => {
           const toolName = 'tool_name' in input ? String(input.tool_name) : '';
-          const source = taintSource(toolName);
+          const ti = ('tool_input' in input ? input.tool_input : {}) as { file_path?: string; path?: string; command?: string };
+          const source = taintSource(toolName) ?? (readsOutsideFile(toolName, ti, dataDir) ? 'a downloaded file' : null);
           if (source && !state.tainted) {
             state.tainted = source;
             logAudit('run_tainted', `${toolName} (${source})`);

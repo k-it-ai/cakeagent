@@ -4,8 +4,8 @@
 // listens there on the owner's phone, so the page fails to load; the owner
 // pastes or shares that address back in Telegram (ask_secret "oauth_reply"),
 // and we finish the sign-in with its code. PKCE ties the code to a verifier
-// that never leaves the orchestrator, and the state must match the sign-in we
-// started. Client registration and tokens are kept in the vault; the
+// kept in memory with the pending sign-in, and the state must match the
+// sign-in we started. Client registration and tokens are kept in the vault; the
 // orchestrator relays the server (mcpproxy.ts), so the agent never holds them.
 
 import { randomBytes } from 'node:crypto';
@@ -34,7 +34,7 @@ export function remoteTransport(url: string, kind: Transport, opts: { headers?: 
     : new StreamableHTTPClientTransport(new URL(url), common);
 }
 
-interface Saved { client?: OAuthClientInformationMixed; tokens?: OAuthTokens; verifier?: string }
+interface Saved { client?: OAuthClientInformationMixed; tokens?: OAuthTokens }
 
 const key = (server: string) => `oauth.${server.toLowerCase()}`;
 
@@ -67,21 +67,23 @@ export class VaultAuth implements OAuthClientProvider {
   clientInformation() { return load(this.server).client; }
   saveClientInformation(client: OAuthClientInformationMixed) { save(this.server, { client }); }
   tokens() { return load(this.server).tokens; }
-  saveTokens(tokens: OAuthTokens) { save(this.server, { tokens, verifier: undefined }); }
+  saveTokens(tokens: OAuthTokens) { save(this.server, { tokens }); }
   // Only remembered: startSignIn hands it to the owner. In a normal tool call
   // it means the sign-in expired, and the call fails with UnauthorizedError.
   redirectToAuthorization(url: URL) { this.authUrl = url; }
-  saveCodeVerifier(verifier: string) { save(this.server, { verifier }); }
+  // The PKCE verifier stays with this sign-in (the pending entry holds this
+  // object): a relay call to the same server meanwhile cannot replace it.
+  private verifier?: string;
+  saveCodeVerifier(verifier: string) { this.verifier = verifier; }
   codeVerifier() {
-    const v = load(this.server).verifier;
-    if (!v) throw new Error('No sign-in in progress');
-    return v;
+    if (!this.verifier) throw new Error('No sign-in in progress');
+    return this.verifier;
   }
   invalidateCredentials(scope: 'all' | 'client' | 'tokens' | 'verifier' | 'discovery') {
     if (scope === 'all') forgetSignIn(this.server);
     else if (scope === 'client') save(this.server, { client: undefined, tokens: undefined });
     else if (scope === 'tokens') save(this.server, { tokens: undefined });
-    else if (scope === 'verifier') save(this.server, { verifier: undefined });
+    else if (scope === 'verifier') this.verifier = undefined;
   }
 }
 
