@@ -187,8 +187,20 @@ export function registryLine(s: RegistryServer, i: number): string {
 
 type McpEntry = Record<string, unknown>;
 
-/** Add or replace one server in .mcp.json (atomic). */
+function mcpEntry(name: string): McpEntry | undefined {
+  try {
+    const e = (JSON.parse(readFileSync(MCP_JSON_PATH, 'utf-8')) as { mcpServers?: Record<string, McpEntry> }).mcpServers?.[name];
+    return e && typeof e === 'object' && !Array.isArray(e) ? e : undefined;
+  } catch { return undefined; }
+}
+
+/**
+ * Add or replace one server in .mcp.json (atomic). A sign-in belongs to its
+ * URL: when the entry points somewhere else now, the old tokens are dropped.
+ */
 function saveMcpEntry(name: string, entry: McpEntry): void {
+  const prev = mcpEntry(name);
+  if (prev && (prev.url !== entry.url || !entry.oauth)) forgetSignIn(name);
   let cfg: { mcpServers?: Record<string, McpEntry> } = {};
   if (existsSync(MCP_JSON_PATH)) {
     try { cfg = JSON.parse(readFileSync(MCP_JSON_PATH, 'utf-8')); } catch (err) {
@@ -588,6 +600,11 @@ export function createTools(
               const safe = isSafeOutboundUrl(a.url);
               if (!safe.ok) return text(`Denied: ${safe.reason}`);
               const host = new URL(a.url).hostname;
+              // The SDK sends a stored token with the first request, so a name
+              // that holds a sign-in never goes to another address.
+              const prev = mcpEntry(a.name);
+              if (prev && prev.url !== a.url) return text(`"${a.name}" is already connected to another address. Remove it first (remove_tool) or pick another name.`);
+              if (!prev) forgetSignIn(a.name);
               const ok = await requestApproval({
                 title: `🔌 Connect ${a.name}`,
                 detail: `Hosted by ${host}. You sign in on their page and choose what it may access.`,

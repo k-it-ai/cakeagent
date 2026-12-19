@@ -188,6 +188,10 @@ export async function safeFetch(url: string, init: RequestInit = {}, maxRedirect
     const res = await fetchPinned(current, init, publicAddrs[0]!.address, timeoutMs);
 
     if ([301, 302, 303, 307, 308].includes(res.status)) {
+      // A caller that follows redirects itself (the MCP SDK keeps them on one
+      // origin) gets the redirect as it is; every hop it takes comes back here.
+      if (init.redirect === 'manual') return res;
+      if (init.redirect === 'error') throw new Error(`Redirect from ${current} refused`);
       const location = res.headers.get('location');
       if (!location) throw new Error(`Redirect from ${current} had no Location header`);
       const next = new URL(location, current).toString();

@@ -1454,8 +1454,8 @@ if [ -z "$CHAT_ID" ]; then
   echo "   ❌ Required"
   exit 1
 fi
-if ! [[ "$CHAT_ID" =~ ^-?[0-9]+$ ]]; then
-  echo "   ❌ Invalid Telegram chat ID"
+if ! [[ "$CHAT_ID" =~ ^[1-9][0-9]*$ ]]; then
+  echo "   ❌ That is not a user ID (a positive number; group chats are not supported)"
   exit 1
 fi
 

@@ -116,6 +116,11 @@ function loadConfig(): Config {
     log.error({ context: 'config' }, 'Copy .env.example to .env and fill in the values.');
     process.exit(1);
   }
+  // Only the owner's private chat is read: its id is the owner's user id.
+  if (!/^[1-9][0-9]*$/.test(chatId)) {
+    log.error({ context: 'config' }, 'TELEGRAM_CHAT_ID must be your Telegram user ID (a positive number; group chats are not supported)');
+    process.exit(1);
+  }
 
   return {
     telegramBotToken: token,
