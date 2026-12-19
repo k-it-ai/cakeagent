@@ -20,6 +20,11 @@ for (const [a, p] of [
   ['::', 128], ['::1', 128], ['64:ff9b::', 96], ['64:ff9b:1::', 48], ['100::', 64], ['2001::', 32],
   ['2001:db8::', 32], ['2002::', 16], ['fc00::', 7], ['fe80::', 10], ['fec0::', 10], ['ff00::', 8],
 ]) blocked.addSubnet(a, p, 'ipv6');
+// The server's own public addresses (passed in at start): services it serves
+// on them, such as an admin page, are as off-limits as its loopback.
+for (const a of (process.env.EGRESS_BLOCK ?? '').split(',').filter(Boolean)) {
+  if (net.isIP(a)) blocked.addAddress(a, net.isIP(a) === 6 ? 'ipv6' : 'ipv4');
+}
 
 export function isBlocked(address, family) {
   if (family === 6) {

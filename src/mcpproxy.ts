@@ -1,4 +1,4 @@
-// External MCP servers under the privilege split.
+// External MCP servers relayed by the orchestrator (hosted ones always, local ones under the privilege split).
 //
 // Without the split, Claude Code starts the servers in .mcp.json itself. With
 // it, Claude Code runs as the agent user, so a hijacked shell could read the
@@ -10,17 +10,17 @@
 // - The agent user never sees a token: not in its environment, not in a file.
 // - The server process never sees the orchestrator's secrets: it runs as its
 //   own user, with only the variables listed for it in .mcp.json.
-// - Remote servers (http/sse) are relayed from the orchestrator itself; no
-//   third-party code runs for them.
+// - Remote servers (http/sse) are always relayed from the orchestrator, with
+//   or without the split: no third-party code runs for them, their requests
+//   pass the SSRF guard, and their keys and sign-ins (mcpauth.ts) stay here.
 
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
-import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
-import { SSEClientTransport } from '@modelcontextprotocol/sdk/client/sse.js';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { CallToolRequestSchema, ListToolsRequestSchema, type Tool } from '@modelcontextprotocol/sdk/types.js';
 import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
 import { log } from './logger.js';
+import { remoteTransport, VaultAuth } from './mcpauth.js';
 
 export function mcpUser(env = process.env): string | null {
   const u = env.CAKEAGENT_MCP_USER?.trim();
@@ -28,7 +28,7 @@ export function mcpUser(env = process.env): string | null {
 }
 
 interface StdioConf { command: string; args?: string[]; env?: Record<string, string> }
-interface RemoteConf { type: 'http' | 'sse'; url: string; headers?: Record<string, string> }
+interface RemoteConf { type: 'http' | 'sse'; url: string; headers?: Record<string, string>; oauth?: boolean }
 type Conf = StdioConf | RemoteConf;
 
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -38,8 +38,9 @@ export function parseConf(raw: unknown): Conf | null {
   const r = raw as Record<string, unknown>;
   const strings = (o: unknown) => o === undefined ||
     (!!o && typeof o === 'object' && !Array.isArray(o) && Object.values(o).every(v => typeof v === 'string'));
-  if ((r.type === 'http' || r.type === 'sse') && typeof r.url === 'string' && /^https?:\/\//.test(r.url) && strings(r.headers)) {
-    return { type: r.type, url: r.url, headers: r.headers as Record<string, string> | undefined };
+  if ((r.type === 'http' || r.type === 'sse') && typeof r.url === 'string' && /^https:\/\//.test(r.url) && strings(r.headers) &&
+      (r.oauth === undefined || typeof r.oauth === 'boolean')) {
+    return { type: r.type, url: r.url, ...(r.headers ? { headers: r.headers as Record<string, string> } : {}), ...(r.oauth ? { oauth: true } : {}) };
   }
   if ((r.type === undefined || r.type === 'stdio') && typeof r.command === 'string' && r.command &&
       (r.args === undefined || (Array.isArray(r.args) && r.args.every(a => typeof a === 'string'))) && strings(r.env)) {
@@ -62,12 +63,10 @@ export function mcpSudoArgs(user: string, conf: StdioConf, path: string): string
   ];
 }
 
-function transportFor(conf: Conf, user: string): Transport {
+function transportFor(name: string, conf: Conf, user: string): Transport {
   if ('url' in conf) {
-    const requestInit = conf.headers ? { headers: conf.headers } : undefined;
-    return conf.type === 'sse'
-      ? new SSEClientTransport(new URL(conf.url), { requestInit })
-      : new StreamableHTTPClientTransport(new URL(conf.url), { requestInit });
+    return remoteTransport(conf.url, conf.type === 'sse' ? 'sse' : 'streamable-http',
+      { headers: conf.headers, authProvider: conf.oauth ? new VaultAuth(name) : undefined });
   }
   const path = process.env.PATH ?? '/usr/local/bin:/usr/bin:/bin';
   return new StdioClientTransport({
@@ -93,7 +92,7 @@ function connect(name: string, conf: Conf, user: string, key: string): Promise<C
     let timer: NodeJS.Timeout | undefined;
     try {
       await Promise.race([
-        client.connect(transportFor(conf, user)),
+        client.connect(transportFor(name, conf, user)),
         new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('did not start in time')), CONNECT_MS); }),
       ]);
     } catch (err) {
@@ -127,30 +126,33 @@ function clientFor(name: string, conf: Conf, user: string, key: string): Promise
 /** A fresh in-process server per run that forwards to the long-lived client. */
 function relay(name: string, get: () => Promise<Client>): McpServer {
   const server = new McpServer({ name, version: '1.0.0' }, { capabilities: { tools: {} } });
-  server.server.setRequestHandler(ListToolsRequestSchema, async () => {
+  // The run's abort (/stop, deadline) reaches the server as a cancellation.
+  server.server.setRequestHandler(ListToolsRequestSchema, async (_req, extra) => {
     const client = await get();
     const tools: Tool[] = [];
     let cursor: string | undefined;
     for (let page = 0; page < 20; page++) {
-      const r = await client.listTools(cursor ? { cursor } : undefined);
+      const r = await client.listTools(cursor ? { cursor } : undefined, { signal: extra.signal });
       tools.push(...r.tools);
       cursor = r.nextCursor;
       if (!cursor) break;
     }
     return { tools };
   });
-  server.server.setRequestHandler(CallToolRequestSchema, async (req) =>
-    (await get()).callTool(req.params, undefined, { timeout: CALL_MS }));
+  server.server.setRequestHandler(CallToolRequestSchema, async (req, extra) =>
+    (await get()).callTool(req.params, undefined, { timeout: CALL_MS, signal: extra.signal }));
   return server;
 }
 
 /**
- * Turn the .mcp.json servers into relayed in-process servers. Servers that
- * were removed or changed are stopped. Entries that cannot be parsed are
- * dropped (and logged), never handed to the agent user.
+ * Turn the .mcp.json servers into relayed in-process servers: remote ones
+ * always, local ones when `user` (the privilege split's MCP user) is given;
+ * otherwise Claude Code starts local ones itself. Servers that were removed
+ * or changed are stopped. Entries that cannot be parsed are dropped (and
+ * logged), never handed to the agent.
  */
-export function relayServers(configs: Record<string, unknown>, user: string): Record<string, { type: 'sdk'; name: string; instance: McpServer }> {
-  const out: Record<string, { type: 'sdk'; name: string; instance: McpServer }> = {};
+export function relayServers(configs: Record<string, unknown>, user: string | null): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
   const wanted = new Map<string, { conf: Conf; key: string }>();
   for (const [name, raw] of Object.entries(configs)) {
     const conf = parseConf(raw);
@@ -158,6 +160,7 @@ export function relayServers(configs: Record<string, unknown>, user: string): Re
       log.warn({ context: 'mcp', server: name }, 'Unsupported MCP server entry in .mcp.json — skipped');
       continue;
     }
+    if (!('url' in conf) && !user) { out[name] = raw; continue; }
     wanted.set(name, { conf, key: JSON.stringify(conf) });
   }
   for (const [name, e] of pool) {
@@ -167,14 +170,22 @@ export function relayServers(configs: Record<string, unknown>, user: string): Re
     }
   }
   for (const [name, { conf, key }] of wanted) {
-    out[name] = { type: 'sdk', name, instance: relay(name, () => clientFor(name, conf, user, key)) };
+    out[name] = { type: 'sdk', name, instance: relay(name, () => clientFor(name, conf, user ?? '', key)) };
   }
   return out;
 }
 
-/** Stop every relayed server (shutdown). */
-export async function closeRelays(): Promise<void> {
+/**
+ * Stop every relayed server (shutdown). Some servers never finish closing
+ * (seen with npx-started ones), so a stop or restart waits at most `ms`.
+ */
+export async function closeRelays(ms = 5000): Promise<void> {
   const all = [...pool.values()];
   pool.clear();
-  await Promise.allSettled(all.map(e => e.client.then(c => c.close())));
+  let timer: NodeJS.Timeout | undefined;
+  await Promise.race([
+    Promise.allSettled(all.map(e => e.client.then(c => c.close()))),
+    new Promise<void>(resolve => { timer = setTimeout(resolve, ms); }),
+  ]);
+  clearTimeout(timer);
 }

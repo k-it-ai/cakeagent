@@ -7,7 +7,7 @@ import { initDb, closeDb } from '../src/store.js';
 import { initApprovals, requestApproval, resolveApproval, rejectAllApprovals } from '../src/approvals.js';
 import { bashApproval, mcpApproval, isSimpleReadCommand, usesSudo, taintSource } from '../src/policy.js';
 import { createHooks } from '../src/hooks.js';
-import { createRunState } from '../src/types.js';
+import { createRunState, heldMs, endOwnerWaits } from '../src/types.js';
 import type { HookInput } from '@anthropic-ai/claude-agent-sdk';
 
 let tmp: string;
@@ -27,6 +27,8 @@ test('policy: every sudo command needs approval', () => {
   assert.ok(usesSudo('sudo apt-get install -y jq'));
   assert.ok(usesSudo('cd /tmp && sudo systemctl restart nginx'));
   assert.ok(!usesSudo('echo pseudo'));
+  assert.ok(usesSudo('/usr/bin/sudo bash x'));
+  assert.ok(usesSudo('ls && /usr/bi?/sudo id'));
   assert.ok(bashApproval('sudo apt-get install jq', s));
   assert.equal(bashApproval('ls -la', s), null);
   assert.equal(bashApproval('npm run build', s), null);
@@ -79,6 +81,27 @@ test('approvals: approve, reject, stale buttons', async () => {
   assert.equal(await q, 'rejected');
 });
 
+test('approvals: a detail too long to show is refused, never cut', async () => {
+  const before = cards.length;
+  const d = await requestApproval({ title: 'Run a command', detail: 'x'.repeat(3001) });
+  assert.equal(d, 'rejected');
+  assert.equal(cards.length, before + 1);
+  assert.match(cards.at(-1)!.text, /too long to show you in full \(3001 characters\)/);
+  assert.deepEqual(cards.at(-1)!.data, []);
+});
+
+test('approvals: an open card pauses the run deadline and ends with the run', async () => {
+  const state = createRunState();
+  const p = requestApproval({ title: 'Place a call' }, state);
+  await new Promise(r => setTimeout(r, 30));
+  assert.ok(heldMs(state) >= 25, 'open wait counts as held time');
+  endOwnerWaits(state);
+  assert.equal(await p, 'rejected');
+  assert.ok(state.approvalWaitMs >= 25);
+  assert.equal(state.cancelWaits?.size ?? 0, 0);
+  assert.equal(resolveApproval(`ap:${/^ap:([0-9a-f]{12}):/.exec(cards.at(-1)!.data[0]!)![1]}:y`), false, 'a late tap does nothing');
+});
+
 test('approvals: timeout and /stop', async () => {
   assert.equal(await requestApproval({ title: 'slow' }, undefined, 20), 'timeout');
   const p = requestApproval({ title: 'stop me' });
@@ -89,8 +112,7 @@ test('approvals: timeout and /stop', async () => {
 
 test('hooks: sudo waits for the owner and is denied on reject', async () => {
   const state = createRunState();
-  state.currentGroupFolder = 'main';
-  const hooks = createHooks(state, join(tmp, 'groups'), join(tmp, 'data'));
+  const hooks = createHooks(state, join(tmp, 'workspace'), join(tmp, 'data'));
   const hook = hooks.PreToolUse.find(h => h.matcher === '^Bash$')!.hooks[0]!;
   const call = (command: string) => hook({
     hook_event_name: 'PreToolUse', session_id: 's', transcript_path: '', cwd: tmp,
@@ -106,8 +128,7 @@ test('hooks: sudo waits for the owner and is denied on reject', async () => {
 test('hooks: owner rules on integrations — block, ask, allow, Always button', async () => {
   const { setRule, removeRule, ruleFor } = await import('../src/rules.js');
   const state = createRunState();
-  state.currentGroupFolder = 'main';
-  const hooks = createHooks(state, join(tmp, 'groups'), join(tmp, 'data'));
+  const hooks = createHooks(state, join(tmp, 'workspace'), join(tmp, 'data'));
   const hook = hooks.PreToolUse.find(h => h.matcher === '^mcp__')!.hooks[0]!;
   const call = (tool_name: string) => hook({
     hook_event_name: 'PreToolUse', session_id: 's', transcript_path: '', cwd: tmp,

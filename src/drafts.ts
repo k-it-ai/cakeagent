@@ -182,6 +182,8 @@ export async function handleCardButton(data: string): Promise<{ text: string; to
     const slot = p.slots[Number(m[3])];
     const buttons = inviteButtons(c.id, p.slots);
     if (!slot) return { text: inviteCardText(p), toast: 'Unknown slot', buttons };
+    // A slot that has begun (the card was tapped late) is no invitation any more.
+    if (Date.parse(slot) <= Date.now()) return { text: inviteCardText(p), toast: 'That time has passed — ask me for new slots', buttons };
     if (!checkRateLimit('tool:send_mail', 20, 60 * 60_000)) return { text: inviteCardText(p), toast: 'Limit: 20 mails per hour — try later', buttons };
     setStatus(c.id, 'sending');
     const start = new Date(slot), end = new Date(start.getTime() + p.minutes * 60_000);

@@ -56,13 +56,12 @@ export function validCaldavUrl(u: string): boolean {
 
 export function connectionTools(state: RunState, onChanged: () => void): Array<SdkMcpToolDefinition<any>> { // eslint-disable-line @typescript-eslint/no-explicit-any
   const text = (t: string) => ({ content: [{ type: 'text' as const, text: t }] });
-  const mainOnly = () => state.currentGroupFolder === 'main' ? null : text('Only available in the main chat.');
   return [
     tool(
       'connect_mail',
       'Connect the owner\'s mailbox (IMAP/SMTP) from the chat. First call with just the address: it returns the provider\'s settings and what the owner must prepare ' +
       '(usually an app password). Then ask_secret name "mail_password", then call again with confirm=true. Hosts are needed only for providers without a preset ' +
-      '(look them up on the provider\'s help page). Outlook/Hotmail need OAuth: offer their MCP integration instead.',
+      '(look them up on the provider\'s help page). Outlook/Hotmail need OAuth: offer the Microsoft 365 MCP integration instead (see connect_mail with an Outlook address).',
       {
         address: z.string().regex(/^[^\s@]+@[^\s@]+\.[^\s@]+$/).max(200),
         imap_host: z.string().max(253).optional(),
@@ -72,9 +71,11 @@ export function connectionTools(state: RunState, onChanged: () => void): Array<S
         confirm: z.boolean().optional().describe('true once the password was collected with ask_secret'),
       },
       async (a) => {
-        const blocked = mainOnly(); if (blocked) return blocked;
         const preset = mailPreset(a.address);
-        if (preset === 'oauth') return text('Outlook/Hotmail accounts only allow OAuth sign-in for mail apps, not passwords. Offer the Outlook MCP integration (search_mcp_registry) instead.');
+        if (preset === 'oauth') return text('Outlook/Hotmail accounts only allow OAuth sign-in for mail apps, not passwords. Offer the Microsoft 365 integration instead: ' +
+          'search_mcp_registry "ms-365" (io.github.Softeria/ms-365-mcp-server), install_tool with npx and the package pinned to the registry\'s version, ' +
+          'then call its login tool and give the owner the link and code to sign in on their phone, and verify-login. ' +
+          'Tell them it works when they ask in chat (read, search, draft, send with approval); mail watching and draft cards need an IMAP account.');
         const imap = (a.imap_host ?? preset?.imap ?? '').toLowerCase();
         const smtp = (a.smtp_host ?? preset?.smtp ?? '').toLowerCase();
         const smtpPort = a.smtp_port ?? preset?.smtpPort ?? 465;
@@ -109,7 +110,7 @@ export function connectionTools(state: RunState, onChanged: () => void): Array<S
         setConfig('MAIL_SMTP_PORT', String(smtpPort));
         logAudit('connect_mail', `${a.address} via ${imap}/${smtp}`);
         onChanged();
-        const cal = preset && preset.caldav ? ` This provider also has a calendar: offer connect_calendar (same app password, same_as_mail=true).` : '';
+        const cal = preset?.caldav ? ` This provider also has a calendar: offer connect_calendar (same app password, same_as_mail=true).` : '';
         return text(`Mail connected and tested. I now watch the inbox for important mail.${cal}`);
       },
     ),
@@ -123,11 +124,10 @@ export function connectionTools(state: RunState, onChanged: () => void): Array<S
         same_as_mail: z.boolean().optional(),
       },
       async (a) => {
-        const blocked = mainOnly(); if (blocked) return blocked;
         const mailAddress = configValue('MAIL_ADDRESS') ?? undefined;
         const username = a.username ?? mailAddress;
-        const presetUrl = mailAddress ? (() => { const p = mailPreset(mailAddress); return p && p !== 'oauth' ? p.caldav : undefined; })() : undefined;
-        const url = a.url ?? presetUrl;
+        const preset = mailAddress ? mailPreset(mailAddress) : null;
+        const url = a.url ?? (preset && preset !== 'oauth' ? preset.caldav : undefined);
         if (!url || !username) return text('Need the CalDAV URL and the username (usually the email address).');
         if (!validCaldavUrl(url)) return text('The calendar URL must be an https address of a public server.');
         const pass = a.same_as_mail ? configValue('MAIL_PASSWORD') : configValue('CALDAV_PASSWORD');

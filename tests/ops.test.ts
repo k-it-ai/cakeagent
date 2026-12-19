@@ -215,7 +215,7 @@ test('agent: a failed model call becomes one plain sentence the owner can act on
   assert.equal(errorKind('rate_limit', 'API Error: 402'), 'rate_limit', 'a specific kind from Claude Code is kept');
 });
 
-test('agent env: git in a group folder never reaches the install checkout; bot token stays out', async () => {
+test('agent env: git in the workspace never reaches the install checkout; bot token stays out', async () => {
   const { childEnv } = await import('../src/agent.js');
   process.env.TELEGRAM_BOT_TOKEN = '123:abc';
   const env = childEnv();

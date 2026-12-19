@@ -52,10 +52,16 @@ export function summarizeLog(log: string, lines = 8): string {
 }
 
 export function startJob(name: JobName, chatId: string): Promise<string> {
+  // One job is followed at a time: a second request would replace the first
+  // one's report (and its follow-up, such as turning voice on).
+  const open = pendingJob();
+  if (open) return Promise.reject(new Error(`The ${open.name} job is still running. Wait for its report, then try again.`));
   return new Promise((resolve, reject) => {
     execFile('sudo', ['-n', 'bash', HELPER, 'run-job', name], { timeout: 30_000 }, (err, stdout, stderr) => {
       if (err) { reject(new Error((stderr || err.message).trim().slice(0, 300))); return; }
-      setKv(PENDING_KEY, JSON.stringify({ name, chatId, requestedAt: Math.floor(Date.now() / 1000) } satisfies PendingJob));
+      // Already running (started before we followed it): its own start time counts.
+      const requestedAt = /already running/.test(stdout) ? 0 : Math.floor(Date.now() / 1000);
+      setKv(PENDING_KEY, JSON.stringify({ name, chatId, requestedAt } satisfies PendingJob));
       resolve(stdout.trim());
     });
   });
@@ -139,8 +145,9 @@ export function jobTools(state: RunState, chatId: string, send: (chatId: string,
       'The result is reported in the chat automatically, also after a restart.',
       { job: z.enum(JOBS) },
       async (a) => {
-        if (state.currentGroupFolder !== 'main') return text('Only available in the main chat.');
-        if (!jobsAvailable()) return text('This server needs one update over SSH first: sudo bash /opt/cakeagent/setup.sh update');
+        if (!jobsAvailable()) return text('This server needs one update over SSH first: sudo bash /usr/local/lib/cakeagent/setup.sh update');
+        const open = pendingJob();
+        if (open) return text(`The ${open.name} job is still running; its result comes in the chat. Start this one after that.`);
         const card = JOB_CARD[a.job];
         const ok = await requestApproval({ title: card.title, detail: card.detail, reason: 'Runs as root on the server.' }, state);
         if (ok !== 'approved') return text('Not approved. Nothing started.');

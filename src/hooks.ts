@@ -1,14 +1,14 @@
 import type { HookInput } from '@anthropic-ai/claude-agent-sdk';
 import type { RunState } from './types.js';
-import { logAudit, getMessagesSince } from './store.js';
-import { isSafeOutboundUrl, canonicalPath, isPathInside, writeNewFile } from './security.js';
-import { mkdirSync } from 'node:fs';
-import { requestApproval, DEFAULT_APPROVAL_TIMEOUT_MS } from './approvals.js';
+import { logAudit } from './store.js';
+import { isSafeOutboundUrl, canonicalPath, isPathInside } from './security.js';
+import { requestApproval, DEFAULT_APPROVAL_TIMEOUT_MS, MAX_CARD_DETAIL } from './approvals.js';
 import { bashApproval, mcpApproval, taintSource } from './policy.js';
 import { neverAllow, ruleFor, setRule } from './rules.js';
 import { homedir } from 'node:os';
 import { agentUser } from './privsep.js';
 import { join, resolve, isAbsolute } from 'node:path';
+import { readdirSync } from 'node:fs';
 
 // Normalize command for pattern matching. Quotes and backslashes are removed
 // (to defeat `b"a"sh`), and newlines are folded to spaces (to defeat
@@ -26,14 +26,14 @@ function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-// The agent's cwd is normally groups/<folder>, so relative paths are resolved
+// The agent's cwd is the workspace, so relative paths are resolved
 // there. Absolute paths (and traversal such as ../../src) still need to be
 // checked against the installation tree.
 const SELF_PROTECTED_PATHS = [
   // The install tree is code the orchestrator runs (node_modules on start,
-  // tests, .git and .npmrc during /update). The agent writes only in groups/,
+  // tests, .git and .npmrc during /update). The agent writes only in workspace/,
   // data/ and its own home under the privilege split; those have own rules.
-  new RegExp(`^${ESCAPED_ROOT}(?:/(?!(?:groups|data|agent-home)(?:/|$)).*)?$`),
+  new RegExp(`^${ESCAPED_ROOT}(?:/(?!(?:workspace|data|agent-home)(?:/|$)).*)?$`),
   new RegExp(`^${escapeRegExp(HELPER_DIR)}(?:/|$)`),
 ];
 
@@ -107,10 +107,114 @@ function bashCdTargets(cmd: string, baseDir: string): string[] {
   return targets;
 }
 
+// Shell globs and braces: bash expands `/op?/cakeagent/.en{a..z}` to a path
+// the literal checks never see, so the existing paths a pattern can reach are
+// listed (a superset of bash: dotfiles always match) and checked too.
+class GlobTooBroad extends Error {}
+const GLOB_CHAR = /[*?[{]/;
+const SEGMENT_GLOB_CHAR = /[*?[]/;   // braces are expanded before segments are matched
+const MAX_GLOB_ENTRIES = 20_000;
+const MAX_BRACE_WORDS = 256;
+
+function expandBraces(word: string, out: string[]): void {
+  for (let open = word.indexOf('{'); open >= 0; open = word.indexOf('{', open + 1)) {
+    let depth = 0, close = -1;
+    const commas: number[] = [];
+    for (let i = open; i < word.length; i++) {
+      if (word[i] === '{') depth++;
+      else if (word[i] === '}' && --depth === 0) { close = i; break; }
+      else if (word[i] === ',' && depth === 1) commas.push(i);
+    }
+    if (close < 0) break;
+    const body = word.slice(open + 1, close);
+    let alts: string[] | null = null;
+    if (commas.length) {
+      alts = [];
+      let from = open + 1;
+      for (const c of [...commas, close]) { alts.push(word.slice(from, c)); from = c + 1; }
+    } else {
+      const range = body.match(/^(-?\d+|[a-zA-Z])\.\.(-?\d+|[a-zA-Z])(?:\.\.-?\d+)?$/);
+      if (range) {
+        const numeric = /\d/.test(range[1]!);
+        const a = numeric ? Number(range[1]) : range[1]!.charCodeAt(0);
+        const b = numeric ? Number(range[2]) : range[2]!.charCodeAt(0);
+        if (Math.abs(b - a) >= MAX_BRACE_WORDS) throw new GlobTooBroad();
+        alts = [];
+        for (let i = a; a <= b ? i <= b : i >= b; i += a <= b ? 1 : -1) alts.push(numeric ? String(i) : String.fromCharCode(i));
+      }
+    }
+    if (!alts) continue;
+    for (const alt of alts) expandBraces(word.slice(0, open) + alt + word.slice(close + 1), out);
+    return;
+  }
+  if (out.length >= MAX_BRACE_WORDS) throw new GlobTooBroad();
+  out.push(word);
+}
+
+function segmentRegExp(segment: string): RegExp {
+  let re = '';
+  for (let i = 0; i < segment.length; i++) {
+    const ch = segment[i]!;
+    if (ch === '*') re += '.*';
+    else if (ch === '?') re += '.';
+    else if (ch === '[') {
+      const close = segment.indexOf(']', i + 2);
+      if (close < 0) { re += '\\['; continue; }
+      let cls = segment.slice(i + 1, close);
+      const negate = cls[0] === '!' || cls[0] === '^';
+      if (negate) cls = cls.slice(1);
+      re += `[${negate ? '^' : ''}${cls.replace(/[\\\]^]/g, '\\$&')}]`;
+      i = close;
+    } else re += escapeRegExp(ch);
+  }
+  return new RegExp(`^${re}$`, 's');
+}
+
+/** The existing paths an absolute glob pattern can name; throws GlobTooBroad. */
+function expandGlob(pattern: string, budget: { left: number }): string[] {
+  let current = ['/'];
+  for (const segment of pattern.split('/').filter(Boolean)) {
+    const next: string[] = [];
+    if (!SEGMENT_GLOB_CHAR.test(segment)) {
+      for (const dir of current) next.push(join(dir, segment));
+    } else {
+      const re = segmentRegExp(segment);
+      for (const dir of current) {
+        let names: string[];
+        try { names = readdirSync(dir); } catch { continue; }
+        budget.left -= names.length;
+        if (budget.left < 0) throw new GlobTooBroad();
+        for (const name of names) if (re.test(name)) next.push(join(dir, name));
+      }
+    }
+    current = next;
+  }
+  return current;
+}
+
+/** Path candidates of a token, its glob and brace expansions included. */
+function pathCandidates(token: string, baseDir: string, extraDirs: string[] = []): string[] {
+  const literal = tokenCandidates(token, baseDir, extraDirs);
+  if (!GLOB_CHAR.test(token)) return literal;
+  const candidates = [...literal];
+  const budget = { left: MAX_GLOB_ENTRIES };
+  // tokenCandidates lists [absolute, canonical] pairs: expand each absolute form.
+  for (let i = 0; i < literal.length; i += 2) {
+    const words: string[] = [];
+    expandBraces(literal[i]!, words);
+    for (const word of words) {
+      for (const match of expandGlob(word, budget)) candidates.push(match, canonicalPath(match));
+    }
+  }
+  return candidates;
+}
+
 const TRUSTED_HELPER = join(HELPER_DIR, 'setup.sh');
 const TRUSTED_HELPER_RE = new RegExp(
   `(?:^|[|;&]\\s*)\\s*sudo\\s+(?:-n\\s+)?bash\\s+(${escapeRegExp(TRUSTED_HELPER)})\\s+` +
-  `(?:install-config|remove-config|certbot|harden-sshd)(?:\\s|$)`,
+  // Every subcommand sudoers grants the agent (setup.sh write_sudoers) but run-job.
+  `(?:install-config|remove-config|certbot|harden-sshd|systemctl|apt|apt-get|nft|iptables|ip6tables|ufw|` +
+  `firewall-cmd|fail2ban-client|netfilter-persistent)(?:\\s|$)`,
 );
 
 function trustedHelperPath(cmd: string): string | null {
@@ -122,7 +226,7 @@ function isSamePathToken(token: string, expected: string, baseDir: string): bool
 }
 
 /** Find a path under this installation's protected source tree in a Bash command. */
-export function findBashSelfWrite(cmd: string, baseDir = join(PROJECT_ROOT, 'groups', 'main')): RegExp | null {
+export function findBashSelfWrite(cmd: string, baseDir = join(PROJECT_ROOT, 'workspace')): RegExp | null {
   const normalized = normalizeCommand(cmd);
   const helper = trustedHelperPath(normalized);
   let skippedHelper = false;
@@ -133,10 +237,13 @@ export function findBashSelfWrite(cmd: string, baseDir = join(PROJECT_ROOT, 'gro
       continue;
     }
     // A shell glob can expand into protected children even though the literal
-    // path (`/opt/cakeagent/*`) is not itself in the deny list.
-    const globAt = token.search(/[*?[]/);
-    const tokenToCheck = globAt >= 0 ? token.slice(0, globAt) : token;
-    const candidates = tokenCandidates(tokenToCheck, baseDir, cdTargets);
+    // path (`/opt/cakeagent/*`) is not itself in the deny list; one that matches
+    // nothing yet (a new file) is caught by its literal prefix.
+    const globAt = token.search(GLOB_CHAR);
+    const candidates = globAt < 0 ? tokenCandidates(token, baseDir, cdTargets) : [
+      ...tokenCandidates(token.slice(0, globAt), baseDir, cdTargets),
+      ...pathCandidates(token, baseDir, cdTargets),
+    ];
     const hit = SELF_PROTECTED_PATHS.find(p => candidates.some(c => p.test(c)));
     if (hit) return hit;
   }
@@ -144,39 +251,16 @@ export function findBashSelfWrite(cmd: string, baseDir = join(PROJECT_ROOT, 'gro
 }
 
 function commandWrites(cmd: string): boolean {
-  return /(>>?|\bsed\s+-i\b|\b(tee|cp|mv|rm|rmdir|mkdir|touch|chmod|chown|ln|truncate|install|dd|patch|rsync|unlink)\b|\bgit\s+(?:apply|checkout|restore|clean|reset|stash|switch)\b|\b(?:curl|wget)\b.*(?:\s-[A-Za-z]*[oO]\b|--output(?:=|\s)))/.test(cmd);
+  return /(>>?|\bsed\s+-i\b|\b(tee|cp|mv|rm|rmdir|mkdir|touch|chmod|chown|ln|truncate|install|dd|patch|rsync|unlink)\b|\bgit\s+(?:apply|checkout|restore|clean|reset|stash|switch)\b|\buniq\b|\bsort\b.*(?:\s-[A-Za-z]*o|--output)|\bfind\b.*\s-(?:fls|fprint0?|fprintf|delete)\b|\b(?:curl|wget)\b.*(?:\s-[A-Za-z]*[oO]\b|--output(?:=|\s)))/.test(cmd);
 }
 
-/** True when a path resolves into a different group's private folder. */
-function escapesGroup(filePath: string, baseDir: string, groupsDir: string): boolean {
-  if (!filePath) return false;
-  const absolute = isAbsolute(filePath) ? resolve(filePath) : resolve(baseDir, filePath);
-  const real = canonicalPath(absolute);
-  const groupsRoot = canonicalPath(resolve(groupsDir));
-  return isPathInside(groupsRoot, real) && !isPathInside(canonicalPath(resolve(baseDir)), real);
-}
-
-function searchRootAllowed(searchPath: string, baseDir: string, dataDir: string, groupFolder = 'main'): boolean {
+function searchRootAllowed(searchPath: string, baseDir: string, dataDir: string): boolean {
   const absolute = isAbsolute(searchPath) ? resolve(searchPath) : resolve(baseDir, searchPath || '.');
   const real = canonicalPath(absolute);
-  const base = canonicalPath(resolve(baseDir));
   const data = canonicalPath(resolve(dataDir));
-  const downloads = groupFolder === 'main'
-    ? join(data, 'downloads')
-    : join(data, 'downloads', groupFolder);
-  return isPathInside(base, real) ||
-    isPathInside(downloads, real) ||
+  return isPathInside(canonicalPath(resolve(baseDir)), real) ||
+    isPathInside(join(data, 'downloads'), real) ||
     isPathInside(join(data, 'tmp'), real);
-}
-
-function bashGroupEscape(cmd: string, baseDir: string, groupsDir: string): boolean {
-  const cdTargets = bashCdTargets(cmd, baseDir);
-  for (const token of bashTokens(cmd)) {
-    for (const candidate of tokenCandidates(token, baseDir, cdTargets)) {
-      if (escapesGroup(candidate, baseDir, groupsDir)) return true;
-    }
-  }
-  return false;
 }
 
 // Bash can bypass Write/Edit/Read hooks, so apply the same path policy to every
@@ -202,7 +286,7 @@ function findBashPathAccess(cmd: string, baseDir: string, dataDir: string): RegE
       skippedHelper = true;
       continue;
     }
-    const candidates = tokenCandidates(token, baseDir, cdTargets);
+    const candidates = pathCandidates(token, baseDir, cdTargets);
     const hit = patterns.find(p => candidates.some(c => p.test(c)));
     if (hit) return hit;
   }
@@ -215,26 +299,29 @@ const MAX_BASH_COMMAND = 20_000;
 /** Returns the first deny rule matching `cmd`, or null. */
 export function findBashDeny(
   cmd: string,
-  baseDir = join(PROJECT_ROOT, 'groups', 'main'),
+  baseDir = join(PROJECT_ROOT, 'workspace'),
   dataDir = DEFAULT_DATA_DIR,
-  groupsDir = join(PROJECT_ROOT, 'groups'),
 ): RegExp | null {
   if (cmd.length > MAX_BASH_COMMAND) return /too-long/;
   const normalized = normalizeCommand(cmd);
-  return BASH_DENY.find(p => p.test(normalized)) ??
-    findBashSelfWrite(normalized, baseDir) ??
-    findBashPathAccess(normalized, baseDir, dataDir) ??
-    (bashGroupEscape(normalized, baseDir, groupsDir) ? /group-isolation/ : null);
+  try {
+    return BASH_DENY.find(p => p.test(normalized)) ??
+      findBashSelfWrite(normalized, baseDir) ??
+      findBashPathAccess(normalized, baseDir, dataDir);
+  } catch (err) {
+    if (err instanceof GlobTooBroad) return /glob-too-broad/;
+    throw err;
+  }
 }
 
 /** Test helper: returns the first sensitive-path pattern matching `p`, or null. */
-export function findSensitivePath(p: string, dataDir = DEFAULT_DATA_DIR, groupFolder = 'main'): RegExp | null {
-  return sensitivePaths(dataDir, groupFolder).find(r => r.test(p)) ?? null;
+export function findSensitivePath(p: string, dataDir = DEFAULT_DATA_DIR): RegExp | null {
+  return sensitivePaths(dataDir).find(r => r.test(p)) ?? null;
 }
 
 /** Test helper: returns the first protected-path pattern matching `p`, or null. */
-export function findProtectedPath(p: string, dataDir = DEFAULT_DATA_DIR, groupFolder = 'main'): RegExp | null {
-  return protectedPaths(dataDir, groupFolder).find(r => r.test(p)) ?? null;
+export function findProtectedPath(p: string, dataDir = DEFAULT_DATA_DIR): RegExp | null {
+  return protectedPaths(dataDir).find(r => r.test(p)) ?? null;
 }
 
 /** Reject glob patterns that can escape their search root. */
@@ -245,7 +332,7 @@ export function isUnsafeGlob(pattern: string): boolean {
   return p.split(/[\\/]/).some(part => part.includes('..')) || p.includes('~') || p.includes('$');
 }
 
-/** Test helper: does a Grep/Glob pattern target a sensitive filename? */
+/** Does a Grep/Glob pattern target a sensitive filename? */
 export function isSensitiveGlob(pattern: string): boolean {
   const normalized = pattern.replace(/\\/g, '/').toLowerCase();
   return [
@@ -335,6 +422,12 @@ const BASH_DENY = [
 
   // System administration — allow service management, protect critical services
   /\bsystemctl\b.*\bcakeagent\b/,
+  // The browser container runs as this user (without the privilege split):
+  // only the browse tool drives it, so the agent never reads a filled password.
+  // Addressing it by id still works; after outside content every podman
+  // command asks the owner anyway, and the privilege split closes it fully.
+  /\bpodman\b.*\bcakeagent-browser\b/,
+  /\bpodman\s+(?:container\s+)?(?:exec|attach|cp|export|commit|mount|top|logs)\b.*\s(?:-l|--latest)\b/,
   // Root jobs (update/browser/privsep) start only via the server_job tool,
   // which asks the owner first.
   /\brun-job\b/,
@@ -388,7 +481,7 @@ const BASH_DENY = [
   // any mention, a pid from a variable or glob, or `ps e`.
   /\benviron\b/i,
   /(?:^|\s)(?=\S*\/proc\/)[^\s*?[{]*[*?[{]/,  // a /proc path with a glob (one scan per word)
-  // Persistent git config reaches the install repo (groups/ is inside it) or
+  // Persistent git config reaches the install repo (workspace/ is inside it) or
   // ~/.gitconfig: core.hooksPath / core.fsmonitor would run code during /update.
   /\bgit\b(?:\s+-[cC]\s+\S+)*\s+config\b(?!\s+(?:--get(?:-all|-regexp)?|--list|-l)\b)/,
   /\/proc\/[^\s/]*[$*?[{`(]/,
@@ -422,40 +515,32 @@ const SENSITIVE_BASE_PATHS = [
   /(^|\/)\.docker\/config\.json$/,
   /(^|\/)\.git-credentials$/,
   /(^|\/)\.netrc$/,
-  /(^|\/)conversations(\/|$)/i,
   /\/etc\/credstore(\.encrypted)?(\/|$)/,
   /(^|\/)rclone\.conf$/,
 ];
 
-function sensitivePaths(dataDir: string, groupFolder = 'main'): RegExp[] {
+function sensitivePaths(dataDir: string): RegExp[] {
   const data = escapeRegExp(canonicalPath(resolve(dataDir)));
-  const patterns = [
+  return [
     ...SENSITIVE_BASE_PATHS,
     new RegExp(`^${data}/settings\\.json$`),
     new RegExp(`^${data}/store\\.db(?:-wal|-shm)?$`),
     new RegExp(`^${data}/skills(?:/|$)`),
     // Bash can recurse over a directory and bypass exact-file patterns. Deny
     // the data root (except downloads/tmp) so `grep -r data` cannot read the
-    // settings, database, memory, or archived conversations.
+    // settings, database or memory.
     new RegExp(`^${data}(?:/(?!downloads(?:/|$)|tmp(?:/|$)).*)?$`),
     /^\/etc$/,
   ];
-  if (groupFolder !== 'main' && /^[a-zA-Z0-9_-]{1,50}$/.test(groupFolder)) {
-    // Incoming files are partitioned by group. A group may read its own
-    // downloads (and the shared tmp staging area), never another group's.
-    const downloads = escapeRegExp(join(data, 'downloads'));
-    patterns.push(new RegExp(`^${downloads}(?:/(?!${escapeRegExp(groupFolder)}(?:/|$)).*)?$`));
-  }
-  return patterns;
 }
 
 // Write/Edit is blocked for these paths. Install-tree protection is anchored
-// to this project root so an unrelated user project at groups/x/src remains
+// to this project root so a user project inside the workspace remains
 // editable — only CakeAgent's own source is off-limits.
-function protectedPaths(dataDir: string, groupFolder = 'main'): RegExp[] {
+function protectedPaths(dataDir: string): RegExp[] {
   const data = escapeRegExp(canonicalPath(resolve(dataDir)));
   return [
-    ...sensitivePaths(dataDir, groupFolder),
+    ...sensitivePaths(dataDir),
     ...SELF_PROTECTED_PATHS,
     /(^|\/)CLAUDE\.md$/i,
     /(^|\/)\.claude(\/|$)/,
@@ -489,7 +574,7 @@ function protectedPaths(dataDir: string, groupFolder = 'main'): RegExp[] {
 }
 
 // Resolve a user-supplied path through symlinks and compare to the protected
-// list. Relative paths are resolved against the agent's group folder, not the
+// list. Relative paths are resolved against the agent's workspace, not the
 // bot installer's process.cwd().
 function resolvedPathBlocked(filePath: string, patterns: RegExp[], baseDir: string): RegExp | null {
   if (!filePath) return null;
@@ -527,11 +612,38 @@ function allow() {
 
 const APPROVAL_HOOK_TIMEOUT_S = Math.ceil(DEFAULT_APPROVAL_TIMEOUT_MS / 1000) + 60;
 
-export function createHooks(state: RunState, groupsDir = './groups', dataDir = DEFAULT_DATA_DIR) {
-  const groupFolder = /^[a-zA-Z0-9_-]{1,50}$/.test(state.currentGroupFolder ?? '') ? state.currentGroupFolder! : 'main';
-  const baseDir = join(resolve(groupsDir), groupFolder);
-  const sensitive = sensitivePaths(dataDir, groupFolder);
-  const protectedFiles = protectedPaths(dataDir, groupFolder);
+/**
+ * data/downloads and data/tmp hold files from outside: mail attachments,
+ * drive downloads, forwarded documents, transcripts. Reading one taints the run.
+ */
+export function readsOutsideFile(
+  toolName: string,
+  input: { file_path?: string; path?: string; command?: string },
+  dataDir: string,
+  baseDir: string,
+): boolean {
+  const data = canonicalPath(resolve(dataDir));
+  const outside = (p: string) => isPathInside(join(data, 'downloads'), p) || isPathInside(join(data, 'tmp'), p);
+  if (toolName === 'Read' || toolName === 'Grep' || toolName === 'Glob') {
+    const p = input.file_path ?? input.path;
+    return !!p && outside(canonicalPath(resolve(baseDir, p)));
+  }
+  if (toolName === 'Bash') {
+    const cmd = normalizeCommand(input.command ?? '');
+    const cdTargets = bashCdTargets(cmd, baseDir);
+    try {
+      return bashTokens(cmd).some(t => pathCandidates(t, baseDir, cdTargets).some(outside));
+    } catch {
+      return true;  // a glob too broad to list: assume it reached them
+    }
+  }
+  return false;
+}
+
+export function createHooks(state: RunState, workspaceDir = './workspace', dataDir = DEFAULT_DATA_DIR) {
+  const baseDir = resolve(workspaceDir);
+  const sensitive = sensitivePaths(dataDir);
+  const protectedFiles = protectedPaths(dataDir);
 
   return {
     PreToolUse: [
@@ -561,24 +673,21 @@ export function createHooks(state: RunState, groupsDir = './groups', dataDir = D
         hooks: [async (input: HookInput) => {
           const ti = 'tool_input' in input ? input.tool_input as { command?: string } : null;
           const command: string = ti?.command ?? '';
-          // Group chats are conversation scopes, not administrative shells.
-          // A static command filter cannot contain `sudo` invoked from a
-          // script/interpreter (awk, sed, a downloaded CLI, etc.), so groups
-          // get no Bash tool at all. The SDK allowlist enforces the same rule.
-          if (state.currentGroupFolder !== 'main') {
-            logAudit('bash_denied', `bash disabled in group: ${command.slice(0, 300)}`);
-            return deny('Bash is only available in the main chat');
-          }
           if (command.length > MAX_BASH_COMMAND) {
             logAudit('bash_denied', `too long (${command.length}): ${command.slice(0, 200)}`);
             return deny('Command too long: write the script to a file with Write, then run that file');
           }
-          const denied = findBashDeny(command, baseDir, dataDir, groupsDir);
+          const denied = findBashDeny(command, baseDir, dataDir);
           if (denied) {
             logAudit('bash_denied', command.slice(0, 500));
-            return deny('Command matches a blocked pattern');
+            return deny(denied.source === 'glob-too-broad'
+              ? 'A wildcard in this command matches too many files: name the folder or files more narrowly'
+              : 'Command matches a blocked pattern');
           }
           const ask = bashApproval(command, state);
+          if (ask && command.length > MAX_CARD_DETAIL) {
+            return deny('Too long to show on an approval card: write it to a script file with Write, then run that file');
+          }
           if (ask) {
             const decision = await requestApproval(ask, state);
             if (decision !== 'approved') {
@@ -612,8 +721,8 @@ export function createHooks(state: RunState, groupsDir = './groups', dataDir = D
           if (!ask) return {};
           const target = `${server}:${tname}`;
           const decision = await requestApproval(ask, state, DEFAULT_APPROVAL_TIMEOUT_MS, {
-            always: neverAllow(tname) ? undefined : () => { setRule(target, 'allow'); },
-            never: () => { setRule(target, 'block'); },
+            always: neverAllow(tname) ? undefined : () => setRule(target, 'allow'),
+            never: () => setRule(target, 'block'),
           });
           if (decision !== 'approved') {
             return deny(decision === 'timeout'
@@ -627,10 +736,9 @@ export function createHooks(state: RunState, groupsDir = './groups', dataDir = D
         matcher: '^Read$',
         hooks: [async (input: HookInput) => {
           const filePath: string = ('tool_input' in input ? (input.tool_input as { file_path?: string })?.file_path : '') ?? '';
-          if (resolvedPathBlocked(filePath, sensitive, baseDir) ||
-              escapesGroup(filePath, baseDir, groupsDir)) {
+          if (resolvedPathBlocked(filePath, sensitive, baseDir)) {
             logAudit('read_denied', filePath);
-            return deny('Sensitive file or another group\'s folder — access blocked');
+            return deny('Sensitive file — access blocked');
           }
           return allow();
         }],
@@ -642,11 +750,10 @@ export function createHooks(state: RunState, groupsDir = './groups', dataDir = D
           const searchPath = ti?.path ?? '';
           const glob = ti?.glob ?? ti?.pattern ?? '';
           if (resolvedPathBlocked(searchPath, sensitive, baseDir) ||
-              escapesGroup(searchPath, baseDir, groupsDir) ||
-              !searchRootAllowed(searchPath, baseDir, dataDir, groupFolder) ||
+              !searchRootAllowed(searchPath, baseDir, dataDir) ||
               isSensitiveGlob(glob) || isUnsafeGlob(glob)) {
             logAudit('grep_denied', `${searchPath} ${glob}`.trim());
-            return deny('Search root is restricted to this group and its download/tmp folders');
+            return deny('Search root is restricted to the workspace and the download/tmp folders');
           }
           return allow();
         }],
@@ -658,11 +765,10 @@ export function createHooks(state: RunState, groupsDir = './groups', dataDir = D
           const searchPath = ti?.path ?? '';
           const glob = ti?.pattern ?? '';
           if (resolvedPathBlocked(searchPath, sensitive, baseDir) ||
-              escapesGroup(searchPath, baseDir, groupsDir) ||
-              !searchRootAllowed(searchPath, baseDir, dataDir, groupFolder) ||
+              !searchRootAllowed(searchPath, baseDir, dataDir) ||
               isSensitiveGlob(glob) || isUnsafeGlob(glob)) {
             logAudit('glob_denied', `${searchPath} ${glob}`.trim());
-            return deny('Search root is restricted to this group and its download/tmp folders');
+            return deny('Search root is restricted to the workspace and the download/tmp folders');
           }
           return allow();
         }],
@@ -687,10 +793,9 @@ export function createHooks(state: RunState, groupsDir = './groups', dataDir = D
             ? input.tool_input as { file_path?: string; notebook_path?: string }
             : null;
           const filePath: string = ti?.file_path ?? ti?.notebook_path ?? '';
-          if (resolvedPathBlocked(filePath, protectedFiles, baseDir) ||
-              escapesGroup(filePath, baseDir, groupsDir)) {
+          if (resolvedPathBlocked(filePath, protectedFiles, baseDir)) {
             logAudit('file_denied', filePath);
-            return deny('Protected file or another group\'s folder — access blocked');
+            return deny('Protected file — access blocked');
           }
           return allow();
         }],
@@ -701,9 +806,11 @@ export function createHooks(state: RunState, groupsDir = './groups', dataDir = D
         // Taint rule: remember that this run has read outside content.
         matcher: '.*',
         hooks: [async (input: HookInput) => {
+          if (state.tainted) return {};   // first source wins; skip the path checks
           const toolName = 'tool_name' in input ? String(input.tool_name) : '';
-          const source = taintSource(toolName);
-          if (source && !state.tainted) {
+          const ti = ('tool_input' in input ? input.tool_input : {}) as { file_path?: string; path?: string; command?: string };
+          const source = taintSource(toolName) ?? (readsOutsideFile(toolName, ti, dataDir, baseDir) ? 'a downloaded file' : null);
+          if (source) {
             state.tainted = source;
             logAudit('run_tainted', `${toolName} (${source})`);
           }
@@ -723,39 +830,12 @@ export function createHooks(state: RunState, groupsDir = './groups', dataDir = D
     ],
     PreCompact: [
       {
+        // Context is about to be compacted: extract memory from the recent
+        // messages after this run, before details are lost from the session.
         matcher: '.*',
-        hooks: [async (input: HookInput) => {
-          try {
-            const sessionId = input.session_id ?? 'unknown';
-            const rawGroup = state.currentGroupFolder ?? 'main';
-            const groupFolder = /^[a-zA-Z0-9_-]{1,50}$/.test(rawGroup) ? rawGroup : 'main';
-            const chatId = state.currentChatId ?? '';
-            const archiveDir = join(resolve(groupsDir), groupFolder, 'conversations');
-            mkdirSync(archiveDir, { recursive: true });
-            const date = new Date().toISOString().slice(0, 10);
-            const safeSession = sessionId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 32) || 'unknown';
-            const filename = `${date}-${safeSession}-${Date.now()}.md`;
-            const archivePath = join(archiveDir, filename);
-
-            // Dump actual recent transcript from SQLite so the archive is searchable,
-            // not a placeholder. Bounded at 500 messages to avoid runaway files.
-            let body = '';
-            if (chatId) {
-              const recent = getMessagesSince(chatId, 0, 500, true);
-              body = [...recent].reverse().map(m => {
-                const iso = new Date(m.timestamp).toISOString();
-                return `### ${iso} — ${m.sender_name}\n${(m.content ?? '').slice(0, 4000)}`;
-              }).join('\n\n');
-            }
-            const header = `# Conversation archived ${new Date().toISOString()}\nSession: ${sessionId}\nGroup: ${groupFolder}\nChat: ${chatId || '(unknown)'}\n\n`;
-            writeNewFile(archivePath, header + (body || '_(no transcript available — chat unknown)_\n'));
-
-            // Signal this run to extract memory from the messages about to be lost.
-            state.pendingMemoryExtraction = { groupFolder, chatId };
-            logAudit('precompact', `Archived session ${sessionId} (${body.length} chars)`);
-          } catch (err) {
-            logAudit('precompact_error', (err as Error).message.slice(0, 200));
-          }
+        hooks: [async () => {
+          state.pendingMemoryExtraction = true;
+          logAudit('precompact', 'memory extraction queued');
           return {};
         }],
       },

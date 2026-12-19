@@ -151,6 +151,9 @@ export function rewriteTopic(dataDir: string, topicRaw: string, content: string,
     return { ok: true, message: `Forgot topic "${topic}".` };
   }
   const old = readTopic(dataDir, topic);
+  if (!old && listTopics(dataDir).length >= MAX_TOPICS) {
+    return { ok: false, message: `There are already ${MAX_TOPICS} topics. Merge some first.` };
+  }
   const parsed = parse(clean);
   const s = summary?.trim() || parsed.summary || (old ? parse(old).summary : '');
   if (!s) return { ok: false, message: 'Give a one-line summary for this topic.' };

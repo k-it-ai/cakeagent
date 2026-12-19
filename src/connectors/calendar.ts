@@ -20,27 +20,25 @@ export function calendarConfigured(env = process.env): boolean {
   return !!(configValue('CALDAV_URL', env) && configValue('CALDAV_USERNAME', env) && configValue('CALDAV_PASSWORD', env));
 }
 
+async function login(serverUrl: string, username: string, password: string): Promise<DAVClient> {
+  const c = new DAVClient({ serverUrl, credentials: { username, password }, authMethod: 'Basic', defaultAccountType: 'caldav' });
+  await c.login();
+  return c;
+}
+
 /** Log in once to check URL and password (used by the chat setup). */
 export async function testCalendarLogin(url: string, username: string, password: string): Promise<number> {
-  const c = new DAVClient({ serverUrl: url, credentials: { username, password }, authMethod: 'Basic', defaultAccountType: 'caldav' });
-  await c.login();
-  return (await c.fetchCalendars()).filter(isEventCalendar).length;
+  return (await (await login(url, username, password)).fetchCalendars()).filter(isEventCalendar).length;
 }
+
+let cached: { client: DAVClient; at: number } | null = null;
 
 /** Drop the cached client after the settings change. */
 export function resetCalendarClient(): void { cached = null; }
 
-let cached: { client: DAVClient; at: number } | null = null;
-
 async function client(): Promise<DAVClient> {
   if (cached && Date.now() - cached.at < 30 * 60_000) return cached.client;
-  const c = new DAVClient({
-    serverUrl: configValue('CALDAV_URL') ?? '',
-    credentials: { username: configValue('CALDAV_USERNAME') ?? '', password: configValue('CALDAV_PASSWORD') ?? '' },
-    authMethod: 'Basic',
-    defaultAccountType: 'caldav',
-  });
-  await c.login();
+  const c = await login(configValue('CALDAV_URL') ?? '', configValue('CALDAV_USERNAME') ?? '', configValue('CALDAV_PASSWORD') ?? '');
   cached = { client: c, at: Date.now() };
   return c;
 }
@@ -210,7 +208,7 @@ export function freeSlots(events: CalendarEvent[], o: { from: Date; to: Date; mi
 }
 
 /** Add a personal event (no attendees: CalDAV servers would email invitations). */
-export async function addEvent(e: { summary: string; start: Date; end: Date; allDay?: boolean; location?: string; notes?: string; calendar?: string; uid?: string }): Promise<string> {
+export async function addEvent(e: Omit<IcsEvent, 'invite'> & { calendar?: string }): Promise<string> {
   const c = await client();
   const cals = (await c.fetchCalendars()).filter(isEventCalendar);
   const cal = (e.calendar && cals.find(x => calName(x).toLowerCase() === e.calendar!.toLowerCase())) || cals[0];

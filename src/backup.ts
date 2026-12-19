@@ -1,7 +1,7 @@
 // Nightly encrypted backup with restic (repository usually on the rclone
 // remote). Runs in the orchestrator only: the agent never sees the password.
 //
-// What goes in: data/ (minus caches and the live database files) and groups/,
+// What goes in: data/ (minus caches and the live database files) and workspace/,
 // plus a consistent SQLite snapshot and the vault key, so a restore on a new
 // machine brings back saved addresses too.
 
@@ -82,8 +82,7 @@ export function releaseBackupLock(): void { running = false; }
 
 export async function runBackup(rootDir: string, dataDir: string): Promise<BackupStatus> {
   if (!backupConfigured()) return { at: new Date().toISOString(), ok: false, error: 'Backup is not set up yet. Ask me in the chat to set it up.' };
-  if (running) return { at: new Date().toISOString(), ok: false, error: 'A backup is already running.' };
-  running = true;
+  if (!claimBackupLock()) return { at: new Date().toISOString(), ok: false, error: 'A backup is already running.' };
   const started = Date.now();
   const staging = join(dataDir, 'backup');
   let status: BackupStatus;
@@ -105,11 +104,11 @@ export async function runBackup(rootDir: string, dataDir: string): Promise<Backu
       log.info({ context: 'backup' }, 'Initialized backup repository');
     }
 
-    const groupsDir = join(rootDir, 'groups');
+    const workspaceDir = join(rootDir, 'workspace');
     const args = ['backup', '--json', '--tag', 'cakeagent'];
     for (const ex of backupExcludes(rootDir, dataDir)) args.push('--exclude', ex);
     args.push('--', relative(rootDir, dataDir) || '.');
-    if (existsSync(groupsDir)) args.push('groups');
+    if (existsSync(workspaceDir)) args.push('workspace');
     const out = await restic(dataDir, rootDir, args);
     const summary = out.split('\n').reverse().find(l => l.includes('"message_type":"summary"'));
     const snapshot = summary ? (JSON.parse(summary) as { snapshot_id?: string }).snapshot_id?.slice(0, 8) : undefined;
@@ -129,7 +128,7 @@ export async function runBackup(rootDir: string, dataDir: string): Promise<Backu
     // The staged copies are in the snapshot now; do not leave a second
     // plaintext copy of the key lying around.
     rmSync(join(staging, 'vault.key'), { force: true });
-    running = false;
+    releaseBackupLock();
   }
   setKv(LAST_KEY, JSON.stringify(status));
   return status;

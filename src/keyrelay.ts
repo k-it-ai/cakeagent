@@ -65,7 +65,14 @@ function handle(req: IncomingMessage, res: ServerResponse): void {
   const out = (base.protocol === 'https:' ? httpsRequest : httpRequest)({
     host: base.hostname, port: base.port || undefined, method: req.method, headers,
     path: base.pathname.replace(/\/+$/, '') + (req.url!.startsWith('/') ? '' : '/') + req.url,
-  }, answer => { res.writeHead(answer.statusCode ?? 502, answer.headers); answer.pipe(res); });
+  }, answer => {
+    res.writeHead(answer.statusCode ?? 502, answer.headers);
+    // A provider answer cut off midway must end Claude Code's request too,
+    // or it waits for the rest of the stream until the run's deadline.
+    answer.on('aborted', () => res.destroy());
+    answer.on('error', () => res.destroy());
+    answer.pipe(res);
+  });
   out.on('error', err => {
     log.warn({ context: 'keyrelay', err: err.message }, 'Relay request failed');
     if (res.headersSent) { res.destroy(); return; }
@@ -98,7 +105,8 @@ export async function leaseRelay(env: NodeJS.ProcessEnv = process.env): Promise<
   const up = relayUpstream(env);
   if (!up) return null;
   upstream = up;
-  listening ??= start();
+  // A failed start is not kept: the next run tries again.
+  listening ??= start().catch(err => { listening = null; server = null; throw err; });
   const port = await listening;
   const token = up.tokenPrefix + randomBytes(24).toString('base64url');
   tokens.add(token);

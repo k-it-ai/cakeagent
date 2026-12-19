@@ -196,10 +196,8 @@ async function settle(dataDir: string, q: RcloneQuestion | null): Promise<Rclone
   return q;
 }
 
-const clean = rcloneError;
-
 async function finishIfDone(dataDir: string, q: RcloneQuestion | null, provider: string, stderr = ''): Promise<string> {
-  if (!q) return `rclone did not finish: ${clean(stderr) || 'no answer'}. Start again.`;
+  if (!q) return `rclone did not finish: ${rcloneError(stderr) || 'no answer'}. Start again.`;
   if (q.Error) return `rclone: ${q.Error.slice(0, 300)}`;
   if (q.Option) {
     lastQuestion = { state: q.State, name: q.Option.Name };
@@ -250,7 +248,6 @@ export function driveSetupTools(state: RunState, dataDir: string): Array<SdkMcpT
         value: z.string().regex(/^[^\x00-\x1f]*$/).max(200).optional().describe('Answer to rclone\'s question (action "answer")'),
       },
       async (a) => {
-        if (state.currentGroupFolder !== 'main') return text('Only available in the main chat.');
         mkdirSync(join(dataDir, 'rclone'), { recursive: true, mode: 0o700 });
         try {
           switch (a.action) {
@@ -262,9 +259,12 @@ export function driveSetupTools(state: RunState, dataDir: string): Array<SdkMcpT
               const v = await run(dataDir, ['version']).then(r => r.stdout.split('\n')[0], () => '');
               if (!v) return text('rclone is not installed: run server_job "cloudtools" first (the owner confirms).');
               if (a.provider === 'iclouddrive' && !versionAtLeast(v, [1, 69])) return text(`iCloud needs rclone 1.69+ (installed: ${v}). Run server_job "cloudtools" first.`);
-              await run(dataDir, ['config', 'delete', REMOTE]).catch(() => {});
               starting = { provider: a.provider, service: a.service ?? 'drive' };
+              // The old connection goes only right before the new one is
+              // written: a refused or incomplete start keeps it working.
+              const dropOld = () => run(dataDir, ['config', 'delete', REMOTE]).catch(() => {});
               if ((OAUTH_PROVIDERS as readonly string[]).includes(a.provider)) {
+                await dropOld();
                 const link = await startOauth(dataDir, a.provider);
                 return text(`Send the owner this sign-in link for ${LABEL[a.provider]}:\n${link}\n` +
                   'Tell them: open it, allow access; the browser then shows an error page ("cannot connect") — that is expected. ' +
@@ -291,6 +291,7 @@ export function driveSetupTools(state: RunState, dataDir: string): Array<SdkMcpT
               if (ok !== 'approved') return text('Not approved. Nothing saved.');
               const obscured = (await run(dataDir, ['obscure', '-'], pass)).stdout.trim();
               fields.push([a.provider === 'iclouddrive' ? 'password' : 'pass', obscured]);
+              await dropOld();
               writeRemote(dataDir, remoteSection(REMOTE, fields));
               // Re-saving one plain setting runs the provider's login (iCloud: sign in, then Apple's code).
               const touch = a.provider === 'iclouddrive' ? `service=${a.service ?? 'drive'}` : `vendor=${a.vendor ?? 'other'}`;
@@ -307,7 +308,7 @@ export function driveSetupTools(state: RunState, dataDir: string): Array<SdkMcpT
               const p = pending;
               await loopbackGet(`/?${query}`);
               const out = await Promise.race([p.output, new Promise<{ stdout: string; stderr: string }>(r => setTimeout(() => r({ stdout: '', stderr: 'timed out' }), 60_000))]);
-              clearTimeout(p.timer); pending = null;
+              cancelPending(); // rclone has exited, or is stopped after the timeout
               return text(await finishIfDone(dataDir, await settle(dataDir, parseQuestion(out.stdout)), p.provider, out.stderr));
             }
             case 'answer': {

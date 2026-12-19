@@ -1,13 +1,13 @@
 import Database from 'better-sqlite3';
-import { readFileSync, writeFileSync, existsSync, mkdirSync, renameSync, unlinkSync, lstatSync, openSync, fstatSync, closeSync, constants } from 'node:fs';
+import { readFileSync, writeFileSync, existsSync, mkdirSync, renameSync, unlinkSync, openSync, fstatSync, closeSync, constants } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
-import type { IncomingMessage, RegisteredGroup, ScheduledTask, CakeSettings } from './types.js';
+import type { IncomingMessage, ScheduledTask, CakeSettings } from './types.js';
 import {
   CakeSettingsSchema, DEFAULT_SETTINGS, normalizeSettings, redactSecrets,
   MAX_SKILL_BYTES,
 } from './types.js';
-import { isPathInside, canonicalPath } from './security.js';
+import { isPathInside, canonicalPath, readFileNoFollow } from './security.js';
 import { log } from './logger.js';
 
 let db: Database.Database;
@@ -27,7 +27,6 @@ export function initDb(dir: string): void {
       sender_name TEXT,
       content TEXT,
       timestamp INTEGER NOT NULL,
-      is_group INTEGER DEFAULT 0,
       seq INTEGER
     );
     CREATE INDEX IF NOT EXISTS idx_msg_chat ON messages(chat_id, timestamp);
@@ -35,12 +34,11 @@ export function initDb(dir: string): void {
 
     CREATE TABLE IF NOT EXISTS schedules (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
-      group_folder TEXT NOT NULL,
       chat_id TEXT NOT NULL,
       task TEXT NOT NULL,
       schedule_type TEXT NOT NULL,
       schedule_value TEXT NOT NULL,
-      context_mode TEXT DEFAULT 'group',
+      context_mode TEXT DEFAULT 'chat',
       next_run TEXT,
       status TEXT DEFAULT 'active',
       last_run TEXT,
@@ -49,18 +47,6 @@ export function initDb(dir: string): void {
       recurring INTEGER DEFAULT 1,
       system INTEGER DEFAULT 0,
       system_key TEXT
-    );
-
-    CREATE TABLE IF NOT EXISTS groups (
-      chat_id TEXT PRIMARY KEY,
-      name TEXT NOT NULL,
-      folder TEXT NOT NULL UNIQUE,
-      trigger_word TEXT NOT NULL
-    );
-
-    CREATE TABLE IF NOT EXISTS sessions (
-      group_folder TEXT PRIMARY KEY,
-      session_id TEXT NOT NULL
     );
 
     CREATE TABLE IF NOT EXISTS rate_limits (
@@ -152,17 +138,17 @@ export function saveMessage(msg: IncomingMessage, content?: string): void {
   }
   const seq = Number(db.prepare(`INSERT INTO message_seq DEFAULT VALUES`).run().lastInsertRowid);
   db.prepare(
-    `INSERT INTO messages (id, chat_id, sender_id, sender_name, content, timestamp, is_group, seq)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-  ).run(msg.id, msg.chatId, msg.senderId, msg.senderName, content ?? msg.text ?? '', msg.timestamp, msg.isGroup ? 1 : 0, seq);
+    `INSERT INTO messages (id, chat_id, sender_id, sender_name, content, timestamp, seq)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`
+  ).run(msg.id, msg.chatId, msg.senderId, msg.senderName, content ?? msg.text ?? '', msg.timestamp, seq);
 }
 
 export function saveOutgoing(chatId: string, content: string, timestamp: number): void {
   const id = `out_${timestamp}_${Math.random().toString(36).slice(2, 8)}`;
   const seq = Number(db.prepare(`INSERT INTO message_seq DEFAULT VALUES`).run().lastInsertRowid);
   db.prepare(
-    `INSERT OR IGNORE INTO messages (id, chat_id, sender_id, sender_name, content, timestamp, is_group, seq)
-     VALUES (?, ?, 'assistant', 'assistant', ?, ?, 0, ?)`
+    `INSERT OR IGNORE INTO messages (id, chat_id, sender_id, sender_name, content, timestamp, seq)
+     VALUES (?, ?, 'assistant', 'assistant', ?, ?, ?)`
   ).run(id, chatId, content, timestamp, seq);
 }
 
@@ -258,70 +244,37 @@ export function searchMessages(
   ).all(...vals, limit) as Array<{ sender_name: string; content: string; timestamp: number; chat_id: string }>;
 }
 
-// --- Groups ---
-
-// Registering a chat is idempotent. Folder takeover is explicit: without
-// `allowFolderTakeover`, a different chat cannot claim an existing folder.
-// Startup passes the flag for the configured main chat; the agent-facing tool
-// does not, which prevents a prompt-injected `register_group` call from
-// hijacking another chat's folder (and therefore its files/context).
-export function registerGroup(
-  group: RegisteredGroup,
-  opts: { allowFolderTakeover?: boolean } = {},
-): void {
-  const byFolder = db.prepare(`SELECT chat_id FROM groups WHERE folder = ?`).get(group.folder) as
-    { chat_id: string } | undefined;
-
-  const apply = db.transaction(() => {
-    if (byFolder && byFolder.chat_id !== group.chatId) {
-      if (!opts.allowFolderTakeover) {
-        throw new Error(`Folder "${group.folder}" is already registered to another chat.`);
-      }
-      db.prepare(`DELETE FROM groups WHERE folder = ?`).run(group.folder);
-    }
-    db.prepare(
-      `INSERT INTO groups (chat_id, name, folder, trigger_word) VALUES (?, ?, ?, ?)
-       ON CONFLICT(chat_id) DO UPDATE SET
-         name = excluded.name, folder = excluded.folder, trigger_word = excluded.trigger_word`
-    ).run(group.chatId, group.name, group.folder, group.trigger);
-  });
-  apply();
-}
-
-export function getGroups(): RegisteredGroup[] {
-  return db.prepare(`SELECT chat_id as chatId, name, folder, trigger_word as trigger FROM groups`).all() as RegisteredGroup[];
-}
-
-export function getGroupByChatId(chatId: string): RegisteredGroup | undefined {
-  return db.prepare(`SELECT chat_id as chatId, name, folder, trigger_word as trigger FROM groups WHERE chat_id = ?`).get(chatId) as RegisteredGroup | undefined;
-}
-
 // --- Sessions ---
 
-export function getSession(groupFolder: string): string | null {
-  const row = db.prepare(`SELECT session_id FROM sessions WHERE group_folder = ?`).get(groupFolder) as { session_id: string } | undefined;
-  return row?.session_id ?? null;
+/** The chat's Claude Code session id ('' after /reset). */
+export function getSession(): string | null {
+  return getKv('session');
 }
 
-export function setSession(groupFolder: string, sessionId: string): void {
-  db.prepare(`INSERT OR REPLACE INTO sessions (group_folder, session_id) VALUES (?, ?)`).run(groupFolder, sessionId);
+export function setSession(sessionId: string): void {
+  setKv('session', sessionId);
+}
+
+/** Save a run's new session only if the chat still uses the one it started from (a /reset meanwhile wins). */
+export function replaceSession(started: string | undefined, next: string | undefined): void {
+  if (next && (getSession() ?? undefined) === started) setSession(next);
 }
 
 // --- Schedules ---
 
 export function addSchedule(task: Omit<ScheduledTask, 'id' | 'lastRun' | 'lastError' | 'createdAt'>): number {
   const result = db.prepare(
-    `INSERT INTO schedules (group_folder, chat_id, task, schedule_type, schedule_value, context_mode, next_run, status, recurring, system, system_key)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    `INSERT INTO schedules (chat_id, task, schedule_type, schedule_value, context_mode, next_run, status, recurring, system, system_key)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   ).run(
-    task.groupFolder, task.chatId, task.task, task.scheduleType, task.scheduleValue,
+    task.chatId, task.task, task.scheduleType, task.scheduleValue,
     task.contextMode, task.nextRun, task.status, task.recurring ? 1 : 0,
     task.system ? 1 : 0, task.systemKey ?? null,
   );
   return Number(result.lastInsertRowid);
 }
 
-const SCHEDULE_SELECT = `SELECT id, group_folder as groupFolder, chat_id as chatId, task,
+const SCHEDULE_SELECT = `SELECT id, chat_id as chatId, task,
   schedule_type as scheduleType, schedule_value as scheduleValue,
   context_mode as contextMode, next_run as nextRun, status,
   COALESCE(recurring, 1) as recurring, COALESCE(system, 0) as system,
@@ -364,15 +317,6 @@ export function deleteSchedule(id: number): void {
 
 export function getMissedSchedules(now: string): ScheduledTask[] {
   return db.prepare(`${SCHEDULE_SELECT} WHERE next_run < ? AND status = 'active'`).all(now) as ScheduledTask[];
-}
-
-/** Test helper: a schedule by its task text, whatever its status. */
-export function getScheduleByTaskAnyStatus(taskDescription: string): ScheduledTask | undefined {
-  return db.prepare(
-    `${SCHEDULE_SELECT} WHERE task = ?
-     ORDER BY CASE status WHEN 'active' THEN 0 WHEN 'paused' THEN 1 ELSE 2 END, id DESC
-     LIMIT 1`,
-  ).get(taskDescription) as ScheduledTask | undefined;
 }
 
 export function getScheduleBySystemKey(systemKey: string): ScheduledTask | undefined {
@@ -437,16 +381,8 @@ export function countAuditEvents(since: string): Map<string, number> {
 
 export function loadSettings(): CakeSettings {
   const path = join(dataDir, 'settings.json');
-  if (!existsSync(path)) {
-    saveSettings(DEFAULT_SETTINGS);
-    return { ...DEFAULT_SETTINGS };
-  }
   try {
-    if (lstatSync(path).isSymbolicLink()) {
-      log.error({ context: 'store', path }, 'settings.json is a symlink — refusing to read it');
-      return { ...DEFAULT_SETTINGS };
-    }
-    const raw: unknown = JSON.parse(readFileSync(path, 'utf-8'));
+    const raw: unknown = JSON.parse(readFileNoFollow(path).text);
     const { settings, issues } = normalizeSettings(raw);
     if (issues.length > 0) {
       log.warn({ context: 'store', issues }, 'settings.json contained invalid values — repaired');
@@ -455,7 +391,10 @@ export function loadSettings(): CakeSettings {
     }
     return settings;
   } catch (err) {
-    log.error({ context: 'store', err: (err as Error).message }, 'settings.json is corrupt — using defaults');
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT') saveSettings(DEFAULT_SETTINGS);
+    else if (code === 'ELOOP') log.error({ context: 'store', path }, 'settings.json is a symlink — refusing to read it');
+    else log.error({ context: 'store', err: (err as Error).message }, 'settings.json is corrupt — using defaults');
     return { ...DEFAULT_SETTINGS };
   }
 }
@@ -489,6 +428,8 @@ export function pruneOldData(retentionDays = 30): void {
   db.prepare(`DELETE FROM messages WHERE timestamp < ?`).run(cutoff);
   db.prepare(`DELETE FROM audit_log WHERE created_at < datetime('now', ? || ' days')`).run(-retentionDays);
   db.prepare(`DELETE FROM rate_limits WHERE window_start < ?`).run(cutoff);
+  // Finished one-shot tasks (reminders, mail routines).
+  db.prepare(`DELETE FROM schedules WHERE status = 'completed' AND last_run < ?`).run(new Date(cutoff).toISOString());
   // Keep the sequence table bounded. sqlite_sequence retains the high-water
   // mark, so pruning old rows cannot make ids get reused.
   db.prepare(`DELETE FROM message_seq WHERE id < (SELECT COALESCE(MAX(id), 0) - 1000 FROM message_seq)`).run();
@@ -533,13 +474,8 @@ interface SkillMeta {
 
 export function loadSkillIndex(): Record<string, SkillMeta> {
   const path = join(dataDir, 'skills', 'index.json');
-  if (!existsSync(path)) return {};
   try {
-    if (lstatSync(path).isSymbolicLink()) {
-      log.error({ context: 'store', path }, 'skills/index.json is a symlink — refusing to read it');
-      return {};
-    }
-    const raw: unknown = JSON.parse(readFileSync(path, 'utf-8'));
+    const raw: unknown = JSON.parse(readFileNoFollow(path).text);
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
     const out: Record<string, SkillMeta> = Object.create(null) as Record<string, SkillMeta>;
     for (const [name, value] of Object.entries(raw as Record<string, unknown>)) {
@@ -561,7 +497,9 @@ export function loadSkillIndex(): Record<string, SkillMeta> {
     }
     return out;
   } catch (err) {
-    log.error({ context: 'store', err: (err as Error).message }, 'skills/index.json is corrupt — treating as empty');
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === 'ELOOP') log.error({ context: 'store', path }, 'skills/index.json is a symlink — refusing to read it');
+    else if (code !== 'ENOENT') log.error({ context: 'store', err: (err as Error).message }, 'skills/index.json is corrupt — treating as empty');
     return {};
   }
 }
@@ -598,7 +536,7 @@ export function readSkill(name: string): string | null {
   // reader (and host-side edits are possible even if the agent cannot write).
   // O_NOFOLLOW also closes the race where the path is swapped to a symlink
   // after canonicalPath ran.
-  if (!isPathInside(skillsDir, real) || !existsSync(real)) return null;
+  if (!isPathInside(skillsDir, real)) return null;
   let fd: number;
   try {
     fd = openSync(real, constants.O_RDONLY | constants.O_NOFOLLOW);
@@ -634,18 +572,12 @@ export function setKv(key: string, value: string): void {
 // --- Audit Helpers ---
 
 export function hasRecentAuditEvent(event: string, sinceMs: number): boolean {
-  // SQLite's datetime('now') uses "YYYY-MM-DD HH:MM:SS", not ISO "…T…Z".
-  // Comparing against toISOString() made recent events invisible for the whole
-  // window (the string always sorted below the stored timestamp). Timestamps
-  // have one-second precision, so use >= to avoid losing an event that landed
-  // in the same second as the cutoff.
+  // created_at is SQLite's "YYYY-MM-DD HH:MM:SS" (UTC, whole seconds): compare
+  // in that format, with >= so an event in the cutoff second still counts.
   const cutoff = new Date(Date.now() - sinceMs).toISOString().slice(0, 19).replace('T', ' ');
   const row = db.prepare(`SELECT 1 FROM audit_log WHERE event = ? AND created_at >= ? LIMIT 1`).get(event, cutoff);
   return !!row;
 }
-
-// --- Cleanup ---
-
 
 export function closeDb(): void {
   db?.close();

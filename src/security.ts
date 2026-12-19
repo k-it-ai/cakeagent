@@ -1,5 +1,6 @@
-import { chmodSync, mkdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
-import { isIP } from 'node:net';
+import { chmodSync, closeSync, constants, fstatSync, mkdirSync, openSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { lookup } from 'node:dns/promises';
+import { isIP, type LookupFunction } from 'node:net';
 import { basename, dirname, join, resolve, sep } from 'node:path';
 import { agentUser } from './privsep.js';
 
@@ -118,12 +119,7 @@ export function untrustedBlock(label: string, body: string): string {
 }
 
 /**
- * Write a private file into a folder the agent can also write to (downloads,
- * tmp, group folders): never through a symlink planted at the name or in
- * place of the folder, and never over another file.
- */
-/**
- * Modes for the folders the agent works in (groups/, data/tmp,
+ * Modes for the folders the agent works in (workspace/, data/tmp,
  * data/downloads) and what the orchestrator puts there. Under the privilege
  * split those trees carry a default ACL for the shared group, but an explicit
  * mode still caps the ACL mask: it has to grant the group too. Without the
@@ -139,9 +135,122 @@ export function ensureSharedDir(dir: string): void {
   chmodSync(dir, sharedMode('dir'));
 }
 
+/**
+ * Write a new file into a folder the agent can also write to (workspace,
+ * downloads, tmp): never through a symlinked folder, never over a symlink
+ * planted at the name.
+ */
 export function writeNewFile(path: string, data: string | Uint8Array, mode = 0o600): void {
   const dir = dirname(resolve(path));
   if (canonicalPath(dir) !== dir) throw new Error(`Refusing to write through a symlinked folder: ${dir}`);
   rmSync(path, { force: true });
   writeFileSync(path, data, { mode, flag: 'wx' });
+}
+
+/**
+ * Read a file through one open descriptor: a symlink at the path fails with
+ * ELOOP, and the mode is that of the file actually read, so nothing can be
+ * swapped in between a check and the read. A missing file fails with ENOENT.
+ */
+export function readFileNoFollow(path: string): { text: string; mode: number } {
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile()) throw Object.assign(new Error(`${path} is not a regular file`), { code: 'EINVAL' });
+    return { text: readFileSync(fd, 'utf-8'), mode: st.mode };
+  } finally {
+    closeSync(fd);
+  }
+}
+
+// Follow redirects manually and validate every hop. Checking only the initial
+// URL lets a public endpoint (or an attacker-controlled path) redirect the
+// agent to 127.0.0.1, RFC1918, or a cloud metadata service.
+// DNS rebinding: each hop is resolved once, checked, and the connection goes
+// to exactly that address (TLS still verifies the original hostname).
+export async function safeFetch(url: string, init: RequestInit = {}, maxRedirects = 5, timeoutMs = 30_000): Promise<Response> {
+  let current = url;
+  for (let hop = 0; hop <= maxRedirects; hop++) {
+    const safe = isSafeOutboundUrl(current);
+    if (!safe.ok) throw new Error(`Outbound URL denied: ${safe.reason}`);
+
+    const host = new URL(current).hostname.toLowerCase().replace(/\.$/, '');
+    let addresses: Array<{ address: string }>;
+    try {
+      addresses = await lookup(host, { all: true, verbatim: true });
+    } catch {
+      throw new Error(`Could not resolve outbound host: ${host}`);
+    }
+    const publicAddrs = addresses.filter(a => isPublicIpAddress(a.address));
+    if (publicAddrs.length === 0) {
+      throw new Error(`Outbound URL denied: ${host} resolves to a private/reserved address`);
+    }
+    const res = await fetchPinned(current, init, publicAddrs[0]!.address, timeoutMs);
+
+    if ([301, 302, 303, 307, 308].includes(res.status)) {
+      // A caller that follows redirects itself (the MCP SDK keeps them on one
+      // origin) gets the redirect as it is; every hop it takes comes back here.
+      if (init.redirect === 'manual') return res;
+      if (init.redirect === 'error') throw new Error(`Redirect from ${current} refused`);
+      const location = res.headers.get('location');
+      if (!location) throw new Error(`Redirect from ${current} had no Location header`);
+      const next = new URL(location, current).toString();
+      init = redirectInit(res.status, current, next, init);
+      current = next;
+      continue;
+    }
+    return res;
+  }
+  throw new Error('Too many redirects');
+}
+
+/**
+ * The request after a redirect, as browsers do it: credentials stay with
+ * their origin, and a 303 (or a POST answered with 301/302) goes on as a GET
+ * without the body.
+ */
+export function redirectInit(status: number, from: string, to: string, init: RequestInit): RequestInit {
+  const headers = new Headers(init.headers);
+  if (new URL(to).origin !== new URL(from).origin) {
+    for (const h of ['authorization', 'cookie', 'proxy-authorization']) headers.delete(h);
+  }
+  const method = (init.method ?? 'GET').toUpperCase();
+  const toGet = status === 303 ? method !== 'HEAD' : (status === 301 || status === 302) && method === 'POST';
+  return toGet ? { ...init, headers, method: 'GET', body: undefined } : { ...init, headers };
+}
+
+/**
+ * An undici Agent whose sockets connect only to `ip`, whatever the hostname.
+ * undici passes the URL's hostname as `host` to net/tls.connect, so pinning
+ * has to happen in `lookup`, which those call to resolve it.
+ */
+export async function pinnedAgent(ip: string) {
+  const { Agent } = await import('undici');
+  const family = isIP(ip);
+  if (!family) throw new Error('pinnedAgent needs an IP address');
+  return new Agent({
+    connect: {
+      lookup: ((_host: string, opts: { all?: boolean }, cb: (...args: unknown[]) => void) => {
+        if (opts?.all) cb(null, [{ address: ip, family }]);
+        else cb(null, ip, family);
+      }) as unknown as LookupFunction,
+    },
+    keepAliveTimeout: 1,
+    keepAliveMaxTimeout: 1,
+  });
+}
+
+async function fetchPinned(url: string, init: RequestInit, ip: string, timeoutMs: number): Promise<Response> {
+  const { fetch: undiciFetch } = await import('undici');
+  const agent = await pinnedAgent(ip);
+  const res = await undiciFetch(url, {
+    ...(init as object),
+    redirect: 'manual',
+    // 0: the caller's own signal (long-lived MCP streams) decides.
+    signal: timeoutMs ? AbortSignal.timeout(timeoutMs) : init.signal,
+    dispatcher: agent,
+  });
+  // Close once the body has been read (or dropped); close() waits for it.
+  agent.close().catch(() => {});
+  return res as unknown as Response;
 }

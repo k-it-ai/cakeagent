@@ -12,6 +12,7 @@ import * as z from 'zod';
 import { logAudit } from './store.js';
 import { log } from './logger.js';
 import type { Button, RunState } from './types.js';
+import { waitForOwner } from './types.js';
 
 export type Decision = 'approved' | 'rejected' | 'timeout';
 
@@ -40,11 +41,14 @@ interface Pending {
 /** Extra buttons that also save a rule (see rules.ts): ♾ Always / 🚫 Never. */
 export interface RuleButtons {
   /** Shown only when this call may be allowed for good. */
-  always?: () => void;
-  never: () => void;
+  /** Both return why the rule was not saved, or null. */
+  always?: () => string | null;
+  never: () => string | null;
 }
 
 export const DEFAULT_APPROVAL_TIMEOUT_MS = 10 * 60_000;
+/** The owner sees all they approve: a longer detail is refused, not cut. */
+export const MAX_CARD_DETAIL = 3000;
 
 let notifier: ApprovalNotifier | null = null;
 const pending = new Map<string, Pending>();
@@ -54,7 +58,7 @@ export function initApprovals(n: ApprovalNotifier | null): void { notifier = n; 
 function card(req: ApprovalRequest, label?: string): string {
   const who = label && label !== 'chat' ? ` (${label})` : '';
   const lines = [`🔐 *Approval needed*${who}`, req.title];
-  if (req.detail) lines.push('```\n' + req.detail.slice(0, 2500) + '\n```');
+  if (req.detail) lines.push('```\n' + req.detail + '\n```');
   if (req.reason) lines.push(`*${req.reason}*`);
   return lines.join('\n');
 }
@@ -78,9 +82,14 @@ export async function requestApproval(
     logAudit('approval_unavailable', req.title.slice(0, 200));
     return 'rejected';
   }
+  if (req.detail && req.detail.length > MAX_CARD_DETAIL) {
+    logAudit('approval_too_long', `${req.detail.length} ${req.title.slice(0, 200)}`);
+    await notifier.send(`🔐 Refused without asking: "${req.title}" was too long to show you in full (${req.detail.length} characters).`, [])
+      .catch(() => {});
+    return 'rejected';
+  }
   const id = randomBytes(6).toString('hex');
   logAudit('approval_requested', `${id} ${req.title.slice(0, 200)}`);
-  const started = Date.now();
   let messageId: number;
   try {
     const rows = [[
@@ -99,11 +108,10 @@ export async function requestApproval(
     return 'rejected';
   }
 
-  const decision = await new Promise<Decision>(resolve => {
+  const decision = await waitForOwner(state, new Promise<Decision>(resolve => {
     const timer = setTimeout(() => settle(id, 'timeout'), timeoutMs);
     pending.set(id, { resolve, messageId, title: req.title, timer, rule });
-  });
-  if (state) state.approvalWaitMs += Date.now() - started;
+  }), () => settle(id, 'rejected'));
   logAudit(`approval_${decision}`, `${id} ${req.title.slice(0, 200)}`);
   return decision;
 }
@@ -115,8 +123,14 @@ function settle(id: string, decision: Decision, saved?: 'always' | 'never'): boo
   clearTimeout(p.timer);
   let mark = decision === 'approved' ? '✅ Approved' : decision === 'rejected' ? '❌ Rejected' : '⌛ Expired';
   try {
-    if (saved === 'always' && p.rule?.always) { p.rule.always(); mark = '♾ Approved, from now on without asking'; }
-    if (saved === 'never' && p.rule) { p.rule.never(); mark = '🚫 Rejected, from now on blocked'; }
+    if (saved === 'always' && p.rule?.always) {
+      const err = p.rule.always();
+      mark = err ? `✅ Approved once (rule not saved: ${err})` : '♾ Approved, from now on without asking';
+    }
+    if (saved === 'never' && p.rule) {
+      const err = p.rule.never();
+      mark = err ? `❌ Rejected (rule not saved: ${err})` : '🚫 Rejected, from now on blocked';
+    }
   } catch (err) {
     log.error({ context: 'approvals', err: (err as Error).message }, 'Could not save the rule');
   }
@@ -157,7 +171,6 @@ export function approvalTools(state: RunState): Array<SdkMcpToolDefinition<any>>
         detail: z.string().max(2500).optional().describe('Exact details the owner should check'),
       },
       async (a) => {
-        if (state.currentGroupFolder !== 'main') return { content: [{ type: 'text' as const, text: 'Only available in the main chat.' }] };
         const d = await requestApproval({ title: a.title, detail: a.detail }, state);
         const msg = d === 'approved' ? 'Approved — go ahead.' : d === 'rejected' ? 'Rejected — do not do it.' : 'No answer — do not do it; tell the owner it is waiting for them.';
         return { content: [{ type: 'text' as const, text: msg }] };

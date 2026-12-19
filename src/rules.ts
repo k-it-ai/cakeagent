@@ -123,7 +123,6 @@ export function ruleTools(state: RunState): Array<SdkMcpToolDefinition<any>> { /
         action: z.enum(['allow', 'ask', 'block', 'remove']),
       },
       async (a) => {
-        if (state.currentGroupFolder !== 'main') return text('Rules can only be changed in the main chat.');
         if (a.action === 'remove') {
           // Removing an allow tightens; removing a block/ask loosens, so it needs the owner.
           const cur = loadRules().find(r => r.target === a.target);
@@ -143,6 +142,10 @@ export function ruleTools(state: RunState): Array<SdkMcpToolDefinition<any>> { /
             reason: 'From now on this tool runs without an approval card. /rules lists and removes rules.',
           }, state);
           if (d !== 'approved') return text('Not saved: the owner did not confirm.');
+        } else if (a.action === 'ask' && loadRules().find(r => r.target === a.target)?.action === 'block') {
+          // Replacing a block with ask loosens it, like removing it.
+          const d = await requestApproval({ title: `Change rule: block → ask for ${a.target}`, reason: 'Loosens an approval rule.' }, state);
+          if (d !== 'approved') return text('Not changed: the owner did not confirm.');
         }
         const err = setRule(a.target, a.action);
         return text(err ?? `Saved: ${a.action} ${a.target}.`);

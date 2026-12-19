@@ -47,6 +47,8 @@ const denied: string[][] = [
   // jobs: fixed names only, one argument
   ['run-job', 'uninstall'],
   ['run-job', 'update', 'extra'],
+  ['run-job', 'update browser'],   // two names in one argument: not a substring match
+  ['job', 'update browser'],
   ['run-job', '../../tmp/x'],
   ['run-job'],
   ['systemctl', 'start', 'cakeagent-job@update.service'],
@@ -93,6 +95,17 @@ const denied: string[][] = [
   ['firewall-cmd', '--set-default-zone=drop'],
   ['firewall-cmd', '--zone=drop', '--change-interface=eth0'],
   ['firewall-cmd', '--add-rich-rule=rule service name=ssh reject'],
+  // values as the next argument, and abbreviated options
+  ['firewall-cmd', '--permanent', '--remove-service', 'ssh'],
+  ['firewall-cmd', '--remove-serv=ssh'],
+  ['firewall-cmd', '--remove-port', '22/tcp'],
+  ['firewall-cmd', '--set-default-zone', 'trusted'],
+  ['certbot', 'renew', '--dep=id'],
+  ['certbot', 'renew', '--pos', 'id'],
+  ['iptables', '-M/tmp/x', '-L'],
+  ['iptables', '-nM/tmp/x', '-L'],
+  ['iptables', '--modp=/tmp/x', '-L'],
+  ['systemctl', 'stop', 'ssh.service'],
 ];
 
 for (const args of denied) {
@@ -112,6 +125,9 @@ const allowed: string[][] = [
   ['ufw', 'deny', '2222/tcp'],
   ['ufw', 'delete', 'allow', '80/tcp'],
   ['firewall-cmd', '--add-port=443/tcp'],
+  ['firewall-cmd', '--zone=public', '--add-service', 'http', '--permanent'],
+  ['firewall-cmd', '--remove-service', 'http'],
+  ['firewall-cmd', '--remove-port', '8080/tcp'],
   ['certbot', 'renew', '--quiet'],
   ['certbot', 'certonly', '--webroot', '-w', '/var/www/html', '-d', 'example.com', '-n', '--agree-tos', '-m', 'a@b.c', '--preferred-challenges', 'http'],
 ];
@@ -160,5 +176,9 @@ test('update: database copy is taken and put back', async () => {
   // The update stops the service before the copy and restores after the rollback.
   const upd = src.slice(src.indexOf('if [ "${1:-}" = "update" ]'));
   assert.ok(upd.indexOf('systemctl stop "$SERVICE_NAME"') < upd.indexOf('db_snapshot "$INSTALL_DIR/data"'));
-  assert.ok(upd.indexOf('rollback\n        if [ "$SNAP" = 1 ]') > 0);
+  const back = upd.indexOf('        rollback\n');
+  assert.ok(back > 0 && back < upd.indexOf('if [ "$SNAP" = 1 ]'));
+  // A failed start rolls back too, and the old unit file is put back.
+  assert.match(upd, /if systemctl start "\$SERVICE_NAME"; then/);
+  assert.match(upd, /mv -f "\$PREV_UNIT" "\$UNIT_FILE"/);
 });

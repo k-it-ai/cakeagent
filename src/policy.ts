@@ -27,24 +27,44 @@ export function taintSource(toolName: string): string | null {
   if (toolName === 'mcp__cakeagent__search_mcp_registry') return 'the web';
   if (/^mcp__cakeagent__(read_mail|search_mail|list_mail|save_mail_attachment|watch_digest|calendar_list|browse)$/.test(toolName)) return 'mail, calendar or the browser';
   if (toolName === 'mcp__cakeagent__list_calls') return 'a phone call transcript';
+  // Stored text that came from outside: scanned documents (also mailed
+  // invoices filed without a run), receipts, tasks a routine added, drive files.
+  if (/^mcp__cakeagent__(scan_document|list_receipts|find_subscriptions|task_list|drive_list|drive_download)$/.test(toolName)) return 'a stored document or list';
   if (toolName.startsWith('mcp__') && !toolName.startsWith('mcp__cakeagent__')) return 'an external integration';
   return null;
+}
+
+/**
+ * A name for an external MCP server. Its tools are called mcp__<name>__<tool>,
+ * so a name starting with "cakeagent" (cakeagent_x gives mcp__cakeagent___…)
+ * would pass as one of our own tools, and "__" would split wrongly.
+ */
+export function isValidMcpServerName(name: string): boolean {
+  return /^[a-zA-Z0-9](?:[a-zA-Z0-9_-]{0,62}[a-zA-Z0-9])?$/.test(name) &&
+    !name.includes('__') && !/^cakeagent/i.test(name) && !/^(?:prototype|constructor)$/i.test(name);
 }
 
 export function isExternalMcpTool(toolName: string): boolean {
   return toolName.startsWith('mcp__') && !toolName.startsWith('mcp__cakeagent__');
 }
 
-const SIMPLE_READ_COMMAND = /^(ls|cat|head|tail|wc|grep|find|echo|date|pwd|df|du|free|uptime|whoami|stat|file|sort|uniq|jq|which)(\s|$)/;
-const SHELL_META = /[|;&`<>$]/;
+// No sort/uniq: `sort --compress-program=sh` runs a program, `sort -o` and
+// `uniq IN OUT` write files.
+const SIMPLE_READ_COMMAND = /^(ls|cat|head|tail|wc|grep|find|echo|date|pwd|df|du|free|uptime|whoami|stat|file|jq|which)(\s|$)/;
+const SHELL_META = /[|;&`<>$()]/;
+// find options that run programs or write files; file -C writes a magic file.
+const RUNS_OR_WRITES = /\s-(exec|execdir|ok|okdir|delete|fprint|fprint0|fprintf|fls)\b|^file\b.*\s-[a-zA-Z]*C/;
 
 export function isSimpleReadCommand(command: string): boolean {
+  // A line break separates commands in bash; the normalizer folds it away.
+  if (/[\r\n]/.test(command)) return false;
   const c = normalizeCommand(command);
-  return SIMPLE_READ_COMMAND.test(c) && !SHELL_META.test(c) && !/\s-(exec|delete|fprint)/.test(c);
+  return SIMPLE_READ_COMMAND.test(c) && !SHELL_META.test(c) && !RUNS_OR_WRITES.test(c);
 }
 
 export function usesSudo(command: string): boolean {
-  return /(^|[\s;&|(`])sudo(\s|$)/.test(normalizeCommand(command));
+  // By basename too: /usr/bin/sudo and /usr/bi?/sudo are the same program.
+  return /(^|[\s;&|(`])(?:\S*\/)?sudo(\s|$)/.test(normalizeCommand(command));
 }
 
 export function bashApproval(command: string, state: RunState): ApprovalRequest | null {
@@ -67,7 +87,7 @@ export function mcpApproval(toolName: string, input: unknown, force = false): Ap
   const [, server = '', tool = ''] = toolName.split('__');
   if (!force && READ_ONLY_VERB.test(tool.charAt(0).toLowerCase() + tool.slice(1))) return null;
   let detail = '';
-  try { detail = JSON.stringify(input, null, 1).slice(0, 1500); } catch { /* unprintable */ }
+  try { detail = JSON.stringify(input, null, 1); } catch { /* unprintable */ }
   return {
     title: `Use ${server}: ${tool.replace(/_/g, ' ')}`,
     detail,

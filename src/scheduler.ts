@@ -10,7 +10,7 @@ export function advanceScheduledTask(task: ScheduledTask, error?: string): void 
   const lastError = error ?? null;
 
   if (!task.recurring) {
-    store.updateSchedule(task.id, { status: 'completed', lastRun, lastError } as Partial<ScheduledTask>);
+    store.updateSchedule(task.id, { status: 'completed', lastRun, lastError });
     return;
   }
 
@@ -18,17 +18,17 @@ export function advanceScheduledTask(task: ScheduledTask, error?: string): void 
     const fields = parseCronExpression(task.scheduleValue);
     const next = fields ? computeNextCronRun(fields, now) : null;
     if (!next) {
-      store.updateSchedule(task.id, { status: 'paused', lastRun, lastError: error ?? 'invalid cron expression' } as Partial<ScheduledTask>);
+      store.updateSchedule(task.id, { status: 'paused', lastRun, lastError: error ?? 'invalid cron expression' });
       log.warn({ context: 'scheduler', taskId: task.id, scheduleValue: task.scheduleValue }, 'Paused task (invalid cron)');
       return;
     }
-    store.updateSchedule(task.id, { nextRun: next.toISOString(), lastRun, lastError } as Partial<ScheduledTask>);
+    store.updateSchedule(task.id, { nextRun: next.toISOString(), lastRun, lastError });
     return;
   }
 
   const ms = Number(task.scheduleValue);
   if (!Number.isFinite(ms) || !Number.isInteger(ms) || ms <= 0 || ms > MAX_SCHEDULE_INTERVAL_MS) {
-    store.updateSchedule(task.id, { status: 'paused', lastRun, lastError: error ?? 'invalid interval' } as Partial<ScheduledTask>);
+    store.updateSchedule(task.id, { status: 'paused', lastRun, lastError: error ?? 'invalid interval' });
     log.warn({ context: 'scheduler', taskId: task.id, scheduleValue: task.scheduleValue }, 'Paused task (invalid interval)');
     return;
   }
@@ -36,5 +36,5 @@ export function advanceScheduledTask(task: ScheduledTask, error?: string): void 
     nextRun: new Date(now.getTime() + ms).toISOString(),
     lastRun,
     lastError,
-  } as Partial<ScheduledTask>);
+  });
 }

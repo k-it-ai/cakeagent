@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, writeFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { remember, rewriteTopic, readTopic, buildIndex, listTopics, normalizeTopic, MAX_TOPIC_BYTES } from '../src/memory.js';
+import { remember, rewriteTopic, readTopic, buildIndex, listTopics, normalizeTopic, MAX_TOPIC_BYTES, MAX_TOPICS } from '../src/memory.js';
 
 let dir: string;
 before(() => { dir = mkdtempSync(join(tmpdir(), 'cakeagent-mem-')); });
@@ -60,4 +60,15 @@ test('memory search: all words, any topic, accents ignored', async () => {
   assert.equal(searchMemory(dir, 'anna birthday').length, 1);
   assert.equal(searchMemory(dir, 'anna dentist').length, 0);
   assert.equal(searchMemory(dir, 'x').length, 0);
+});
+
+test('memory: rewrite cannot create a topic past the limit', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'cakeagent-memcap-'));
+  try {
+    for (let i = 0; i < MAX_TOPICS; i++) assert.ok(rewriteTopic(dir, `t${i}`, 'fact', 'summary').ok);
+    assert.equal(rewriteTopic(dir, 'one-more', 'fact', 'summary').ok, false);
+    assert.ok(rewriteTopic(dir, 't3', 'new fact', 'summary').ok, 'an existing topic can still be rewritten');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

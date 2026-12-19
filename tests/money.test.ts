@@ -83,7 +83,7 @@ test('price watch: a daily check may only record its own watch', async () => {
   const a = addWatch({ item: 'Lamp', url: 'https://shop.example.com/lamp' }, '42');
   const b = addWatch({ item: 'Desk', url: 'https://shop.example.com/desk' }, '42');
   assert.ok(typeof a !== 'string' && typeof b !== 'string');
-  const state = { currentGroupFolder: 'main', allowedTools: PRICE_WATCH_TOOLS, scheduleId: a.scheduleId! } as unknown as import('../src/types.js').RunState;
+  const state = { allowedTools: PRICE_WATCH_TOOLS, scheduleId: a.scheduleId! } as unknown as import('../src/types.js').RunState;
   const t = moneyTools(state, '42').find(x => x.name === 'price_watch')!;
   const call = async (args: Record<string, unknown>) => ((await t.handler(args as never, {})) as { content: Array<{ text: string }> }).content[0]!.text;
   assert.match(await call({ op: 'remove', id: b.id }), /only record/);

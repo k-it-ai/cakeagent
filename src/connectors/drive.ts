@@ -48,6 +48,10 @@ export async function driveList(dataDir: string, path: string): Promise<Array<{ 
 }
 
 export async function driveDownload(dataDir: string, path: string, localDir: string): Promise<void> {
+  // One file: `copy` of a folder would pull in everything below it.
+  const item = JSON.parse(await rclone(dataDir, ['lsjson', '--stat', '--', remote(path)])) as { IsDir?: boolean; Size?: number };
+  if (item.IsDir) throw new Error('That is a folder: download one file at a time (drive_list shows its files).');
+  if ((item.Size ?? 0) > 50 * 1024 * 1024) throw new Error('That file is larger than 50 MB.');
   await rclone(dataDir, ['copy', '--max-size', '50M', '--', remote(path), localDir], 600_000);
 }
 

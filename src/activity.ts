@@ -1,6 +1,5 @@
 // /memory and /activity: what I know and what I did, at a glance, with
-// buttons. Owner's main chat only (index.ts restricts the commands and all
-// callbacks to the main chat). Pure functions over memory files, the audit
+// buttons. Pure functions over memory files, the audit
 // log and the schedule table.
 
 import { listTopics, readTopic, rewriteTopic, TOPIC_RE } from './memory.js';
