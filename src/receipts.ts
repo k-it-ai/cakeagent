@@ -163,7 +163,8 @@ export function totals(rows: Receipt[]): string {
 function csvCell(v: unknown): string {
   let s = v === null || v === undefined ? '' : String(v);
   // Spreadsheet formula injection: a vendor name like "=HYPERLINK(...)".
-  if (/^[=+\-@\t\r]/.test(s)) s = `'${s}`;
+  // Numbers stay numbers (a refund of -12.5 must not become text).
+  if (typeof v !== 'number' && /^[=+\-@\t\r]/.test(s)) s = `'${s}`;
   return /[",\n;]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
 }
 

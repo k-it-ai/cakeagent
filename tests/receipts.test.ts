@@ -50,6 +50,8 @@ test('receipts: CSV neutralizes spreadsheet formulas', () => {
   fileReceipt(tmp, { kind: 'receipt', sourcePath: src, vendor: '=HYPERLINK("http://evil")', date: '2026-12-01', total: 1, currency: 'EUR', category: 'other' });
   const csv = toCsv(listReceipts({ vendor: 'hyperlink' }));
   assert.match(csv, /"'=HYPERLINK\(""http:\/\/evil""\)"/);
+  fileReceipt(tmp, { kind: 'receipt', sourcePath: src, vendor: 'Refundshop', date: '2026-12-02', total: -12.5, currency: 'EUR', category: 'other' });
+  assert.match(toCsv(listReceipts({ vendor: 'refundshop' })), /,-12\.5,EUR,/, 'a refund stays a number');
 });
 
 test('receipts: delete removes the row and the local file', () => {

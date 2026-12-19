@@ -11,6 +11,7 @@
 // Typing card numbers is refused; anything that submits a booking, order or
 // message must first be approved by the owner (ask_owner tool).
 
+import { networkInterfaces } from 'node:os';
 import { tool } from '@anthropic-ai/claude-agent-sdk';
 import type { SdkMcpToolDefinition } from '@anthropic-ai/claude-agent-sdk';
 import * as z from 'zod';
@@ -40,7 +41,7 @@ function podman(args: string[], timeoutMs = 60_000): Promise<string> {
 }
 
 /** Image version this code needs (LABEL cakeagent.browser.version). */
-export const IMAGE_VERSION = 2;
+export const IMAGE_VERSION = 3;
 let outdated = false;
 
 export async function browserAvailable(): Promise<boolean> {
@@ -63,9 +64,17 @@ export const CHROME_ARGS = [
   '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
 ].join(',');
 
+/** The server's own addresses (all interfaces, loopback aside), for the egress filter. */
+export function hostAddresses(): string[] {
+  return Object.values(networkInterfaces()).flat()
+    .filter((i): i is NonNullable<typeof i> => !!i && !i.internal)
+    .map(i => i.address.replace(/%.*$/, ''));
+}
+
 export function runArgs(): string[] {
   return [
     'run', '-d', '--rm', '--name', CONTAINER,
+    '-e', `EGRESS_BLOCK=${hostAddresses().join(',')}`,
     '--read-only', '--tmpfs', '/tmp:rw,size=512m', '--tmpfs', '/home/browser:rw,size=512m,mode=0700,U',
     '--cap-drop=ALL', '--security-opt=no-new-privileges', '--userns=keep-id:uid=1001,gid=1001',
     '--pids-limit=512', '--memory=1536m', '--shm-size=256m',
@@ -81,7 +90,9 @@ const REFRESH_MS = 7 * 24 * 3600_000;
 let rebuilding = false;
 
 /** Whether a rebuild is due now: outdated image, or a week old in the night hours. */
-export function refreshDue(now: Date, builtAt: number | null, isOutdated: boolean): boolean {
+export function refreshDue(now: Date, builtAt: number | null, isOutdated: boolean, retryAfter: number | null = null): boolean {
+  // After a failed build, wait (once a day) instead of rebuilding every heartbeat.
+  if (retryAfter !== null && now.getTime() < retryAfter) return false;
   if (isOutdated) return true;
   if (builtAt !== null && now.getTime() - builtAt < REFRESH_MS) return false;
   const h = now.getHours();
@@ -97,7 +108,7 @@ export async function maybeRefreshBrowser(rootDir: string, now = new Date()): Pr
   await browserAvailable();
   if (!available && !outdated) return null;           // not set up
   const builtAt = Number(getKv('browser:built_at')) || null;
-  if (!refreshDue(now, builtAt, outdated)) return null;
+  if (!refreshDue(now, builtAt, outdated, Number(getKv('browser:retry_after')) || null)) return null;
   try { await podman(['container', 'exists', CONTAINER], 10_000); return null; } catch { /* idle: go on */ }
   rebuilding = true;
   const wasOutdated = outdated;
@@ -105,12 +116,13 @@ export async function maybeRefreshBrowser(rootDir: string, now = new Date()): Pr
     const ctx = join(rootDir, 'container');
     await podman(['build', '--quiet', '--pull=always', '-t', 'cakeagent-browser', '-f', join(ctx, 'browser.Containerfile'), ctx], 30 * 60_000);
     setKv('browser:built_at', String(now.getTime()));
+    setKv('browser:retry_after', '');
     available = null; outdated = false;
     logAudit('browser_rebuild', wasOutdated ? 'outdated image' : 'weekly');
     return wasOutdated && await browserAvailable() ? 'The browser got its security update and is ready again.' : null;
   } catch (err) {
-    // Retry tomorrow, not every 5 minutes.
-    setKv('browser:built_at', String(now.getTime() - REFRESH_MS + 24 * 3600_000));
+    // Retry tomorrow, not every 5 minutes (an outdated image too).
+    setKv('browser:retry_after', String(now.getTime() + 24 * 3600_000));
     logAudit('browser_rebuild_failed', (err as Error).message.slice(0, 300));
     return null;
   } finally {
@@ -219,6 +231,8 @@ async function screenshot(dataDir: string): Promise<string> {
   }
 }
 
+let browserOwner: string | null = null;
+
 export function browserTools(state: RunState, dataDir: string, ownerChatId = ''): Array<SdkMcpToolDefinition<any>> { // eslint-disable-line @typescript-eslint/no-explicit-any
   const text = (t: string) => ({ content: [{ type: 'text' as const, text: t }] });
   // Stored passwords and keys never reach the model, even if a page shows
@@ -256,6 +270,19 @@ export function browserTools(state: RunState, dataDir: string, ownerChatId = '')
             return text('The browser is getting a security update right now (a few minutes). Tell the owner and try again later.');
           }
           return text('The browser is not set up yet. Offer to set it up: server_job "browser" (the owner confirms; takes a few minutes).');
+        }
+        // Scheduled and constrained runs work unattended: nothing that waits
+        // for the owner's next message or types their stored passwords.
+        if ((state.scheduleId !== undefined || state.allowedTools) && ['handoff', 'fill_secret', 'capture_secret'].includes(a.action)) {
+          return text('Not in a background task: the owner is not watching. Say in your result what they need to do, and they can continue in the chat.');
+        }
+        // The chat and each background task get their own browser: a task
+        // never acts inside a page or sign-in the chat left open (or the
+        // other way round). Chat runs share one, so browsing goes on across messages.
+        const owner = state.scheduleId !== undefined ? `task:${state.scheduleId}` : state.allowedTools ? 'constrained' : 'chat';
+        if (browserOwner !== owner) {
+          if (browserOwner) await stopBrowser().catch(() => {});
+          browserOwner = owner;
         }
         const ref = a.ref ? (a.ref.startsWith('@') ? a.ref : `@${a.ref}`) : '';
         switch (a.action) {

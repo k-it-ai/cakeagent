@@ -259,9 +259,12 @@ export function driveSetupTools(state: RunState, dataDir: string): Array<SdkMcpT
               const v = await run(dataDir, ['version']).then(r => r.stdout.split('\n')[0], () => '');
               if (!v) return text('rclone is not installed: run server_job "cloudtools" first (the owner confirms).');
               if (a.provider === 'iclouddrive' && !versionAtLeast(v, [1, 69])) return text(`iCloud needs rclone 1.69+ (installed: ${v}). Run server_job "cloudtools" first.`);
-              await run(dataDir, ['config', 'delete', REMOTE]).catch(() => {});
               starting = { provider: a.provider, service: a.service ?? 'drive' };
+              // The old connection goes only right before the new one is
+              // written: a refused or incomplete start keeps it working.
+              const dropOld = () => run(dataDir, ['config', 'delete', REMOTE]).catch(() => {});
               if ((OAUTH_PROVIDERS as readonly string[]).includes(a.provider)) {
+                await dropOld();
                 const link = await startOauth(dataDir, a.provider);
                 return text(`Send the owner this sign-in link for ${LABEL[a.provider]}:\n${link}\n` +
                   'Tell them: open it, allow access; the browser then shows an error page ("cannot connect") — that is expected. ' +
@@ -288,6 +291,7 @@ export function driveSetupTools(state: RunState, dataDir: string): Array<SdkMcpT
               if (ok !== 'approved') return text('Not approved. Nothing saved.');
               const obscured = (await run(dataDir, ['obscure', '-'], pass)).stdout.trim();
               fields.push([a.provider === 'iclouddrive' ? 'password' : 'pass', obscured]);
+              await dropOld();
               writeRemote(dataDir, remoteSection(REMOTE, fields));
               // Re-saving one plain setting runs the provider's login (iCloud: sign in, then Apple's code).
               const touch = a.provider === 'iclouddrive' ? `service=${a.service ?? 'drive'}` : `vendor=${a.vendor ?? 'other'}`;

@@ -157,6 +157,9 @@ export function parseHeaders(buf?: Buffer): Record<string, string> {
   return out;
 }
 
+const MAIL_CURSOR_KEY = 'watch:mail:lastUid';
+const MAIL_BOX_KEY = 'watch:mail:box';
+
 export class MailWatcher {
   private client: ImapFlow | null = null;
   private stopped = false;
@@ -166,6 +169,10 @@ export class MailWatcher {
   private checking = false;
   /** New mail arrived during a check: run it again afterwards. */
   private recheck = false;
+  /** Highest UID fetched into the batch (the stored cursor moves only once delivered). */
+  private fetchedUid = 0;
+  /** Which mailbox the cursor belongs to: another account or a new UIDVALIDITY starts afresh. */
+  private mailboxId = '';
 
   constructor(private deps: WatcherDeps) {}
 
@@ -198,8 +205,18 @@ export class MailWatcher {
     await client.connect();
     await client.mailboxOpen('INBOX');
     this.client = client;
-    const uidNext = (client.mailbox && typeof client.mailbox === 'object') ? client.mailbox.uidNext : 1;
-    if (!getKv('watch:mail:lastUid')) setKv('watch:mail:lastUid', String(Math.max(0, uidNext - 1)));
+    const box = client.mailbox && typeof client.mailbox === 'object' ? client.mailbox : null;
+    const uidNext = box?.uidNext ?? 1;
+    this.mailboxId = `${client.options.host}|${client.options.auth?.user ?? ''}|${String(box?.uidValidity ?? '')}`;
+    // UIDs only count within one mailbox and UIDVALIDITY: anything else would
+    // skip new mail or replay old mail as new.
+    if (getKv(MAIL_BOX_KEY) !== this.mailboxId || !getKv(MAIL_CURSOR_KEY)) {
+      setKv(MAIL_BOX_KEY, this.mailboxId);
+      setKv(MAIL_CURSOR_KEY, String(Math.max(0, uidNext - 1)));
+      this.batch = [];
+      this.fetchedUid = 0;
+    }
+    this.fetchedUid = Math.max(this.fetchedUid, Number(getKv(MAIL_CURSOR_KEY) ?? '0'));
     client.on('exists', () => { this.check().catch(err => log.warn({ context: 'watch-mail', err: (err as Error).message }, 'Check failed')); });
     log.info({ context: 'watch-mail' }, 'Watching INBOX (IDLE)');
     await this.check();
@@ -212,14 +229,14 @@ export class MailWatcher {
     this.checking = true;
     this.recheck = false;
     try {
-      const last = Number(getKv('watch:mail:lastUid') ?? '0');
-      let max = last;
+      const last = this.fetchedUid;
       for await (const m of this.client.fetch(`${last + 1}:*`, {
         uid: true, envelope: true, bodyStructure: true,
         headers: ['list-unsubscribe', 'precedence', 'auto-submitted', 'authentication-results'],
       }, { uid: true })) {
-        if (m.uid <= last) continue;
-        max = Math.max(max, m.uid);
+        if (m.uid <= this.fetchedUid) continue;
+        // Per message: a fetch that breaks off midway does not queue these again.
+        this.fetchedUid = m.uid;
         const from = m.envelope?.from?.[0];
         this.batch.push({
           uid: m.uid,
@@ -231,7 +248,6 @@ export class MailWatcher {
           docParts: documentParts(m.bodyStructure),
         });
       }
-      if (max > last) setKv('watch:mail:lastUid', String(max));
     } finally {
       this.checking = false;
     }
@@ -273,6 +289,8 @@ export class MailWatcher {
       // A sender the owner marked important is never below important.
       if (ruleFor(m.sender) === 'important' && (r.importance === 'normal' || r.importance === 'low')) r = { ...r, importance: 'important' };
       await this.deliver(m, r, settings);
+      // Stored only once handled: a restart before this fetches it again.
+      if (getKv(MAIL_BOX_KEY) === this.mailboxId && m.uid > Number(getKv(MAIL_CURSOR_KEY) ?? '0')) setKv(MAIL_CURSOR_KEY, String(m.uid));
     }
   }
 
@@ -304,7 +322,8 @@ export async function handleFeedback(data: string): Promise<string> {
   if (!m) return 'Unknown action';
   const item = getItem(Number(m[1]));
   if (!item) return 'This item is gone';
-  const sender = /<([^>]+)>/.exec(item.sender ?? '')?.[1] ?? item.sender ?? '';
+  // The address is the last <…> ("Name <addr>"): a display name may hold a <…> of its own.
+  const sender = /<([^<>]+)>\s*$/.exec(item.sender ?? '')?.[1] ?? item.sender ?? '';
   if (m[2] === 'u') { if (sender) setRule(sender, 'important'); return 'Got it — I\'ll always tell you about this sender.'; }
   if (m[2] === 'd') { if (sender) setRule(sender, 'ignore'); return 'Got it — I\'ll keep this sender out of your notifications.'; }
   if (item.source === 'mail') {

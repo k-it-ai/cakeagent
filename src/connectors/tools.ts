@@ -220,6 +220,8 @@ export function connectorTools(ctx: ConnectorContext) {
         'Move an email: "archive", "junk", or a folder name. Also marks it read.',
         { uid: z.number().int().positive(), to: z.string().min(1).max(100), folder: z.string().max(100).optional() },
         async (a): Promise<Out> => {
+          // A mail that injected text moves to junk or a hidden folder goes unseen.
+          if (!await ownerOkIfTainted(state, `Move mail #${a.uid} to ${a.to}`, '')) return text('Not moved: the owner did not approve.');
           try {
             await mail.markRead(a.uid, a.folder ?? 'INBOX');
             const dest = await mail.moveMail(a.uid, a.to, a.folder ?? 'INBOX');
@@ -348,6 +350,10 @@ export function connectorTools(ctx: ConnectorContext) {
           if (dest === null) return text('Invalid destination.');
           const decision = await requestApproval({ title: `Upload ${checked.path.split('/').pop()} to your drive`, detail: `${checked.path}\n→ ${dest || '/'}` }, state);
           if (decision !== 'approved') return text('Not uploaded: not approved.');
+          // Checked again after the wait: a folder swapped for a symlink meanwhile
+          // must not send another file than the one on the card.
+          const again = ctx.isAllowedOutboundFile(a.localPath);
+          if (!again.ok || again.path !== checked.path) return text('Not uploaded: the file changed while waiting for approval.');
           try {
             await drive.driveUpload(dataDir, checked.path, dest);
             store.logAudit('drive_uploaded', `${checked.path} → ${dest}`);

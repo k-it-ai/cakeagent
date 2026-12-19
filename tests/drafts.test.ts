@@ -66,7 +66,7 @@ test('draft card: edit, newer draft replaces, discard', async () => {
 });
 
 test('invite card: a slot tap sends a real invitation and adds the event', async () => {
-  const slots = ['2026-12-16T09:00:00.000Z', '2026-12-17T13:30:00.000Z'];
+  const slots = ['2030-12-16T09:00:00.000Z', '2030-12-17T13:30:00.000Z'];
   const id = await proposeInvite({ to: ['anna@example.com', 'bob@example.com'], title: 'Kick-off', minutes: 45, location: 'https://meet.example.com/x', slots });
   const card = cards.at(-1)!;
   assert.deepEqual(card.data, [`iv:${id}:0`, `iv:${id}:1`, `iv:${id}:x`]);
@@ -78,12 +78,17 @@ test('invite card: a slot tap sends a real invitation and adds the event', async
   assert.match(m.icalEvent!, /ORGANIZER:mailto:me@example\.com/);
   // Long lines are folded (RFC 5545); clients unfold before reading.
   assert.match(m.icalEvent!.replace(/\r\n /g, ''), /ATTENDEE;ROLE=REQ-PARTICIPANT;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:bob@example\.com/);
-  assert.match(m.icalEvent!, /DTSTART:20261217T133000Z\r\nDTEND:20261217T141500Z/);
+  assert.match(m.icalEvent!, /DTSTART:20301217T133000Z\r\nDTEND:20301217T141500Z/);
   const uid = /UID:(\S+)/.exec(m.icalEvent!)![1];
   assert.equal(events.at(-1)!.uid, uid, 'same event in the owner\'s calendar');
   assert.equal((await handleCardButton(`iv:${id}:0`)).toast, 'Already sent');
   const id2 = await proposeInvite({ to: ['c@example.com'], title: 'x', minutes: 30, slots });
   assert.equal((await handleCardButton(`iv:${id2}:x`)).toast, 'Cancelled');
+  // Tapped after the slot began: nothing is sent.
+  const n = sent.length;
+  const late = await proposeInvite({ to: ['c@example.com'], title: 'late', minutes: 30, slots: [new Date(Date.now() - 60_000).toISOString()] });
+  assert.match((await handleCardButton(`iv:${late}:0`)).toast!, /passed/);
+  assert.equal(sent.length, n);
 });
 
 test('free slots: weekdays, working hours, no overlap, spread over days', () => {
@@ -140,7 +145,7 @@ test('cards keep their buttons: Edit twice, failed invite', async () => {
   await handleCardButton(`dr:${id}:e`);
   const again = await handleCardButton(`dr:${id}:e`);
   assert.deepEqual(again.buttons?.flat().map(b => b.data), [`dr:${id}:s`, `dr:${id}:e`, `dr:${id}:d`], 'Send is still there');
-  const slots = ['2026-12-15T10:00:00Z', '2026-12-16T14:00:00Z'];
+  const slots = ['2030-12-15T10:00:00Z', '2030-12-16T14:00:00Z'];
   const iv = (await proposeInvite({ to: ['bob@example.com'], title: 'Retry', minutes: 30, slots }))!;
   failNext = true;
   const fail = await handleCardButton(`iv:${iv}:0`);

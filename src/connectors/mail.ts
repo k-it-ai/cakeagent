@@ -218,7 +218,9 @@ export async function downloadAttachment(uid: number, part: string, folder = 'IN
   return withImap(async client => {
     const lock = await client.getMailboxLock(folder);
     try {
-      const dl = await client.download(String(uid), part, { uid: true, maxBytes });
+      // One byte more than allowed: imapflow cuts at maxBytes, so a file of
+      // exactly the limit and a larger (cut, broken) one would look the same.
+      const dl = await client.download(String(uid), part, { uid: true, maxBytes: maxBytes + 1 });
       if (!('content' in dl) || !dl.content) return null;
       return { data: await collect(dl.content, maxBytes, false), filename: dl.meta?.filename ?? 'attachment', contentType: dl.meta?.contentType ?? 'application/octet-stream' };
     } finally { lock.release(); }

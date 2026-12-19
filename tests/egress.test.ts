@@ -64,4 +64,19 @@ test('browser image refresh: outdated now, otherwise weekly at night', async () 
   assert.equal(refreshDue(night, night.getTime() - 8 * 86400_000, false), true);
   assert.equal(refreshDue(day, day.getTime() - 8 * 86400_000, false), false);
   assert.equal(refreshDue(night, null, false), true);
+  // A failed build waits a day, an outdated image too.
+  assert.equal(refreshDue(day, Date.now(), true, day.getTime() + 3600_000), false);
+  assert.equal(refreshDue(day, Date.now(), true, day.getTime() - 1), true);
+});
+
+test('egress: the server\'s own public addresses are blocked too', async () => {
+  const { spawnSync } = await import('node:child_process');
+  const { join } = await import('node:path');
+  const { runArgs } = await import('../src/browser.js');
+  assert.ok(runArgs().some(a => a.startsWith('EGRESS_BLOCK=')));
+  const mod = join(process.cwd(), 'container', 'egress-proxy.mjs');
+  const r = spawnSync(process.execPath, ['--input-type=module', '-e',
+    `const { isBlocked } = await import(${JSON.stringify(mod)}); console.log(isBlocked('8.8.4.4', 4), isBlocked('2001:4860::8844', 6), isBlocked('1.1.1.1', 4));`],
+  { env: { ...process.env, EGRESS_BLOCK: '8.8.4.4,2001:4860::8844,not-an-ip' }, encoding: 'utf-8' });
+  assert.equal(r.stdout.trim(), 'true true false', r.stderr);
 });

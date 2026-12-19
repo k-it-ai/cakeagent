@@ -95,3 +95,15 @@ test('approval card: Always/Never buttons save the rule; Always only when offere
   assert.match(edits.at(-1)!, /Approved once \(rule not saved: At most 100 rules\.\)/);
   initApprovals(null);
 });
+
+test('set_rule: replacing a block with ask needs the owner, like removing it', async () => {
+  const { ruleTools } = await import('../src/rules.js');
+  const { createRunState } = await import('../src/types.js');
+  initApprovals(null);  // no notifier: every card is rejected
+  setRule('notion:delete_page', 'block');
+  const setTool = ruleTools(createRunState()).find(t => t.name === 'set_rule')!;
+  const out = await (setTool as any).handler({ target: 'notion:delete_page', action: 'ask' }, {});
+  assert.match(out.content[0].text, /did not confirm/);
+  assert.equal(ruleFor('notion', 'delete_page'), 'block');
+  removeRule('notion:delete_page');
+});

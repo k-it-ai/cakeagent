@@ -925,7 +925,11 @@ function makeRunContext(chatId: string) {
   return {
     state,
     picoServer: createTools(state, config.dataDir, workspaceDir, {
-      onSettingsChanged: () => ensureSystemTasks(config.telegramChatId),
+      onSettingsChanged: () => {
+        ensureSystemTasks(config.telegramChatId);
+        // Turning mail watching on or off takes effect now, not at the next restart.
+        if (store.loadSettings().watchMail !== watchersMailSetting) restartWatchers();
+      },
       extraTools: featureTools(state),
     }),
     hooks: createHooks(state, workspaceDir, config.dataDir),
@@ -1099,7 +1103,9 @@ async function processChat(): Promise<void> {
 
     // Keep the new SDK session even if delivery fails: re-running the same
     // prompt would duplicate work and could duplicate side effects.
-    if (newSessionId) store.setSession(newSessionId);
+    // Not after a /reset sent while this run worked: that would bring back
+    // the conversation the owner just cleared.
+    if (newSessionId && (store.getSession() ?? undefined) === sessionId) store.setSession(newSessionId);
 
     await flushRunState(run.state, chatId);
 
@@ -1226,7 +1232,7 @@ async function executeScheduledTask(task: ScheduledTask): Promise<void> {
     );
     // Chat-context scheduled runs share the chat's SDK session. Persist a
     // newly created session even when the chat had no prior conversation.
-    if (task.contextMode === 'chat' && newSessionId) store.setSession(newSessionId);
+    if (task.contextMode === 'chat' && newSessionId && (store.getSession() ?? undefined) === sessionId) store.setSession(newSessionId);
 
     // Capture explicit sends before flush drains them so a final result that
     // merely repeats send_message is not delivered twice.
@@ -1461,12 +1467,14 @@ const watcherDeps = {
   onInvoice: onInvoiceMail,
   onMail: onRoutineMail,
 };
+let watchersMailSetting = store.loadSettings().watchMail;
 let watchers = startWatchers(watcherDeps);
 initReceiptCards((text, buttons) => telegram.sendButtons(config.telegramChatId, text, buttons, { silent: true }));
 
 /** Mail or calendar were connected from the chat: watch them right away. */
 function restartWatchers(): void {
   const old = watchers;
+  watchersMailSetting = store.loadSettings().watchMail;
   old.stop().catch(() => {}).finally(() => { if (watchers === old) watchers = startWatchers(watcherDeps); });
 }
 

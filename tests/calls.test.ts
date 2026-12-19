@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { validateNumber, buildCallBody, callSystemPrompt, formatOutcome, voiceLanguage, voicemailMessage, VAPI_MODEL } from '../src/calls.js';
+import { validateNumber, normalizeNumber, buildCallBody, callSystemPrompt, formatOutcome, voiceLanguage, voicemailMessage, VAPI_MODEL } from '../src/calls.js';
 import { CakeSettingsSchema, DEFAULT_SETTINGS } from '../src/types.js';
 import type { CallRequest } from '../src/calls.js';
 
@@ -15,6 +15,13 @@ test('calls: numbers must be E.164 and not premium-rate', () => {
   assert.match(validateNumber('030 1234567')!, /international/);
   assert.match(validateNumber('+1900555123')!, /Premium/);
   assert.match(validateNumber('112')!, /international/);
+  assert.equal(validateNumber('+44 191 123 4567'), null, 'UK 01 landline (Newcastle) is ordinary');
+  assert.match(validateNumber('+44 909 123 4567')!, /Premium/);
+  assert.match(validateNumber('+44 871 123 4567')!, /Premium/);
+  assert.equal(validateNumber('+49 (0)30 1234567'), null, 'the bracketed trunk 0 is dropped');
+  assert.equal(normalizeNumber('+49 (0)30 123-45 67'), '+49301234567');
+  assert.match(validateNumber('+49 030 1234567')!, /Leave out the 0/);
+  assert.equal(validateNumber('+39 06 1234 5678'), null, 'Italy keeps its 0');
 });
 
 test('calls: assistant config — waits for callee, discloses AI, ends calls, capped', () => {

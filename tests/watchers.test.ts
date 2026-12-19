@@ -59,6 +59,15 @@ test('watcher: rules, delivery levels, feedback, digest', async () => {
   assert.match(await handleFeedback(sent[1]!.data![0]!), /always tell you/);
   assert.equal(ruleFor('ANNA@x.example'), 'important');
 
+  // A display name carrying an address of its own: the rule goes to the real sender.
+  sent.length = 0;
+  (w as unknown as { batch: unknown[] }).batch.push({ ...mk(5, 'evil@x.example'), from: 'Boss <boss@x.example> <evil@x.example>' });
+  setRule('evil@x.example', 'important');
+  await w.flush();
+  assert.match(await handleFeedback(sent[0]!.data![1]!), /keep this sender out/);
+  assert.equal(ruleFor('evil@x.example'), 'ignore');
+  assert.equal(ruleFor('boss@x.example'), null);
+
   const digest = digestSince(Date.now() - 60_000);
   assert.match(digest, /\[normal\].*subj3/);
   assert.match(digest, /1 newsletters/);

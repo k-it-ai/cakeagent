@@ -25,7 +25,11 @@ const API = 'https://api.vapi.ai';
 export const VAPI_MODEL = 'claude-haiku-5-5';
 export const E164 = /^\+[1-9]\d{6,14}$/;
 // Premium-rate and similar prefixes are never dialled.
-const BLOCKED_PREFIX = /^\+(1900|1976|49900|49137|4419|44871|44872|44873|44909|33(8|36)|39(89|899)|43(9|930))/;
+// (UK: 09xx and 0871–0873; 01/02 are ordinary landlines.)
+const BLOCKED_PREFIX = /^\+(1900|1976|49900|49137|449|44871|44872|44873|33(8|36)|39(89|899)|43(9|930))/;
+// Countries whose national trunk 0 is never dialled after the country code
+// (+49 30…, not +49 030…). Italy keeps its 0, so it is not here.
+const NO_TRUNK_ZERO = /^\+(1|7|20|27|30|31|32|33|34|36|40|41|43|44|45|46|47|48|49|51|52|54|55|56|57|60|61|62|63|64|65|66|81|82|86|90|91|351|352|353|354|358|420|421|972)0/;
 // Deepgram nova-3 monolingual codes; anything else uses its multilingual mode.
 const NOVA3_LANGS = new Set(['en', 'de', 'es', 'fr', 'it', 'nl', 'pt', 'ja', 'ru', 'hi', 'sv', 'da', 'no', 'pl', 'tr', 'uk', 'ko']);
 
@@ -48,9 +52,15 @@ export interface CallRequest {
   assistantName: string;
 }
 
+/** "+49 (0)30 123-45" → "+493012345": the bracketed trunk 0 goes, then separators. */
+export function normalizeNumber(n: string): string {
+  return n.replace(/\(0\)/g, '').replace(/[\s().-]/g, '');
+}
+
 export function validateNumber(n: string): string | null {
-  const clean = n.replace(/[\s().-]/g, '');
+  const clean = normalizeNumber(n);
   if (!E164.test(clean)) return 'Use the international format, e.g. +49301234567.';
+  if (NO_TRUNK_ZERO.test(clean)) return 'Leave out the 0 after the country code (+49 30…, not +49 030…).';
   if (BLOCKED_PREFIX.test(clean)) return 'Premium-rate numbers are not allowed.';
   return null;
 }
@@ -252,7 +262,8 @@ export function callTools(state: RunState): Array<SdkMcpToolDefinition<any>> { /
       'Find the number first (web search) and confirm the goal and what may be shared.',
       {
         phoneNumber: z.string().describe('International format, e.g. +49301234567'),
-        callee: z.string().min(2).max(80).describe('Who you are calling, e.g. "Praxis Dr. Weber"'),
+        // No control characters or "+": the name must not pass for the number on the card.
+        callee: z.string().min(2).max(80).regex(/^[^\x00-\x1f\x7f+]+$/).describe('Who you are calling, e.g. "Praxis Dr. Weber"'),
         onBehalfOf: z.string().min(2).max(80).describe('The owner\'s name as it should be said'),
         goal: z.string().min(10).max(800).describe('What to achieve, with acceptable options (e.g. "book a cleaning, weekday mornings next week")'),
         mayShare: z.string().max(500).describe('Details the assistant may give (name, date of birth for a doctor, booking number) — nothing else'),
@@ -267,13 +278,13 @@ export function callTools(state: RunState): Array<SdkMcpToolDefinition<any>> { /
         if (!checkRateLimit('tool:place_call', 10, 24 * 60 * 60_000)) return text('Limit: 10 calls per day.');
         const s = loadSettings();
         const req: CallRequest = {
-          phoneNumber: a.phoneNumber.replace(/[\s().-]/g, ''), callee: a.callee, onBehalfOf: a.onBehalfOf,
+          phoneNumber: normalizeNumber(a.phoneNumber), callee: a.callee, onBehalfOf: a.onBehalfOf,
           goal: a.goal, mayShare: a.mayShare, language: a.language ?? s.language,
           maxMinutes: Math.min(a.maxMinutes ?? s.callMaxMinutes, s.callMaxMinutes), voiceId: s.callVoice,
           assistantName: s.assistantName,
         };
         const decision = await requestApproval({
-          title: `📞 Call ${a.callee} (${req.phoneNumber})`,
+          title: `📞 Call ${req.phoneNumber} (${a.callee})`,
           detail: `Goal: ${a.goal}\nMay share: ${a.mayShare || '(name only)'}\nLanguage: ${req.language} · voice ${voiceConfig(req.voiceId, req.language).voiceId} · max ${req.maxMinutes} min`,
           reason: 'The assistant says it is an AI calling for you.',
         }, state);
@@ -447,7 +458,7 @@ export function callSetupTools(state: RunState): Array<SdkMcpToolDefinition<any>
               if (!id) return text('No outbound number yet (status).');
               if (!a.owner_number || validateNumber(a.owner_number)) return text('Need the owner\'s own number in international format (+49…).');
               const s = loadSettings();
-              const to = a.owner_number.replace(/[\s().-]/g, '');
+              const to = normalizeNumber(a.owner_number);
               // Every outgoing call costs money, so even the test needs a tap.
               const decision = await requestApproval({
                 title: `📞 Test call to ${to}`,

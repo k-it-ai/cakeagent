@@ -28,7 +28,7 @@ CakeAgent does little itself and lets the ecosystem do the rest. The entire code
 | **Open ports** | 0 | WebSocket, HTTP API |
 | **Telegram** | ~500 LOC raw `fetch()` | Framework + adapter |
 | **Integrations** | MCP + skills.sh | Custom plugin marketplace |
-| **Security** | 11 hook groups + hang watchdog + structured logging, ~200 deny patterns, every tool call audited | Varies — some have critical RCEs |
+| **Security** | 11 hook groups + hang watchdog + structured logging, ~200 deny patterns, shell commands, approvals and changes audited | Varies — some have critical RCEs |
 | **CVEs** | 0 | Multiple critical RCEs |
 
 ---
@@ -232,7 +232,7 @@ There is no free option for outgoing calls: every provider that connects to the 
 
 ### Browser
 
-For sites without an API, the agent drives a real Chromium ([agent-browser](https://github.com/vercel-labs/agent-browser)) inside a rootless Podman container: read-only root, no capabilities, memory and process limits, destroyed after 10 idle minutes. All its traffic goes through a filter inside the container that only lets public internet addresses through — your home network, the server's loopback and cloud metadata addresses are blocked. The image is rebuilt weekly (03–06h) with fresh security updates. Page text is marked as untrusted. It refuses to type card numbers. **Hand-off:** on a CAPTCHA, an SMS/2FA code or "confirm in your app", you get a screenshot with the real website name; your answer is typed into the page, deleted from the chat and never shown to the AI. Ask the agent to set it up (a root job you confirm), or run `sudo bash /usr/local/lib/cakeagent/setup.sh browser`.
+For sites without an API, the agent drives a real Chromium ([agent-browser](https://github.com/vercel-labs/agent-browser)) inside a rootless Podman container: read-only root, no capabilities, memory and process limits, destroyed after 10 idle minutes. All its traffic goes through a filter inside the container that only lets public internet addresses through — your home network, the server itself (loopback and its own public address) and cloud metadata addresses are blocked. The image is rebuilt weekly (03–06h) with fresh security updates. Page text is marked as untrusted. It refuses to type card numbers. **Hand-off:** on a CAPTCHA, an SMS/2FA code or "confirm in your app", you get a screenshot with the real website name; your answer is typed into the page, deleted from the chat and never shown to the AI. Ask the agent to set it up (a root job you confirm), or run `sudo bash /usr/local/lib/cakeagent/setup.sh browser`.
 
 ### Keys and passwords
 
@@ -288,10 +288,10 @@ CakeAgent:  Installed. Available now.
 | `connect_service` | Connect a hosted MCP server with your sign-in |
 | `install_tool` / `remove_tool` / `list_tools` | Manage MCP servers |
 | `install_skill` / `remove_skill` / `list_skills` / `read_skill` | Manage skills.sh integrations |
-| `update_settings` | Change settings (main only) |
+| `update_settings` | Change settings |
 | `update_memory` / `read_memory` / `rewrite_memory` | Topic memory |
 | `search_messages` | Search past conversations |
-| `list_audit_events` | What was blocked, approved or installed (main only) |
+| `list_audit_events` | What was blocked, approved or installed |
 | `connect_mail` / `connect_calendar` / `connect_drive` | Connect mail, calendar and a cloud drive from the chat |
 | `setup_backup` / `restore_backup` | Encrypted backup to your drive; restore a snapshot |
 | `server_job` | Root jobs on a button: update, browser, privilege split, cloud tools, voice |
@@ -346,7 +346,7 @@ Prompt-injection behaviour has its own regression tests (`tests/injection.test.t
 
 **Known limits.** The agent's main-chat shell is powerful by design; approvals and the taint rule reduce, not remove, the risk of a hostile page talking it into something. Taint lasts for one task: the conversation keeps what the agent read, so a later task you start yourself is not tainted even if it builds on that earlier answer. Anything lasting or risky still asks or is refused (see above), and the shell rules apply to every task.
 
-Every tool call is logged to the SQLite `audit_log` table. Injection attempts are logged with sender and content.
+Shell commands (allowed and denied), approvals, installs and every change a tool makes are logged to the SQLite `audit_log` table (plain reads are not). Injection attempts are logged with sender and content.
 
 ---
 
