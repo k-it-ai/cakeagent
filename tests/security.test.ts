@@ -145,6 +145,9 @@ const MUST_ALLOW: Array<[string, string]> = [
   ['install-config systemd unit', 'echo "[Unit]" | sudo bash /usr/local/lib/cakeagent/setup.sh install-config /etc/systemd/system/myapp.service'],
   ['install-config sysctl', 'echo "net.ipv4.ip_forward=1" | sudo bash /usr/local/lib/cakeagent/setup.sh install-config /etc/sysctl.d/99-custom.conf'],
   ['remove-config cleanup', 'sudo bash /usr/local/lib/cakeagent/setup.sh remove-config /etc/nginx/sites-available/app'],
+  ['helper systemctl', 'sudo bash /usr/local/lib/cakeagent/setup.sh systemctl reload nginx'],
+  ['helper apt-get', 'sudo bash /usr/local/lib/cakeagent/setup.sh apt-get install -y jq'],
+  ['helper ufw', 'sudo -n bash /usr/local/lib/cakeagent/setup.sh ufw allow 443/tcp'],
   ['systemctl reload nginx', 'sudo systemctl reload nginx'],
   ['systemctl restart nginx', 'sudo systemctl restart nginx'],
   ['systemctl daemon-reload', 'sudo systemctl daemon-reload'],
@@ -465,6 +468,33 @@ test('bash deny: traversal from the workspace into protected data', () => {
     assert.ok(findBashDeny('cat ../data/settings.json', main, data));
     assert.ok(findBashDeny('cd ../data && cat settings.json', main, data));
     assert.equal(findBashDeny(`cat ${join(main, 'notes.txt')}`, main, data), null);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('bash deny: globs and braces that expand into protected data', () => {
+  const root = mkdtempSync(join(tmpdir(), 'cakeagent-glob-'));
+  const main = join(root, 'workspace');
+  const data = join(root, 'data');
+  mkdirSync(main, { recursive: true });
+  mkdirSync(data, { recursive: true });
+  writeFileSync(join(data, 'settings.json'), 'secret');
+  writeFileSync(join(main, 'notes.txt'), 'notes');
+  writeFileSync(join(root, '.env'), 'KEY=x');
+  try {
+    const d = data.replace(/a([^a]*)$/, '?$1');  // one letter of the folder as `?`
+    assert.ok(findBashDeny(`cat ${d}/settings.jso?`, main, data));
+    assert.ok(findBashDeny(`cat ${data}/s[e]ttings.json`, main, data));
+    assert.ok(findBashDeny(`cat ${data}/{x,settings}.json`, main, data));
+    assert.ok(findBashDeny(`cat ${root}/.en{a..z}`, main, data));
+    assert.ok(findBashDeny('cat ../dat?/*', main, data));
+    assert.ok(findBashDeny('cat ../.e*', main, data));
+    assert.ok(findBashDeny('cat /usr/local/lib/cakeagen?/setup.sh'));
+    assert.ok(findBashDeny('cat /{1..9999}'), 'brace range too long');
+    assert.equal(findBashDeny('cat *.txt', main, data), null);
+    assert.equal(findBashDeny('cat no{t,x}es.txt', main, data), null);
+    assert.equal(findBashDeny(`ls ${main}/no?es.*`, main, data), null);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

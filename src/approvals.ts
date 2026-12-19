@@ -40,8 +40,9 @@ interface Pending {
 /** Extra buttons that also save a rule (see rules.ts): ♾ Always / 🚫 Never. */
 export interface RuleButtons {
   /** Shown only when this call may be allowed for good. */
-  always?: () => void;
-  never: () => void;
+  /** Both return why the rule was not saved, or null. */
+  always?: () => string | null;
+  never: () => string | null;
 }
 
 export const DEFAULT_APPROVAL_TIMEOUT_MS = 10 * 60_000;
@@ -115,8 +116,14 @@ function settle(id: string, decision: Decision, saved?: 'always' | 'never'): boo
   clearTimeout(p.timer);
   let mark = decision === 'approved' ? '✅ Approved' : decision === 'rejected' ? '❌ Rejected' : '⌛ Expired';
   try {
-    if (saved === 'always' && p.rule?.always) { p.rule.always(); mark = '♾ Approved, from now on without asking'; }
-    if (saved === 'never' && p.rule) { p.rule.never(); mark = '🚫 Rejected, from now on blocked'; }
+    if (saved === 'always' && p.rule?.always) {
+      const err = p.rule.always();
+      mark = err ? `✅ Approved once (rule not saved: ${err})` : '♾ Approved, from now on without asking';
+    }
+    if (saved === 'never' && p.rule) {
+      const err = p.rule.never();
+      mark = err ? `❌ Rejected (rule not saved: ${err})` : '🚫 Rejected, from now on blocked';
+    }
   } catch (err) {
     log.error({ context: 'approvals', err: (err as Error).message }, 'Could not save the rule');
   }

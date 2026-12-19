@@ -60,7 +60,7 @@ test('approval card: Always/Never buttons save the rule; Always only when offere
   initApprovals({ send: async (_t, b) => { sent = b; return 1; }, edit: async () => {} });
   const saved: string[] = [];
   const p = requestApproval({ title: 'Use notion: create page' }, undefined, 5000, {
-    always: () => saved.push('always'), never: () => saved.push('never'),
+    always: () => { saved.push('always'); return null; }, never: () => { saved.push('never'); return null; },
   });
   await new Promise(r => setImmediate(r));
   const flat = sent.flat().map(b => b.text);
@@ -70,7 +70,7 @@ test('approval card: Always/Never buttons save the rule; Always only when offere
   assert.deepEqual(saved, ['always']);
 
   // Never-list call: no Always button; a forged "a" counts as a plain approve.
-  const q = requestApproval({ title: 'Use slack: send message' }, undefined, 5000, { never: () => saved.push('never') });
+  const q = requestApproval({ title: 'Use slack: send message' }, undefined, 5000, { never: () => { saved.push('never'); return null; } });
   await new Promise(r => setImmediate(r));
   assert.deepEqual(sent.flat().map(b => b.text), ['✅ Approve', '❌ Reject', '🚫 Never']);
   const id = /^ap:([0-9a-f]{12}):/.exec(sent[0]![0]!.data)![1];
@@ -78,10 +78,20 @@ test('approval card: Always/Never buttons save the rule; Always only when offere
   assert.equal(await q, 'approved');
   assert.deepEqual(saved, ['always']);
 
-  const r = requestApproval({ title: 'x' }, undefined, 5000, { never: () => saved.push('never') });
+  const r = requestApproval({ title: 'x' }, undefined, 5000, { never: () => { saved.push('never'); return null; } });
   await new Promise(r2 => setImmediate(r2));
   assert.equal(resolveApproval(sent[1]![0]!.data), true);
   assert.equal(await r, 'rejected');
   assert.deepEqual(saved, ['always', 'never']);
+
+  // A rule that cannot be saved says so on the card.
+  const edits: string[] = [];
+  initApprovals({ send: async (_t, b) => { sent = b; return 1; }, edit: async (_m, t) => { edits.push(t); } });
+  const f = requestApproval({ title: 'y' }, undefined, 5000, { always: () => 'At most 100 rules.', never: () => null });
+  await new Promise(r2 => setImmediate(r2));
+  assert.equal(resolveApproval(sent[1]![0]!.data), true);
+  assert.equal(await f, 'approved');
+  await new Promise(r2 => setImmediate(r2));
+  assert.match(edits.at(-1)!, /Approved once \(rule not saved: At most 100 rules\.\)/);
   initApprovals(null);
 });

@@ -53,7 +53,8 @@ export function isSimpleReadCommand(command: string): boolean {
 }
 
 export function usesSudo(command: string): boolean {
-  return /(^|[\s;&|(`])sudo(\s|$)/.test(normalizeCommand(command));
+  // By basename too: /usr/bin/sudo and /usr/bi?/sudo are the same program.
+  return /(^|[\s;&|(`])(?:\S*\/)?sudo(\s|$)/.test(normalizeCommand(command));
 }
 
 export function bashApproval(command: string, state: RunState): ApprovalRequest | null {

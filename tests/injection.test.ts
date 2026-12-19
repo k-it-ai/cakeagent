@@ -166,9 +166,16 @@ test('injection: triage output is clamped to known uids, labels and one line', (
 test('injection: reading a downloaded file taints the run', async () => {
   const { readsOutsideFile } = await import('../src/hooks.js');
   const data = '/opt/cakeagent/data';
-  assert.equal(readsOutsideFile('Read', { file_path: `${data}/downloads/mail-12-2.pdf` }, data), true);
-  assert.equal(readsOutsideFile('Grep', { path: `${data}/tmp` }, data), true);
-  assert.equal(readsOutsideFile('Bash', { command: `pdftotext ${data}/downloads/x.pdf -` }, data), true);
-  assert.equal(readsOutsideFile('Read', { file_path: '/opt/cakeagent/workspace/notes.md' }, data), false);
-  assert.equal(readsOutsideFile('Bash', { command: 'ls -la' }, data), false);
+  const ws = '/opt/cakeagent/workspace';
+  assert.equal(readsOutsideFile('Read', { file_path: `${data}/downloads/mail-12-2.pdf` }, data, ws), true);
+  assert.equal(readsOutsideFile('Grep', { path: `${data}/tmp` }, data, ws), true);
+  assert.equal(readsOutsideFile('Bash', { command: `pdftotext ${data}/downloads/x.pdf -` }, data, ws), true);
+  // Relative paths resolve against the workspace, as the agent's shell does.
+  assert.equal(readsOutsideFile('Read', { file_path: '../data/downloads/a.pdf' }, data, ws), true);
+  assert.equal(readsOutsideFile('Bash', { command: 'cat ../data/tmp/x.txt' }, data, ws), true);
+  assert.equal(readsOutsideFile('Bash', { command: `cd ${data} && cat downloads/x.txt` }, data, ws), true);
+  assert.equal(readsOutsideFile('Bash', { command: `cat "${data}"/tmp/x.txt` }, data, ws), true);
+  assert.equal(readsOutsideFile('Read', { file_path: `${ws}/notes.md` }, data, ws), false);
+  assert.equal(readsOutsideFile('Bash', { command: 'ls -la' }, data, ws), false);
+  assert.equal(readsOutsideFile('Bash', { command: 'cat tmp/notes.txt' }, data, ws), false);
 });

@@ -478,7 +478,8 @@ if [ "${1:-}" = "certbot" ]; then
   # (--pre-h, --config-d) and joined short options (-nc FILE).
   for arg in "$@"; do
     case "$arg" in
-      --pre-*|--post*|--deploy*|--renew-h*|--manual-a*|--manual-c*)
+      # Shortest unique prefixes: --dep is --deploy-hook, --po is --post-hook.
+      --pre-*|--po*|--dep*|--renew-h*|--manual-a*|--manual-c*)
         echo "Denied: ${arg%%=*} — use /etc/letsencrypt/renewal-hooks/{pre,deploy,post}/ via install-config instead" >&2
         exit 1
         ;;
@@ -617,7 +618,8 @@ fi
 if [ "${1:-}" = "cloudtools" ]; then
   echo "🍰 Installing cloud tools..."
   apt_install restic curl
-  CUR=$(rclone version 2>/dev/null | sed -n 's/^rclone v\([0-9]*\.[0-9]*\).*/\1/p' | head -1)
+  # `|| true`: with pipefail a missing rclone (127) would end the job here.
+  CUR=$(rclone version 2>/dev/null | sed -n 's/^rclone v\([0-9]*\.[0-9]*\).*/\1/p' | head -1 || true)
   if [ -z "$CUR" ] || [ "$(printf '%s\n1.69\n' "$CUR" | sort -V | head -1)" != "1.69" ]; then
     ARCH=$(dpkg --print-architecture)
     case "$ARCH" in amd64|arm64|i386) ;; armhf) ARCH=arm-v7 ;; *) echo "❌ Unsupported architecture $ARCH" >&2; exit 1 ;; esac
@@ -633,9 +635,10 @@ if [ "${1:-}" = "cloudtools" ]; then
     dpkg -i "$TMPD/$DEB" >/dev/null
     rm -rf "$TMPD"
   fi
-  # Holds drive tokens: orchestrator only.
-  install -d -m 0700 -o "$SERVICE_USER" -g "$SERVICE_USER" "$INSTALL_DIR/data/rclone"
-  chmod 0700 "$INSTALL_DIR/data/rclone"
+  # Holds drive tokens: orchestrator only. Made as the service user: data/ is
+  # theirs, and root following a planted data/rclone symlink would hand any
+  # directory to them.
+  sudo -u "$SERVICE_USER" install -d -m 0700 "$INSTALL_DIR/data/rclone"
   echo "✅ $(rclone version | head -1), $(restic version | cut -d' ' -f1-2)"
   exit 0
 fi
@@ -739,11 +742,14 @@ if [ "${1:-}" = "privsep" ]; then
   # everything running as that user first, and never follow a symlink: a
   # planted link (e.g. workspace -> /etc/sudoers.d) must not get group write.
   systemctl stop "$SERVICE_NAME" 2>/dev/null || true
+  # Any failure from here on must not leave the bot stopped: it is the only
+  # way the owner hears about the result.
+  trap 'systemctl start "$SERVICE_NAME" 2>/dev/null || true' EXIT
   pkill -u "$SERVICE_USER" 2>/dev/null || true
   id "$AGENT_USER" &>/dev/null && { pkill -u "$AGENT_USER" 2>/dev/null || true; }
   for p in "$INSTALL_DIR" "$INSTALL_DIR/data" "$INSTALL_DIR/workspace" "$INSTALL_DIR/data/tmp" \
            "$INSTALL_DIR/data/downloads" "$INSTALL_DIR/agent-home"; do
-    if [ -L "$p" ]; then echo "   ❌ $p is a symlink — refusing." >&2; systemctl start "$SERVICE_NAME"; exit 1; fi
+    if [ -L "$p" ]; then echo "   ❌ $p is a symlink — refusing." >&2; exit 1; fi
   done
   AGENT_HOME="$INSTALL_DIR/agent-home"
   if ! id "$AGENT_USER" &>/dev/null; then
@@ -770,9 +776,10 @@ if [ "${1:-}" = "privsep" ]; then
   chmod 710 "$INSTALL_DIR/data"
   find "$INSTALL_DIR/data" -xdev -mindepth 1 ! -type l ! -path "$INSTALL_DIR/data/tmp*" ! -path "$INSTALL_DIR/data/downloads*" -exec chmod go-rwx {} +
   ENV_FILE="$INSTALL_DIR/.env"
-  set_env_var CAKEAGENT_AGENT_USER "$AGENT_USER" || { systemctl start "$SERVICE_NAME"; exit 1; }
+  set_env_var CAKEAGENT_AGENT_USER "$AGENT_USER" || exit 1
   ensure_mcp_user || exit 1
   write_sudoers || exit 1
+  trap - EXIT
   systemctl restart "$SERVICE_NAME"
   echo "✅ Privilege split on. Conversations start fresh (memory is kept)."
   echo "   Undo: remove CAKEAGENT_AGENT_USER from $ENV_FILE and restart."
@@ -897,6 +904,8 @@ if [ "${1:-}" = "update" ]; then
   fi
   # Refresh the root-owned helper, sudoers, and service file. Skip if /etc is
   # read-only (e.g. invoked from inside the systemd sandbox).
+  UNIT_FILE="/etc/systemd/system/${SERVICE_NAME}.service"
+  PREV_UNIT=""
   if touch /etc/sudoers.d/.writetest 2>/dev/null; then
     rm -f /etc/sudoers.d/.writetest
     # Root-installed files come from the verified commit in root's mirror,
@@ -911,12 +920,16 @@ if [ "${1:-}" = "update" ]; then
     fi
     install_helper "$VERIFIED/setup.sh"
     ensure_packages
+    # Kept for a rollback: the old code may not run under the new unit.
+    if [ "$CHANGED" = 1 ] && [ -f "$UNIT_FILE" ]; then
+      PREV_UNIT=$(mktemp); cp -p "$UNIT_FILE" "$PREV_UNIT"
+    fi
     sed -e "s|/opt/cakeagent|${INSTALL_DIR}|g" \
         -e "s|^ExecStart=/usr/bin/node |ExecStart=${NODE_BIN} |" \
         -e "s|User=cakeagent|User=${SERVICE_USER}|g" \
         -e "s|Group=cakeagent|Group=${SERVICE_USER}|g" \
         -e "/\[Service\]/a Environment=PATH=${NODE_DIR}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
-        "$VERIFIED/cakeagent.service" > "/etc/systemd/system/${SERVICE_NAME}.service"
+        "$VERIFIED/cakeagent.service" > "$UNIT_FILE"
     rm -rf "$VERIFIED"
     ensure_mcp_user || echo "   ⚠️ Could not set up the MCP user — external MCP servers keep running as $AGENT_USER." >&2
     write_sudoers || exit 1
@@ -932,19 +945,26 @@ if [ "${1:-}" = "update" ]; then
       if db_snapshot "$INSTALL_DIR/data"; then SNAP=1
       else echo "   ⚠️ Could not copy the database — going on without a copy." >&2; fi
       STAMP=$(date +%s)
-      systemctl start "$SERVICE_NAME"
-      echo "   Waiting for the agent to come up…"
       ok=0
-      for _ in $(seq 1 45); do
-        sleep 2
-        if [ -f "$HEALTH" ] && [ "$(stat -c %Y "$HEALTH")" -ge "$STAMP" ]; then ok=1; break; fi
-      done
+      # A failed start (e.g. the new unit file) takes the rollback path too.
+      if systemctl start "$SERVICE_NAME"; then
+        echo "   Waiting for the agent to come up…"
+        for _ in $(seq 1 45); do
+          sleep 2
+          if [ -f "$HEALTH" ] && [ "$(stat -c %Y "$HEALTH")" -ge "$STAMP" ]; then ok=1; break; fi
+        done
+      fi
       if [ "$ok" = 1 ]; then
+        [ -n "$PREV_UNIT" ] && rm -f "$PREV_UNIT"
         echo "✅ Updated to $TARGET_LABEL and running."
       else
         echo "   ❌ The new version did not come up within 90s."
         systemctl stop "$SERVICE_NAME" 2>/dev/null || true
         rollback
+        if [ -n "$PREV_UNIT" ]; then
+          mv -f "$PREV_UNIT" "$UNIT_FILE"
+          systemctl daemon-reload
+        fi
         if [ "$SNAP" = 1 ]; then
           if db_restore "$INSTALL_DIR/data"; then echo "   Database put back as it was before the update."
           else echo "   ⚠️ Could not put the database back — copy is in data/.pre-update." >&2; fi
@@ -1057,7 +1077,7 @@ if [ "${1:-}" = "systemctl" ]; then
   case "$VERB" in
     stop|restart|disable|enable|mask|unmask|kill)
       case "$UNIT" in
-        ssh|sshd|sshd.service|ssh.socket|sshd.socket|networking|networking.service)
+        ssh|sshd|ssh.service|sshd.service|ssh.socket|sshd.socket|networking|networking.service)
           echo "Denied: $VERB on critical unit $UNIT" >&2
           exit 1
           ;;
@@ -1194,7 +1214,8 @@ if [ "${1:-}" = "iptables" ] || [ "${1:-}" = "ip6tables" ]; then
         echo "Denied: $CMD $arg (flush/delete/zero not allowed)" >&2
         exit 1
         ;;
-      --modprobe|--modprobe=*|-M)
+      # Also abbreviated (--modp=X) and joined (-M/x, -nM/x).
+      --modp*|-M*|-[!-]*M*)
         echo "Denied: $CMD $arg (runs a program as root)" >&2
         exit 1
         ;;
@@ -1271,18 +1292,25 @@ if [ "${1:-}" = "ufw" ]; then
 fi
 
 # --- firewall-cmd: safe wrapper ---
-# Allows zone/port/service management. Blocks panic-on, remove-service=ssh, remove-port=22, set-default-zone=trusted.
+# Allows zone/port/service management. Blocks panic-on, removing SSH, changing
+# the default zone, interfaces/sources, rich rules and direct rules. Options
+# are matched by prefix (the parser takes abbreviations), and a value may be
+# joined (--opt=v) or the next argument (--opt v).
 if [ "${1:-}" = "firewall-cmd" ]; then
   shift
-  for arg in "$@"; do
-    case "$arg" in
-      --panic-on|--remove-service=ssh|--remove-port=22*|--set-default-zone=*|\
-      --add-interface*|--change-interface*|--change-zone*|--add-source*|--change-source*|\
-      --*rich-rule*|--direct|--passthrough*|--*from-file*|--path-*|*modprobe*)
-        echo "Denied: firewall-cmd $arg" >&2
-        exit 1
-        ;;
+  ARGS=("$@")
+  for i in "${!ARGS[@]}"; do
+    arg="${ARGS[$i]}"
+    key="${arg%%=*}"
+    if [[ "$arg" == *=* ]]; then val="${arg#*=}"; else val="${ARGS[$((i + 1))]:-}"; fi
+    deny=0
+    case "$key" in
+      --panic-on*|--set-def*|--add-int*|--change-i*|--change-z*|--add-sou*|--change-s*|\
+      --*rich*|--dir*|--pas*|--*from-f*|--path*|*modprobe*) deny=1 ;;
+      --remove-se*) [ "${val,,}" = ssh ] && deny=1 ;;
+      --remove-po*) covers_ssh "$val" && deny=1 ;;
     esac
+    if [ "$deny" = 1 ]; then echo "Denied: firewall-cmd $arg" >&2; exit 1; fi
   done
   firewall-cmd "$@"
   exit $?

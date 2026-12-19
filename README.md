@@ -58,7 +58,7 @@ The setup script:
 1. Checks Node.js
 2. Creates a `cakeagent` system user (nologin shell, home at `/opt/cakeagent`)
 3. Installs dependencies and builds
-4. Configures passwordless sudo (`apt-get`, `apt`, `systemctl`, `nft`, `iptables`, `ip6tables`, `ufw`, `firewall-cmd`, `fail2ban-client`, `netfilter-persistent`, `setup.sh`) — hooks restrict usage
+4. Configures passwordless sudo for the root helper only (`setup.sh` with `apt-get`, `apt`, `systemctl`, `nft`, `iptables`, `ip6tables`, `ufw`, `firewall-cmd`, `fail2ban-client`, `netfilter-persistent`, which check their arguments) — hooks restrict usage
 5. Asks for your **Telegram bot token** — [get one from @BotFather](https://t.me/BotFather)
 6. Asks for your **Telegram user ID** — [get it from @userinfobot](https://t.me/userinfobot)
 7. Asks for **Claude authentication** (see below)
@@ -325,7 +325,7 @@ CakeAgent gives Claude real system access — it installs packages, manages serv
 | Layer | What it does |
 |-------|-------------|
 | **OS sandbox** | Dedicated `cakeagent` user (nologin shell), systemd `ProtectSystem=strict`, `ProtectHome=true`, `PrivateTmp=true`, hang watchdog (restart after a 60 s stall) |
-| **Sudoers** | Passwordless sudo limited to `apt-get`, `apt`, `systemctl`, `nft`, `iptables`, `ip6tables`, `ufw`, `firewall-cmd`, `fail2ban-client`, `netfilter-persistent`, and `setup.sh` only — destructive verbs still blocked by the bash hook |
+| **Sudoers** | Passwordless sudo only for the root helper `setup.sh`, which wraps `apt-get`, `apt`, `systemctl`, `nft`, `iptables`, `ip6tables`, `ufw`, `firewall-cmd`, `fail2ban-client` and `netfilter-persistent` and refuses destructive arguments; the bash hook blocks them too |
 | **PreToolUse hooks** | 8 hook groups validate every Bash, Read, Grep, Glob, Write, Edit, MultiEdit, NotebookEdit, WebFetch and external MCP call. ~200 Bash deny patterns cover shell injection, reverse shells, inline execution, destructive ops, secret access, critical system files, firewall mutations, source code writes, Unicode whitespace injection, control characters, IFS manipulation, process substitution, and zsh dangerous builtins. Commands are normalized (quotes/backslashes stripped, newlines folded) before pattern matching. |
 | **Agent controls** | `acceptEdits` permission mode, `maxTurns: 25`, owner-only chat (anyone else is ignored before anything is stored), rate limiting |
 | **Runtime checks** | Prompt injection detection, memory/skill content sanitization, startup permission auto-fix (`.env`, `data/`, `.mcp.json`, `credentials/`) |

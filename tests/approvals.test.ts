@@ -27,6 +27,8 @@ test('policy: every sudo command needs approval', () => {
   assert.ok(usesSudo('sudo apt-get install -y jq'));
   assert.ok(usesSudo('cd /tmp && sudo systemctl restart nginx'));
   assert.ok(!usesSudo('echo pseudo'));
+  assert.ok(usesSudo('/usr/bin/sudo bash x'));
+  assert.ok(usesSudo('ls && /usr/bi?/sudo id'));
   assert.ok(bashApproval('sudo apt-get install jq', s));
   assert.equal(bashApproval('ls -la', s), null);
   assert.equal(bashApproval('npm run build', s), null);

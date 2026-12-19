@@ -8,6 +8,7 @@ import { neverAllow, ruleFor, setRule } from './rules.js';
 import { homedir } from 'node:os';
 import { agentUser } from './privsep.js';
 import { join, resolve, isAbsolute } from 'node:path';
+import { readdirSync } from 'node:fs';
 
 // Normalize command for pattern matching. Quotes and backslashes are removed
 // (to defeat `b"a"sh`), and newlines are folded to spaces (to defeat
@@ -106,10 +107,113 @@ function bashCdTargets(cmd: string, baseDir: string): string[] {
   return targets;
 }
 
+// Shell globs and braces: bash expands `/op?/cakeagent/.en{a..z}` to a path
+// the literal checks never see, so the existing paths a pattern can reach are
+// listed (a superset of bash: dotfiles always match) and checked too.
+class GlobTooBroad extends Error {}
+const GLOB_CHAR = /[*?[{]/;
+const MAX_GLOB_ENTRIES = 20_000;
+const MAX_BRACE_WORDS = 256;
+
+function expandBraces(word: string, out: string[]): void {
+  for (let open = word.indexOf('{'); open >= 0; open = word.indexOf('{', open + 1)) {
+    let depth = 0, close = -1;
+    const commas: number[] = [];
+    for (let i = open; i < word.length; i++) {
+      if (word[i] === '{') depth++;
+      else if (word[i] === '}' && --depth === 0) { close = i; break; }
+      else if (word[i] === ',' && depth === 1) commas.push(i);
+    }
+    if (close < 0) break;
+    const body = word.slice(open + 1, close);
+    let alts: string[] | null = null;
+    if (commas.length) {
+      alts = [];
+      let from = open + 1;
+      for (const c of [...commas, close]) { alts.push(word.slice(from, c)); from = c + 1; }
+    } else {
+      const range = body.match(/^(-?\d+|[a-zA-Z])\.\.(-?\d+|[a-zA-Z])(?:\.\.-?\d+)?$/);
+      if (range) {
+        const numeric = /\d/.test(range[1]!);
+        const a = numeric ? Number(range[1]) : range[1]!.charCodeAt(0);
+        const b = numeric ? Number(range[2]) : range[2]!.charCodeAt(0);
+        if (Math.abs(b - a) >= MAX_BRACE_WORDS) throw new GlobTooBroad();
+        alts = [];
+        for (let i = a; a <= b ? i <= b : i >= b; i += a <= b ? 1 : -1) alts.push(numeric ? String(i) : String.fromCharCode(i));
+      }
+    }
+    if (!alts) continue;
+    for (const alt of alts) expandBraces(word.slice(0, open) + alt + word.slice(close + 1), out);
+    return;
+  }
+  if (out.length >= MAX_BRACE_WORDS) throw new GlobTooBroad();
+  out.push(word);
+}
+
+function segmentRegExp(segment: string): RegExp {
+  let re = '';
+  for (let i = 0; i < segment.length; i++) {
+    const ch = segment[i]!;
+    if (ch === '*') re += '.*';
+    else if (ch === '?') re += '.';
+    else if (ch === '[') {
+      const close = segment.indexOf(']', i + 2);
+      if (close < 0) { re += '\\['; continue; }
+      let cls = segment.slice(i + 1, close);
+      const negate = cls[0] === '!' || cls[0] === '^';
+      if (negate) cls = cls.slice(1);
+      re += `[${negate ? '^' : ''}${cls.replace(/[\\\]^]/g, '\\$&')}]`;
+      i = close;
+    } else re += escapeRegExp(ch);
+  }
+  return new RegExp(`^${re}$`, 's');
+}
+
+/** The existing paths an absolute glob pattern can name; throws GlobTooBroad. */
+function expandGlob(pattern: string, budget: { left: number }): string[] {
+  let current = ['/'];
+  for (const segment of pattern.split('/').filter(Boolean)) {
+    const next: string[] = [];
+    if (!/[*?[]/.test(segment)) {
+      for (const dir of current) next.push(join(dir, segment));
+    } else {
+      const re = segmentRegExp(segment);
+      for (const dir of current) {
+        let names: string[];
+        try { names = readdirSync(dir); } catch { continue; }
+        budget.left -= names.length;
+        if (budget.left < 0) throw new GlobTooBroad();
+        for (const name of names) if (re.test(name)) next.push(join(dir, name));
+      }
+    }
+    current = next;
+  }
+  return current;
+}
+
+/** Path candidates of a token, its glob and brace expansions included. */
+function pathCandidates(token: string, baseDir: string, extraDirs: string[] = []): string[] {
+  const literal = tokenCandidates(token, baseDir, extraDirs);
+  if (!GLOB_CHAR.test(token)) return literal;
+  const candidates = [...literal];
+  const budget = { left: MAX_GLOB_ENTRIES };
+  // tokenCandidates lists [absolute, canonical] pairs: expand each absolute form.
+  for (let i = 0; i < literal.length; i += 2) {
+    const words: string[] = [];
+    expandBraces(literal[i]!, words);
+    for (const word of words) {
+      for (const match of expandGlob(word, budget)) candidates.push(match, canonicalPath(match));
+    }
+  }
+  return candidates;
+}
+
 const TRUSTED_HELPER = join(HELPER_DIR, 'setup.sh');
 const TRUSTED_HELPER_RE = new RegExp(
   `(?:^|[|;&]\\s*)\\s*sudo\\s+(?:-n\\s+)?bash\\s+(${escapeRegExp(TRUSTED_HELPER)})\\s+` +
-  `(?:install-config|remove-config|certbot|harden-sshd)(?:\\s|$)`,
+  // Every subcommand sudoers grants the agent (setup.sh write_sudoers) but run-job.
+  `(?:install-config|remove-config|certbot|harden-sshd|systemctl|apt|apt-get|nft|iptables|ip6tables|ufw|` +
+  `firewall-cmd|fail2ban-client|netfilter-persistent)(?:\\s|$)`,
 );
 
 function trustedHelperPath(cmd: string): string | null {
@@ -132,10 +236,13 @@ export function findBashSelfWrite(cmd: string, baseDir = join(PROJECT_ROOT, 'wor
       continue;
     }
     // A shell glob can expand into protected children even though the literal
-    // path (`/opt/cakeagent/*`) is not itself in the deny list.
-    const globAt = token.search(/[*?[]/);
-    const tokenToCheck = globAt >= 0 ? token.slice(0, globAt) : token;
-    const candidates = tokenCandidates(tokenToCheck, baseDir, cdTargets);
+    // path (`/opt/cakeagent/*`) is not itself in the deny list; one that matches
+    // nothing yet (a new file) is caught by its literal prefix.
+    const globAt = token.search(GLOB_CHAR);
+    const candidates = globAt < 0 ? tokenCandidates(token, baseDir, cdTargets) : [
+      ...tokenCandidates(token.slice(0, globAt), baseDir, cdTargets),
+      ...pathCandidates(token, baseDir, cdTargets),
+    ];
     const hit = SELF_PROTECTED_PATHS.find(p => candidates.some(c => p.test(c)));
     if (hit) return hit;
   }
@@ -178,7 +285,7 @@ function findBashPathAccess(cmd: string, baseDir: string, dataDir: string): RegE
       skippedHelper = true;
       continue;
     }
-    const candidates = tokenCandidates(token, baseDir, cdTargets);
+    const candidates = pathCandidates(token, baseDir, cdTargets);
     const hit = patterns.find(p => candidates.some(c => p.test(c)));
     if (hit) return hit;
   }
@@ -196,9 +303,14 @@ export function findBashDeny(
 ): RegExp | null {
   if (cmd.length > MAX_BASH_COMMAND) return /too-long/;
   const normalized = normalizeCommand(cmd);
-  return BASH_DENY.find(p => p.test(normalized)) ??
-    findBashSelfWrite(normalized, baseDir) ??
-    findBashPathAccess(normalized, baseDir, dataDir);
+  try {
+    return BASH_DENY.find(p => p.test(normalized)) ??
+      findBashSelfWrite(normalized, baseDir) ??
+      findBashPathAccess(normalized, baseDir, dataDir);
+  } catch (err) {
+    if (err instanceof GlobTooBroad) return /glob-too-broad/;
+    throw err;
+  }
 }
 
 /** Test helper: returns the first sensitive-path pattern matching `p`, or null. */
@@ -503,14 +615,27 @@ const APPROVAL_HOOK_TIMEOUT_S = Math.ceil(DEFAULT_APPROVAL_TIMEOUT_MS / 1000) + 
  * data/downloads and data/tmp hold files from outside: mail attachments,
  * drive downloads, forwarded documents, transcripts. Reading one taints the run.
  */
-export function readsOutsideFile(toolName: string, input: { file_path?: string; path?: string; command?: string }, dataDir: string): boolean {
+export function readsOutsideFile(
+  toolName: string,
+  input: { file_path?: string; path?: string; command?: string },
+  dataDir: string,
+  baseDir: string,
+): boolean {
   const data = canonicalPath(resolve(dataDir));
   const outside = (p: string) => isPathInside(join(data, 'downloads'), p) || isPathInside(join(data, 'tmp'), p);
   if (toolName === 'Read' || toolName === 'Grep' || toolName === 'Glob') {
     const p = input.file_path ?? input.path;
-    return !!p && outside(canonicalPath(resolve(p)));
+    return !!p && outside(canonicalPath(resolve(baseDir, p)));
   }
-  if (toolName === 'Bash') return /(?:^|[\s/'"])(?:downloads|tmp)\//.test(input.command ?? '') && (input.command ?? '').includes('data/');
+  if (toolName === 'Bash') {
+    const cmd = normalizeCommand(input.command ?? '');
+    const cdTargets = bashCdTargets(cmd, baseDir);
+    try {
+      return bashTokens(cmd).some(t => pathCandidates(t, baseDir, cdTargets).some(outside));
+    } catch {
+      return true;  // a glob too broad to list: assume it reached them
+    }
+  }
   return false;
 }
 
@@ -554,7 +679,9 @@ export function createHooks(state: RunState, workspaceDir = './workspace', dataD
           const denied = findBashDeny(command, baseDir, dataDir);
           if (denied) {
             logAudit('bash_denied', command.slice(0, 500));
-            return deny('Command matches a blocked pattern');
+            return deny(denied.source === 'glob-too-broad'
+              ? 'A wildcard in this command matches too many files: name the folder or files more narrowly'
+              : 'Command matches a blocked pattern');
           }
           const ask = bashApproval(command, state);
           if (ask) {
@@ -590,8 +717,8 @@ export function createHooks(state: RunState, workspaceDir = './workspace', dataD
           if (!ask) return {};
           const target = `${server}:${tname}`;
           const decision = await requestApproval(ask, state, DEFAULT_APPROVAL_TIMEOUT_MS, {
-            always: neverAllow(tname) ? undefined : () => { setRule(target, 'allow'); },
-            never: () => { setRule(target, 'block'); },
+            always: neverAllow(tname) ? undefined : () => setRule(target, 'allow'),
+            never: () => setRule(target, 'block'),
           });
           if (decision !== 'approved') {
             return deny(decision === 'timeout'
@@ -677,7 +804,7 @@ export function createHooks(state: RunState, workspaceDir = './workspace', dataD
         hooks: [async (input: HookInput) => {
           const toolName = 'tool_name' in input ? String(input.tool_name) : '';
           const ti = ('tool_input' in input ? input.tool_input : {}) as { file_path?: string; path?: string; command?: string };
-          const source = taintSource(toolName) ?? (readsOutsideFile(toolName, ti, dataDir) ? 'a downloaded file' : null);
+          const source = taintSource(toolName) ?? (readsOutsideFile(toolName, ti, dataDir, baseDir) ? 'a downloaded file' : null);
           if (source && !state.tainted) {
             state.tainted = source;
             logAudit('run_tainted', `${toolName} (${source})`);
