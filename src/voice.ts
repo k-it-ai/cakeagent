@@ -78,14 +78,13 @@ export async function transcribeAudio(
   const wavFile = join(dir, 'in.wav');
 
   try {
-    writeFileSync(oggFile, audio, { mode: 0o600, flag: 'wx' });
-    await execAsync('ffmpeg', ['-loglevel', 'error', '-i', oggFile, '-ar', '16000', '-ac', '1', '-f', 'wav', '-y', wavFile], opts.long ? 10 * 60_000 : 60_000);
-
     const { path: modelPath } = whisperModelPath(settings);
     if (!existsSync(modelPath)) {
       log.warn({ context: 'voice', modelPath }, 'Model not found');
       return null;
     }
+    writeFileSync(oggFile, audio, { mode: 0o600, flag: 'wx' });
+    await execAsync('ffmpeg', ['-loglevel', 'error', '-i', oggFile, '-ar', '16000', '-ac', '1', '-f', 'wav', '-y', wavFile], opts.long ? 10 * 60_000 : 60_000);
 
     const outPrefix = join(dir, 'out');
     // A meeting recording may take a while on a small server (base model,

@@ -23,6 +23,7 @@ import { getKv, logAudit, setKv } from './store.js';
 import type { RunState } from './types.js';
 import { waitForOwner } from './types.js';
 import { ownerOkIfTainted } from './approvals.js';
+import { toolText as text } from './types.js';
 
 export const SECRET_NAME_RE = /^[a-z][a-z0-9_]{1,40}$/;
 const SECRET_PREFIX = 'secret.';
@@ -308,7 +309,6 @@ export function scrubSecrets(text: string, values = allSecretValues()): string {
 // --- Agent tools -------------------------------------------------------------
 
 export function secretTools(state: RunState, chatId: string): Array<SdkMcpToolDefinition<any>> { // eslint-disable-line @typescript-eslint/no-explicit-any
-  const text = (t: string) => ({ content: [{ type: 'text' as const, text: t }] });
   return [
     tool(
       'ask_secret',

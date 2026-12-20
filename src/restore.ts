@@ -22,6 +22,7 @@ import { reencryptVault } from './vault.js';
 import { requestApproval } from './approvals.js';
 import { log } from './logger.js';
 import type { RunState } from './types.js';
+import { toolText as text } from './types.js';
 
 export const SNAPSHOT_RE = /^[0-9a-f]{8,64}$/;
 const DONE_KEY = 'restore:done';
@@ -245,7 +246,6 @@ export function backupTools(
   state: RunState, rootDir: string, dataDir: string, chatId: string,
   send: (chatId: string, text: string) => Promise<void>,
 ): Array<SdkMcpToolDefinition<any>> { // eslint-disable-line @typescript-eslint/no-explicit-any
-  const text = (t: string) => ({ content: [{ type: 'text' as const, text: t }] });
   const when = (iso: string) => iso.slice(0, 16).replace('T', ' ') + ' UTC';
   return [
     tool(

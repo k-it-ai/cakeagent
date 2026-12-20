@@ -32,10 +32,10 @@ import { existsSync, writeFileSync, readFileSync, mkdirSync, chmodSync, lstatSyn
 import { execFile } from 'node:child_process';
 import { join, resolve } from 'node:path';
 import type { RunState, TelegramUpdate, CakeSettings, IncomingMessage, ScheduledTask, Config } from './types.js';
-import { heldMs, endOwnerWaits } from './types.js';
+import { heldMs, endOwnerWaits, discardPending } from './types.js';
 import {
   DEFAULT_SETTINGS, VALID_MODELS, VALID_THINKING_LEVELS, INJECTION_PATTERNS,
-  MAX_SCHEDULE_INTERVAL_MS, createRunState, redactSecrets,
+  createRunState, redactSecrets,
 } from './types.js';
 import { parseCronExpression, computeNextCronRun } from './cron.js';
 import { advanceScheduledTask } from './scheduler.js';
@@ -49,7 +49,7 @@ import { moneyTools, PRICE_MARK, PRICE_WATCH_TOOLS } from './money.js';
 import { memoryView, handleMemoryButton, activityText } from './activity.js';
 import { documentTools } from './documents.js';
 import { initDrafts, handleCardButton } from './drafts.js';
-import { sendMail, ownerAddress } from './connectors/mail.js';
+import { sendMail, ownerAddress, downloadAttachment, displayName } from './connectors/mail.js';
 import { addEvent, buildEventIcs } from './connectors/calendar.js';
 import { startWatchers, watchTools, handleFeedback, triagePrompt, parseTriage } from './watchers.js';
 import type { MailCandidate } from './watchers.js';
@@ -57,8 +57,8 @@ import { FAST_MODEL, DEFAULT_MODEL } from './provider.js';
 import { scanDocument, pdfTextLayer } from './scan.js';
 import { confirmationLine, handleReceiptButton, initReceiptCards, receiptReminders } from './receipts.js';
 import type { ModelTier } from './scan.js';
-import { downloadAttachment } from './connectors/mail.js';
 import { callTools, callSetupTools, callsConfigured, initCalls, formatOutcome } from './calls.js';
+import { CALL_SENDER, RECORDING_MARK, storedMessageTaint } from './policy.js';
 
 // Match the systemd unit's UMask even when running under `npm run dev`.
 // Temporary audio, generated files, and SQLite sidecars stay private.
@@ -317,32 +317,15 @@ function ensureSystemTasks(chatId: string): void {
     const cronExpr = s[def.settingsField];
     const existing = store.getScheduleBySystemKey(def.key);
 
-    if (!cronExpr) {
-      if (existing && existing.status !== 'paused') {
-        store.updateSchedule(existing.id, { status: 'paused' } as Partial<ScheduledTask>);
-        log.info({ context: "system-tasks", key: def.key }, "Paused system task (cron empty)");
-      }
-      continue;
-    }
-
-    const fields = parseCronExpression(cronExpr);
-    if (!fields) {
-      log.warn({ context: "system-tasks", key: def.key, cronExpr }, "Invalid cron");
-      if (existing && existing.status !== 'paused') {
-        store.updateSchedule(existing.id, {
-          status: 'paused', lastError: 'invalid cron expression',
-        } as Partial<ScheduledTask>);
-      }
-      continue;
-    }
-
-    const next = computeNextCronRun(fields, new Date());
+    const fields = cronExpr ? parseCronExpression(cronExpr) : null;
+    const next = fields ? computeNextCronRun(fields, new Date()) : null;
     if (!next) {
-      log.warn({ context: "system-tasks", key: def.key, cronExpr }, "Cron has no occurrence in 8 years");
+      // Empty: switched off. Otherwise unusable: paused with the reason.
+      const problem = !cronExpr ? null : !fields ? 'invalid cron expression' : 'cron has no future occurrence';
+      if (problem) log.warn({ context: 'system-tasks', key: def.key, cronExpr }, problem);
       if (existing && existing.status !== 'paused') {
-        store.updateSchedule(existing.id, {
-          status: 'paused', lastError: 'cron has no future occurrence',
-        } as Partial<ScheduledTask>);
+        store.updateSchedule(existing.id, problem ? { status: 'paused', lastError: problem } : { status: 'paused' });
+        if (!problem) log.info({ context: 'system-tasks', key: def.key }, 'Paused system task (cron empty)');
       }
       continue;
     }
@@ -394,27 +377,9 @@ const taskQueue: ScheduledTask[] = [];
   const missed = store.getMissedSchedules(new Date().toISOString());
   for (const task of missed) {
     if (task.recurring) {
-      // Silently advance recurring tasks to the next future occurrence. If the
-      // stored expression is unusable, pause the task instead of retrying it
-      // every 15 seconds forever.
-      if (task.scheduleType === 'cron') {
-        const fields = parseCronExpression(task.scheduleValue);
-        const next = fields ? computeNextCronRun(fields, new Date()) : null;
-        if (next) {
-          store.updateSchedule(task.id, { nextRun: next.toISOString(), lastRun: new Date().toISOString(), lastError: null } as Partial<ScheduledTask>);
-        } else {
-          store.updateSchedule(task.id, { status: 'paused', lastError: 'invalid cron expression', lastRun: new Date().toISOString() } as Partial<ScheduledTask>);
-          log.warn({ context: "scheduler", taskId: task.id, scheduleValue: task.scheduleValue }, "Paused recurring task (invalid cron)");
-        }
-      } else {
-        const ms = Number(task.scheduleValue);
-        if (Number.isInteger(ms) && ms > 0 && ms <= MAX_SCHEDULE_INTERVAL_MS) {
-          store.updateSchedule(task.id, { nextRun: new Date(Date.now() + ms).toISOString(), lastRun: new Date().toISOString(), lastError: null } as Partial<ScheduledTask>);
-        } else {
-          store.updateSchedule(task.id, { status: 'paused', lastError: 'invalid interval', lastRun: new Date().toISOString() } as Partial<ScheduledTask>);
-          log.warn({ context: "scheduler", taskId: task.id, scheduleValue: task.scheduleValue }, "Paused recurring task (invalid interval)");
-        }
-      }
+      // Silently advance to the next future occurrence; an unusable
+      // expression pauses the task instead of retrying it forever.
+      advanceScheduledTask(task);
     } else {
       // Queue missed one-shot tasks to fire
       taskQueue.push(task);
@@ -539,8 +504,7 @@ async function selfUpdate(chatId: string): Promise<void> {
     store.setSession('');
     savePendingUpdate(config.dataDir, { chatId, before: r.before!, after: r.after!, message: r.message });
     await telegram.send(chatId, `${r.message} Tests passed. Restarting…`);
-    abortController.abort();
-    setTimeout(() => process.exit(0), 200);
+    restartSoon();
   } catch (err) {
     await telegram.send(chatId, `Update failed: ${(err as Error).message.slice(0, 200)}`).catch(() => {});
   }
@@ -588,8 +552,7 @@ async function installVoiceDeps(chatId: string, toggleKey: 'voiceReceive' | 'voi
     store.saveSettings(s);
 
     await telegram.send(chatId, 'Voice ready. Restarting...');
-    abortController.abort();
-    setTimeout(() => process.exit(0), 200);
+    restartSoon();
   } catch (err) {
     const s = store.loadSettings();
     s[toggleKey] = false;
@@ -735,8 +698,7 @@ async function handleChatCommand(cmd: string, chatId: string): Promise<boolean> 
     }
     case 'restart':
       await telegram.send(chatId, 'Restarting...');
-      abortController.abort();
-      setTimeout(() => process.exit(0), 200);
+      restartSoon();
       return true;
     case 'skills': {
       const index = store.loadSkillIndex();
@@ -937,10 +899,10 @@ function makeRunContext(chatId: string) {
 
 // Apply side effects queued by one agent run. Each run owns its state, so a
 // failed/parallel run cannot leak messages/files/schedules into another chat.
-async function flushRunState(state: RunState, fallbackChatId: string): Promise<void> {
-  for (const pending of state.pendingMessages.splice(0)) {
+async function flushRunState(state: RunState, chatId: string): Promise<void> {
+  for (const text of state.pendingMessages.splice(0)) {
     try {
-      await telegram.send(pending.chatId || fallbackChatId, pending.text);
+      await telegram.send(chatId, text);
     } catch (err) {
       log.error({ context: 'telegram', err: (err as Error).message }, 'Pending message failed');
     }
@@ -956,23 +918,16 @@ async function flushRunState(state: RunState, fallbackChatId: string): Promise<v
         log.error({ context: 'telegram', reason: checked.reason }, 'Pending file denied');
         continue;
       }
-      await telegram.sendFile(file.chatId || fallbackChatId, checked.path, file.caption);
+      await telegram.sendFile(chatId, checked.path, file.caption);
     } catch (err) {
       log.error({ context: 'telegram', err: (err as Error).message }, 'Pending file failed');
     }
   }
-  for (const op of state.pendingSchedules.splice(0)) {
-    if (op.action === 'create' && op.task) {
-      try {
-        store.addSchedule({
-          ...op.task,
-          chatId: op.task.chatId || fallbackChatId,
-          recurring: op.task.recurring ?? (op.task.scheduleType !== 'once'),
-          system: op.task.system ?? false,
-        });
-      } catch (err) {
-        log.error({ context: 'scheduler', err: (err as Error).message }, 'Failed to create scheduled task');
-      }
+  for (const task of state.pendingSchedules.splice(0)) {
+    try {
+      store.addSchedule({ ...task, chatId });
+    } catch (err) {
+      log.error({ context: 'scheduler', err: (err as Error).message }, 'Failed to create scheduled task');
     }
   }
 }
@@ -985,7 +940,7 @@ async function extractMemory(chatId: string, currentSettings: CakeSettings): Pro
     // Other people's words (call and recording transcripts) are not facts
     // about the owner, and an untainted run must not store them as memory.
     const recent = store.getMessagesSince(chatId, Date.now() - 60 * 60_000, 20)
-      .filter(m => m.sender_name !== 'Phone call' && !m.content?.startsWith(RECORDING_MARK));
+      .filter(m => !storedMessageTaint(m));
     if (recent.length === 0) return;
 
     const messagesXml = formatPrompt(recent);
@@ -1013,7 +968,7 @@ Instructions:
 4. If nothing new, respond "Memory up to date." and do NOT call update_memory.`;
 
     await runAgent(
-      { prompt, chatId },
+      { prompt },
       {
         picoServer: run.picoServer, hooks: run.hooks, settings: currentSettings, workspaceDir,
         allowedTools: memoryTools,
@@ -1023,9 +978,7 @@ Instructions:
 
     // Discard extraction side effects — extraction is silent and must never
     // send messages or create schedules.
-    run.state.pendingMessages.splice(0);
-    run.state.pendingFiles.splice(0);
-    run.state.pendingSchedules.splice(0);
+    discardPending(run.state);
     run.state.pendingMemoryExtraction = undefined;
 
     store.logAudit('memory_extraction', 'done');
@@ -1081,12 +1034,11 @@ async function processChat(): Promise<void> {
     const sessionId = store.getSession() ?? undefined;
     run = makeRunContext(chatId);
     // Call transcripts are what a stranger said: same rule as web content.
-    if (recent.some(m => m.sender_name === 'Phone call')) run.state.tainted = 'a phone call transcript';
-    if (recent.some(m => m.content?.startsWith(RECORDING_MARK))) run.state.tainted = 'a meeting recording';
+    for (const m of recent) run.state.tainted = storedMessageTaint(m) ?? run.state.tainted;
     let lastSentText = '';
 
     const { sessionId: newSessionId, result } = await runAgent(
-      { prompt, chatId, sessionId },
+      { prompt, sessionId },
       {
         picoServer: run.picoServer, hooks: run.hooks, settings: currentSettings, workspaceDir,
         signal: ctrl.signal, heldMs: () => (run ? heldMs(run.state) : 0),
@@ -1160,9 +1112,7 @@ async function processChat(): Promise<void> {
   } catch (err) {
     // A failed run must not leak its queued side effects into a later chat.
     if (run) {
-      run.state.pendingMessages.splice(0);
-      run.state.pendingFiles.splice(0);
-      run.state.pendingSchedules.splice(0);
+      discardPending(run.state);
     }
     if (err instanceof StoppedError) {
       // /stop already answered. Mark the messages as handled so they do not
@@ -1221,7 +1171,7 @@ async function executeScheduledTask(task: ScheduledTask): Promise<void> {
     if (task.task.startsWith(ROUTINE_MARK)) run.state.tainted = 'an incoming mail';
 
     const { sessionId: newSessionId, result } = await runAgent(
-      { prompt, chatId: task.chatId, sessionId },
+      { prompt, sessionId },
       {
         picoServer: run.picoServer, hooks: run.hooks, settings: currentSettings, workspaceDir,
         allowedTools: constrainedTools,
@@ -1235,7 +1185,7 @@ async function executeScheduledTask(task: ScheduledTask): Promise<void> {
 
     // Capture explicit sends before flush drains them so a final result that
     // merely repeats send_message is not delivered twice.
-    const sentTexts = new Set(run.state.pendingMessages.map(m => m.text.trim()));
+    const sentTexts = new Set(run.state.pendingMessages.map(m => m.trim()));
     await flushRunState(run.state, task.chatId);
     // System tasks communicate only through send_message. Their final result
     // ("Memory updated") is internal and would otherwise notify the user every
@@ -1254,9 +1204,7 @@ async function executeScheduledTask(task: ScheduledTask): Promise<void> {
   } catch (err) {
     // Discard side effects from a failed run rather than leaking them later.
     if (run) {
-      run.state.pendingMessages.splice(0);
-      run.state.pendingFiles.splice(0);
-      run.state.pendingSchedules.splice(0);
+      discardPending(run.state);
     }
     const errMsg = redactSecrets((err as Error).message);
     advanceScheduledTask(task, errMsg);
@@ -1292,11 +1240,12 @@ const schedulerInterval = setInterval(() => {
 }, 15_000);
 
 let messagesProcessed = 0;
+let lastPrune = 0;   // retention is counted in days: pruning hourly is plenty
 const heartbeatInterval = setInterval(() => {
   const uptime = Math.floor((Date.now() - startTime) / 60_000);
   try {
     log.info({ context: 'heartbeat', uptime, messagesProcessed, activeSchedules: store.countActiveSchedules() }, 'Heartbeat');
-    store.pruneOldData();
+    if (Date.now() - lastPrune > 3_600_000) { lastPrune = Date.now(); store.pruneOldData(); }
     maybeBackup();
     cleanupPreRestore(config.dataDir);
     const driveNote = driveReminder();
@@ -1350,7 +1299,7 @@ async function triageMail(items: MailCandidate[], s: CakeSettings) {
     let profile = '';
     try { profile = buildIndex(config.dataDir).split('## Topics')[0]!.slice(0, 1200); } catch { /* none */ }
     const { result } = await runAgent(
-      { prompt: triagePrompt(items, profile), chatId: config.telegramChatId },
+      { prompt: triagePrompt(items, profile) },
       {
         picoServer: run.picoServer, hooks: run.hooks, workspaceDir, allowedTools: [],
         settings: { ...s, model: FAST_MODEL, thinkingLevel: 'off', agentTimeoutMs: 120_000 },
@@ -1378,7 +1327,7 @@ async function extractDocument(tier: ModelTier, prompt: string, readPath: string
   try {
     const s = store.loadSettings();
     const { result } = await runAgent(
-      { prompt, chatId: config.telegramChatId },
+      { prompt },
       {
         picoServer: run.picoServer, hooks: run.hooks, workspaceDir, allowedTools: tools,
         settings: { ...s, model: tier === 'fast' ? FAST_MODEL : DEFAULT_MODEL, thinkingLevel: 'off', agentTimeoutMs: 180_000 },
@@ -1405,7 +1354,7 @@ async function fileInvoiceFromMail(m: MailCandidate): Promise<void> {
     const path = join(dir, `mail-${m.uid}-${part.part.replace(/[^0-9.]/g, '')}${ext}`);
     writeNewFile(path, att.data, sharedMode('file'));
     const r = await scanDocument(scanDeps, path);
-    const from = m.from.replace(/\s*<.*>$/, '');
+    const from = displayName(m.from);
     if (r.status === 'filed' && !r.carded) await telegram.send(config.telegramChatId, `${confirmationLine(r.receipt!)}\n_Filed from mail (${from})._`, { silent: true });
     else if (r.status === 'incomplete') await telegram.send(config.telegramChatId, `🧾 Invoice from ${from}: ${r.message} It is saved at ${path} — tell me the missing details and I'll file it.`, { silent: true });
     else if (r.status === 'duplicate') log.info({ context: 'receipts', uid: m.uid }, 'Mail invoice already filed');
@@ -1421,7 +1370,7 @@ function onInvoiceMail(m: MailCandidate, itemId: number): void {
   }
   store.setKv(`inv:${itemId}`, JSON.stringify({ uid: m.uid, from: m.from, subject: m.subject, docParts: m.docParts }));
   telegram.sendButtons(config.telegramChatId,
-    `🧾 *${m.from.replace(/\s*<.*>$/, '')}* sent what looks like an invoice: ${m.subject}\nShall I file invoices from mail automatically (archive + cloud folder)?`,
+    `🧾 *${displayName(m.from)}* sent what looks like an invoice: ${m.subject}\nShall I file invoices from mail automatically (archive + cloud folder)?`,
     [[{ text: '✅ Always', data: `inv:${itemId}:a` }, { text: 'Just this one', data: `inv:${itemId}:o` }, { text: '❌ No', data: `inv:${itemId}:n` }]],
     { silent: true }).catch(() => {});
 }
@@ -1479,12 +1428,18 @@ function restartWatchers(): void {
 
 const abortController = new AbortController();
 
+/** Stop polling and exit; systemd starts the new code (Restart=always). */
+function restartSoon(): void {
+  abortController.abort();
+  setTimeout(() => process.exit(0), 200);
+}
+
 // A finished call comes back as a message in the main chat, so the agent can
 // report the result and offer follow-ups. The transcript is untrusted.
 initCalls((outcome) => {
   const now = Date.now();
   store.saveMessage({
-    id: `call_${outcome.id}`, text: formatOutcome(outcome), senderId: 'call', senderName: 'Phone call',
+    id: `call_${outcome.id}`, text: formatOutcome(outcome), senderId: 'call', senderName: CALL_SENDER,
     chatId: config.telegramChatId, timestamp: now,
   });
   scheduleAgentRun();
@@ -1535,13 +1490,13 @@ async function handleUpdate(update: TelegramUpdate) {
     }
     if (cq.data.startsWith('inv:')) {
       const answer = await handleInvoiceChoice(cq.data);
-      await telegram.answerCallback(cq.id, answer.slice(0, 190));
+      await telegram.answerCallback(cq.id, answer);
       await telegram.editMessage(cq.chatId, cq.messageId, `🧾 ${answer}`);
       return;
     }
     if (cq.data.startsWith('fb:')) {
       const answer = await handleFeedback(cq.data);
-      await telegram.answerCallback(cq.id, answer.slice(0, 190));
+      await telegram.answerCallback(cq.id, answer);
       return;
     }
     if (cq.data.startsWith('rc:')) {
@@ -1559,7 +1514,7 @@ async function handleUpdate(update: TelegramUpdate) {
     }
     if (cq.data.startsWith('av:')) {
       const answer = await pickAvatar(cq.data);
-      await telegram.answerCallback(cq.id, answer.slice(0, 190));
+      await telegram.answerCallback(cq.id, answer);
       await telegram.editMessage(cq.chatId, cq.messageId, answer);
       return;
     }
@@ -1571,13 +1526,13 @@ async function handleUpdate(update: TelegramUpdate) {
     }
     if (cq.data.startsWith('dr:') || cq.data.startsWith('iv:')) {
       const r = await handleCardButton(cq.data, cq.messageId);
-      await telegram.answerCallback(cq.id, r.toast.slice(0, 190));
+      await telegram.answerCallback(cq.id, r.toast);
       await telegram.editMessage(cq.chatId, cq.messageId, r.text, r.buttons);
       return;
     }
     if (cq.data.startsWith('id:')) {
       const answer = handleIdeaButton(cq.data);
-      await telegram.answerCallback(cq.id, answer.slice(0, 190));
+      await telegram.answerCallback(cq.id, answer);
       return;
     }
     if (cq.data.startsWith('mm:')) {
@@ -1588,14 +1543,14 @@ async function handleUpdate(update: TelegramUpdate) {
     }
     if (cq.data.startsWith('tk:')) {
       const answer = handleTaskButton(cq.data);
-      await telegram.answerCallback(cq.id, answer.slice(0, 190));
+      await telegram.answerCallback(cq.id, answer);
       const v = tasksView();
       await telegram.editMessage(cq.chatId, cq.messageId, v.text, v.buttons.length ? v.buttons : undefined);
       return;
     }
     if (cq.data.startsWith('rl:')) {
       const answer = handleRuleButton(cq.data);
-      await telegram.answerCallback(cq.id, answer.slice(0, 190));
+      await telegram.answerCallback(cq.id, answer);
       const rules = loadRules();
       await telegram.editMessage(cq.chatId, cq.messageId, `${answer}\n\n${rulesText(rules)}`);
       return;
@@ -1733,7 +1688,6 @@ async function transcribeVoice(fileId: string, chatId: string, s: CakeSettings):
 // One at a time (whisper uses every core). The transcript is saved as a file
 // and arrives in the chat as a new message, marked so the run is tainted:
 // other people's words are outside content.
-const RECORDING_MARK = '[Meeting recording';
 const LONG_AUDIO_SECONDS = 5 * 60;
 let transcribing: Promise<void> = Promise.resolve();
 

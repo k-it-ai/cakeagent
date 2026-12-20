@@ -12,7 +12,7 @@ import * as z from 'zod';
 import { logAudit } from './store.js';
 import { log } from './logger.js';
 import type { Button, RunState } from './types.js';
-import { waitForOwner } from './types.js';
+import { waitForOwner, toolText, type ToolText } from './types.js';
 
 export type Decision = 'approved' | 'rejected' | 'timeout';
 
@@ -70,6 +70,12 @@ function card(req: ApprovalRequest, label?: string): string {
 export async function ownerOkIfTainted(state: RunState, title: string, detail: string): Promise<boolean> {
   if (!state.tainted) return true;
   return await requestApproval({ title, detail, reason: `Requested after reading ${state.tainted}.` }, state) === 'approved';
+}
+
+/** ownerOkIfTainted for a tool: null when it may go on, else the result to return. */
+export async function confirmTainted(state: RunState, title: string, detail: string,
+  refused = 'Not done: the owner did not approve.'): Promise<ToolText | null> {
+  return await ownerOkIfTainted(state, title, detail) ? null : toolText(refused);
 }
 
 export async function requestApproval(
@@ -173,7 +179,7 @@ export function approvalTools(state: RunState): Array<SdkMcpToolDefinition<any>>
       async (a) => {
         const d = await requestApproval({ title: a.title, detail: a.detail }, state);
         const msg = d === 'approved' ? 'Approved — go ahead.' : d === 'rejected' ? 'Rejected — do not do it.' : 'No answer — do not do it; tell the owner it is waiting for them.';
-        return { content: [{ type: 'text' as const, text: msg }] };
+        return toolText(msg);
       },
     ),
   ];

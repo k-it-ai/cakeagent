@@ -49,12 +49,13 @@ function combineSignal(signal: AbortSignal | undefined, timeoutMs: number): Abor
   return signal ? AbortSignal.any([signal, timeout]) : timeout;
 }
 
-async function tg(token: string, method: string, body?: unknown, retries = 0, signal?: AbortSignal): Promise<any> {
+/** One Bot API call (JSON or a multipart form), retrying up to three 429s. */
+async function call(token: string, method: string, body: string | FormData | undefined, timeoutMs: number, signal?: AbortSignal, retries = 0): Promise<any> {
   const res = await fetch(`https://api.telegram.org/bot${token}/${method}`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: body ? JSON.stringify(body) : undefined,
-    signal: combineSignal(signal, method === 'getUpdates' ? 45_000 : 30_000),
+    ...(typeof body === 'string' ? { headers: { 'Content-Type': 'application/json' } } : {}),
+    body,
+    signal: combineSignal(signal, timeoutMs),
   });
   let json: { ok: boolean; result?: any; description?: string; parameters?: { retry_after?: number } };
   try {
@@ -66,34 +67,19 @@ async function tg(token: string, method: string, body?: unknown, retries = 0, si
     if (res.status === 429 && retries < 3) {
       const wait = Math.min(Math.max(json.parameters?.retry_after ?? 5, 1), 60) * 1000;
       await new Promise(r => setTimeout(r, wait));
-      return tg(token, method, body, retries + 1, signal);
+      return call(token, method, body, timeoutMs, signal, retries + 1);
     }
     throw new Error(`Telegram ${method}: ${json.description ?? `HTTP ${res.status}`}`);
   }
   return json.result;
 }
 
-async function tgForm(token: string, method: string, form: FormData, retries = 0): Promise<any> {
-  const res = await fetch(`https://api.telegram.org/bot${token}/${method}`, {
-    method: 'POST',
-    body: form,
-    signal: combineSignal(undefined, 120_000),
-  });
-  let json: { ok: boolean; result?: any; description?: string; parameters?: { retry_after?: number } };
-  try {
-    json = await res.json() as typeof json;
-  } catch {
-    throw new Error(`Telegram ${method}: invalid JSON response (HTTP ${res.status})`);
-  }
-  if (!json.ok) {
-    if (res.status === 429 && retries < 3) {
-      const wait = Math.min(Math.max(json.parameters?.retry_after ?? 5, 1), 60) * 1000;
-      await new Promise(r => setTimeout(r, wait));
-      return tgForm(token, method, form, retries + 1);
-    }
-    throw new Error(`Telegram ${method}: ${json.description ?? `HTTP ${res.status}`}`);
-  }
-  return json.result;
+function tg(token: string, method: string, body?: unknown, signal?: AbortSignal): Promise<any> {
+  return call(token, method, body ? JSON.stringify(body) : undefined, method === 'getUpdates' ? 45_000 : 30_000, signal);
+}
+
+function tgForm(token: string, method: string, form: FormData): Promise<any> {
+  return call(token, method, form, 120_000);
 }
 
 function safeCut(text: string, cut: number): number {
@@ -214,7 +200,7 @@ export function createTelegramChannel(
             offset,
             timeout: 30,
             allowed_updates: ['message', 'callback_query'],
-          }, 0, signal);
+          }, signal);
 
           for (const u of updates) {
             offset = u.update_id + 1;
@@ -418,7 +404,7 @@ export function createTelegramChannel(
     },
 
     async answerCallback(callbackId: string, text?: string): Promise<void> {
-      await tg(token, 'answerCallbackQuery', { callback_query_id: callbackId, text })
+      await tg(token, 'answerCallbackQuery', { callback_query_id: callbackId, text: text?.slice(0, 190) })
         .catch(err => log.error({ context: 'telegram', err: err.message }, 'answerCallback failed'));
     },
 

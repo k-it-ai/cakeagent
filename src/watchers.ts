@@ -18,13 +18,14 @@ import { untrustedBlock } from './security.js';
 import { ownerOkIfTainted } from './approvals.js';
 import { getDb, getKv, setKv, logAudit } from './store.js';
 import { log } from './logger.js';
-import { mailConfigured, newImapClient, readMail, moveMail, documentParts } from './connectors/mail.js';
+import { mailConfigured, newImapClient, readMail, moveMail, documentParts, displayName } from './connectors/mail.js';
 import type { DocPart } from './connectors/mail.js';
 import { calendarConfigured, listEvents } from './connectors/calendar.js';
 import type { Button, CakeSettings, RunState } from './types.js';
 import { tool } from '@anthropic-ai/claude-agent-sdk';
 import type { SdkMcpToolDefinition } from '@anthropic-ai/claude-agent-sdk';
 import * as z from 'zod';
+import { toolText as text } from './types.js';
 
 export type Importance = 'urgent' | 'important' | 'normal' | 'low';
 
@@ -305,7 +306,7 @@ export class MailWatcher {
     }
     if (!push) return;
     const icon = r.importance === 'urgent' ? '❗' : '📬';
-    const text = `${icon} *${m.from.replace(/\s*<.*>$/, '')}*: ${m.subject}${r.summary ? `\n${r.summary}` : ''}`;
+    const text = `${icon} *${displayName(m.from)}*: ${m.subject}${r.summary ? `\n${r.summary}` : ''}`;
     await this.deps.sendButtons(text, [[
       { text: '👍 Important', data: `fb:${id}:u` },
       { text: '👎 Not important', data: `fb:${id}:d` },
@@ -378,7 +379,6 @@ export function startWatchers(deps: WatcherDeps): { stop(): Promise<void> } {
 // --- Agent tools -------------------------------------------------------------
 
 export function watchTools(state: RunState): Array<SdkMcpToolDefinition<any>> { // eslint-disable-line @typescript-eslint/no-explicit-any
-  const text = (t: string) => ({ content: [{ type: 'text' as const, text: t }] });
   return [
     tool(
       'watch_digest',

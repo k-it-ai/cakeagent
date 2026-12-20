@@ -160,45 +160,25 @@ export interface StoredMessage {
 }
 
 // `rowId` is the monotonic message_seq value, not SQLite's reusable rowid.
-// Assistant output is excluded by default: the SDK session already contains
-// it, and replaying it as a user-role message corrupts the next prompt.
+// Assistant output is left out: the SDK session already contains it, and
+// replaying it as a user-role message corrupts the next prompt.
+const MESSAGE_ROWS = `SELECT seq as rowId, sender_name, content, timestamp FROM messages
+  WHERE chat_id = ? AND COALESCE(sender_id, '') != 'assistant'`;
+
 // Startup/history variant: return the oldest rows in the window so a large
 // backlog drains in order instead of skipping its beginning.
-export function getMessagesSinceAsc(
-  chatId: string,
-  since: number,
-  limit = 50,
-  includeAssistant = false,
-): StoredMessage[] {
-  return db.prepare(
-    `SELECT seq as rowId, sender_name, content, timestamp FROM messages
-     WHERE chat_id = ? AND timestamp >= ? ${includeAssistant ? '' : "AND COALESCE(sender_id, '') != 'assistant'"}
-     ORDER BY seq ASC LIMIT ?`
-  ).all(chatId, since, limit) as StoredMessage[];
+export function getMessagesSinceAsc(chatId: string, since: number, limit = 50): StoredMessage[] {
+  return db.prepare(`${MESSAGE_ROWS} AND timestamp >= ? ORDER BY seq ASC LIMIT ?`).all(chatId, since, limit) as StoredMessage[];
 }
 
-export function getMessagesSince(
-  chatId: string,
-  since: number,
-  limit = 50,
-  includeAssistant = false,
-): StoredMessage[] {
-  const assistantClause = includeAssistant ? '' : ` AND COALESCE(sender_id, '') != 'assistant'`;
-  return db.prepare(
-    `SELECT seq as rowId, sender_name, content, timestamp FROM messages
-     WHERE chat_id = ? AND timestamp > ?${assistantClause}
-     ORDER BY seq DESC LIMIT ?`
-  ).all(chatId, since, limit) as StoredMessage[];
+export function getMessagesSince(chatId: string, since: number, limit = 50): StoredMessage[] {
+  return db.prepare(`${MESSAGE_ROWS} AND timestamp > ? ORDER BY seq DESC LIMIT ?`).all(chatId, since, limit) as StoredMessage[];
 }
 
 // Returns the *oldest* unseen rows first so a burst larger than `limit` is
 // drained in order instead of jumping the cursor over the middle of the burst.
 export function getMessagesAfterRow(chatId: string, rowId: number, limit = 50): StoredMessage[] {
-  return db.prepare(
-    `SELECT seq as rowId, sender_name, content, timestamp FROM messages
-     WHERE chat_id = ? AND seq > ? AND COALESCE(sender_id, '') != 'assistant'
-     ORDER BY seq ASC LIMIT ?`
-  ).all(chatId, rowId, limit) as StoredMessage[];
+  return db.prepare(`${MESSAGE_ROWS} AND seq > ? ORDER BY seq ASC LIMIT ?`).all(chatId, rowId, limit) as StoredMessage[];
 }
 
 // Full-text search across stored messages. Uses FTS5 if available, falls back

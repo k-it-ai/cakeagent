@@ -20,6 +20,7 @@ import { configValue } from './secrets.js';
 import { ownerOkIfTainted, requestApproval } from './approvals.js';
 import { log } from './logger.js';
 import type { RunState } from './types.js';
+import { toolText as text } from './types.js';
 
 const API = 'https://api.vapi.ai';
 export const VAPI_MODEL = 'claude-haiku-5-5';
@@ -253,7 +254,6 @@ export function formatOutcome(o: CallOutcome): string {
 // --- Agent tools ---------------------------------------------------------------
 
 export function callTools(state: RunState): Array<SdkMcpToolDefinition<any>> { // eslint-disable-line @typescript-eslint/no-explicit-any
-  const text = (t: string) => ({ content: [{ type: 'text' as const, text: t }] });
   return [
     tool(
       'place_call',
@@ -385,7 +385,6 @@ async function listNumbers(): Promise<VapiNumber[]> {
 }
 
 export function callSetupTools(state: RunState): Array<SdkMcpToolDefinition<any>> { // eslint-disable-line @typescript-eslint/no-explicit-any
-  const text = (t: string) => ({ content: [{ type: 'text' as const, text: t }] });
   return [
     tool(
       'calls_setup',

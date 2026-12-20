@@ -12,6 +12,7 @@ import { join } from 'node:path';
 import { tool } from '@anthropic-ai/claude-agent-sdk';
 import type { SdkMcpToolDefinition } from '@anthropic-ai/claude-agent-sdk';
 import * as z from 'zod';
+import { toolText } from './types.js';
 
 export const DOCS_PYTHON = '/opt/cakeagent-docs/bin/python';
 
@@ -114,7 +115,7 @@ export function documentTools(dataDir: string): Array<SdkMcpToolDefinition<any>>
       'Tested recipes for making Word (docx), Excel (xlsx), PowerPoint (pptx) and PDF files, filling PDF forms (pdf_form), and reading them (read). ' +
       'Call it before writing a document script.',
       { kind: z.enum(KINDS) },
-      async (a) => ({ content: [{ type: 'text' as const, text: documentsGuide(a.kind, dataDir) }] }),
+      async (a) => toolText(documentsGuide(a.kind, dataDir)),
     ),
   ];
 }

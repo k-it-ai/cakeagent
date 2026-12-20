@@ -19,6 +19,7 @@ import { ownerOkIfTainted, requestApproval } from './approvals.js';
 import { untrustedBlock } from './security.js';
 import { configValue } from './secrets.js';
 import type { RunState } from './types.js';
+import { toolText as text } from './types.js';
 
 export interface Routine {
   id: number;
@@ -190,7 +191,6 @@ export function routinePrompt(r: Routine, m: { uid: number; from: string; sender
 // --- Agent tool --------------------------------------------------------------
 
 export function routineTools(state: RunState): Array<SdkMcpToolDefinition<any>> { // eslint-disable-line @typescript-eslint/no-explicit-any
-  const text = (t: string) => ({ content: [{ type: 'text' as const, text: t }] });
   return [
     tool(
       'mail_routine',

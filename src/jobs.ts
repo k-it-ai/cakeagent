@@ -15,6 +15,7 @@ import { getKv, setKv, logAudit } from './store.js';
 import { requestApproval } from './approvals.js';
 import { log } from './logger.js';
 import type { RunState } from './types.js';
+import { toolText as text } from './types.js';
 
 export const JOBS = ['update', 'browser', 'privsep', 'cloudtools', 'voice'] as const;
 export type JobName = typeof JOBS[number];
@@ -134,7 +135,6 @@ const JOB_CARD: Record<JobName, { title: string; detail: string }> = {
 };
 
 export function jobTools(state: RunState, chatId: string, send: (chatId: string, text: string) => Promise<void>): Array<SdkMcpToolDefinition<any>> { // eslint-disable-line @typescript-eslint/no-explicit-any
-  const text = (t: string) => ({ content: [{ type: 'text' as const, text: t }] });
   return [
     tool(
       'server_job',

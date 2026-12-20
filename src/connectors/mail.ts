@@ -260,6 +260,11 @@ export interface OutgoingMail {
   icalEvent?: string;
 }
 
+/** "Anna Example <anna@example.com>" → "Anna Example". */
+export function displayName(from: string): string {
+  return from.replace(/\s*<.*>$/, '');
+}
+
 export const EMAIL_RE = /^[^\s@<>(),;:"]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$/;
 
 function mailOptions(m: OutgoingMail) {

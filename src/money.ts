@@ -17,6 +17,7 @@ import { isSafeOutboundUrl, untrustedBlock } from './security.js';
 import { parseCronExpression, computeNextCronRun } from './cron.js';
 import type { RunState } from './types.js';
 import { ownerOkIfTainted } from './approvals.js';
+import { toolText as text } from './types.js';
 
 // --- Subscription audit ------------------------------------------------------------
 
@@ -199,7 +200,6 @@ export function recordPrice(id: number, price: number): string {
 // --- Agent tools ---------------------------------------------------------------------
 
 export function moneyTools(state: RunState, chatId: string): Array<SdkMcpToolDefinition<any>> { // eslint-disable-line @typescript-eslint/no-explicit-any
-  const text = (t: string) => ({ content: [{ type: 'text' as const, text: t }] });
   return [
     tool(
       'find_subscriptions',

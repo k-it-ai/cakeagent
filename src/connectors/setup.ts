@@ -14,6 +14,7 @@ import { testMailLogin, MailLoginError } from './mail.js';
 import type { MailConfig } from './mail.js';
 import { resetCalendarClient, testCalendarLogin } from './calendar.js';
 import type { RunState } from '../types.js';
+import { toolText as text } from '../types.js';
 
 export interface MailPreset { imap: string; smtp: string; smtpPort: number; note: string; caldav?: string }
 
@@ -55,7 +56,6 @@ export function validCaldavUrl(u: string): boolean {
 }
 
 export function connectionTools(state: RunState, onChanged: () => void): Array<SdkMcpToolDefinition<any>> { // eslint-disable-line @typescript-eslint/no-explicit-any
-  const text = (t: string) => ({ content: [{ type: 'text' as const, text: t }] });
   return [
     tool(
       'connect_mail',

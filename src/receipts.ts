@@ -21,6 +21,7 @@ import { addTask, realDate } from './tasks.js';
 import { driveWritable, driveUpload, safeRemotePath } from './connectors/drive.js';
 import { log } from './logger.js';
 import type { ScanOutcome } from './scan.js';
+import { toolText as text } from './types.js';
 
 export const CATEGORIES = [
   'groceries', 'dining', 'transport', 'travel', 'housing', 'utilities', 'health', 'shopping',
@@ -348,7 +349,6 @@ export function receiptTools(ctx: {
   scan?: (path: string, opts: { allowDuplicate?: boolean }) => Promise<ScanOutcome>;
 }): Array<SdkMcpToolDefinition<any>> { // eslint-disable-line @typescript-eslint/no-explicit-any
   const { state, dataDir } = ctx;
-  const text = (t: string) => ({ content: [{ type: 'text' as const, text: t }] });
 
   return [
     tool(

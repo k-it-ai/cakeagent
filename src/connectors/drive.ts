@@ -24,12 +24,22 @@ export function safeRemotePath(p: string): string | null {
   return clean;
 }
 
+/** rclone's config lives in data/rclone (orchestrator only). */
+export function rcloneConfPath(dataDir: string): string {
+  return join(dataDir, 'rclone', 'rclone.conf');
+}
+
+/** A minimal environment for rclone: no orchestrator secrets. */
+export function rcloneEnv(dataDir: string): NodeJS.ProcessEnv {
+  return { PATH: process.env.PATH, HOME: process.env.HOME, RCLONE_CONFIG: rcloneConfPath(dataDir) };
+}
+
 export function rclone(dataDir: string, args: string[], timeoutMs = 120_000): Promise<string> {
   return new Promise((resolve, reject) => {
     execFile('rclone', args, {
       timeout: timeoutMs,
       maxBuffer: 4 * 1024 * 1024,
-      env: { PATH: process.env.PATH, HOME: process.env.HOME, RCLONE_CONFIG: join(dataDir, 'rclone', 'rclone.conf') },
+      env: rcloneEnv(dataDir),
     }, (err, stdout, stderr) => {
       if (err) reject(new Error((stderr || err.message).slice(0, 500)));
       else resolve(stdout);

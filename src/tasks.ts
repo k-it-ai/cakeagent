@@ -12,6 +12,7 @@ import * as z from 'zod';
 import { randomBytes } from 'node:crypto';
 import { getDb, getKv, setKv, logAudit, checkRateLimit } from './store.js';
 import type { Button } from './types.js';
+import { toolText as text } from './types.js';
 
 export const TASK_KINDS = ['todo', 'waiting', 'promised'] as const;
 export type TaskKind = typeof TASK_KINDS[number];
@@ -183,7 +184,6 @@ export function handleIdeaButton(data: string): string {
 // --- Agent tools ---------------------------------------------------------------------
 
 export function taskTools(): Array<SdkMcpToolDefinition<any>> { // eslint-disable-line @typescript-eslint/no-explicit-any
-  const text = (t: string) => ({ content: [{ type: 'text' as const, text: t }] });
   return [
     tool(
       'task_add',

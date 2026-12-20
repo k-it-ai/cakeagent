@@ -19,6 +19,7 @@ import * as z from 'zod';
 import { getKv, logAudit, setKv } from './store.js';
 import { requestApproval } from './approvals.js';
 import type { RunState } from './types.js';
+import { toolText as text } from './types.js';
 
 export type RuleAction = 'allow' | 'ask' | 'block';
 export interface Rule { target: string; action: RuleAction }
@@ -110,7 +111,6 @@ export function rulesText(rules = loadRules()): string {
 // --- Agent tool -------------------------------------------------------------------
 
 export function ruleTools(state: RunState): Array<SdkMcpToolDefinition<any>> { // eslint-disable-line @typescript-eslint/no-explicit-any
-  const text = (t: string) => ({ content: [{ type: 'text' as const, text: t }] });
   return [
     tool(
       'set_rule',

@@ -26,11 +26,6 @@ export interface IncomingMessage {
   };
 }
 
-export interface OutgoingMessage {
-  chatId: string;
-  text: string;
-}
-
 // === Channels ===
 
 export interface Channel {
@@ -108,7 +103,6 @@ export interface ScheduledTask {
 
 export interface AgentRunParams {
   prompt: string;
-  chatId: string;
   sessionId?: string;
 }
 
@@ -279,21 +273,11 @@ export function normalizeSettings(raw: unknown): { settings: CakeSettings; issue
 
 // === Run State ===
 
-export interface ScheduleOp {
-  action: 'create';
-  task: Omit<ScheduledTask, 'id' | 'lastRun' | 'lastError' | 'createdAt'>;
-}
-
-export interface PendingFile {
-  chatId: string;
-  filePath: string;
-  caption?: string;
-}
-
+/** Side effects a run queues; the orchestrator applies them (to the owner's chat) when the run ends. */
 export interface RunState {
-  pendingMessages: OutgoingMessage[];
-  pendingFiles: PendingFile[];
-  pendingSchedules: ScheduleOp[];
+  pendingMessages: string[];
+  pendingFiles: Array<{ filePath: string; caption?: string }>;
+  pendingSchedules: Array<Omit<ScheduledTask, 'id' | 'lastRun' | 'lastError' | 'createdAt' | 'chatId'>>;
   currentChatId?: string;
   // Optional hard allowlist for background runs (e.g. memory extraction).
   // Enforced by the PreToolUse hook so an injected message cannot make a
@@ -317,6 +301,17 @@ export interface RunState {
   label?: string;
   // The scheduled task this run executes, if any.
   scheduleId?: number;
+}
+
+/** An MCP tool result with one text part. */
+export type ToolText = { content: Array<{ type: 'text'; text: string }> };
+export const toolText = (t: string): ToolText => ({ content: [{ type: 'text', text: t }] });
+
+/** Drop what a failed or stopped run queued. */
+export function discardPending(state: RunState): void {
+  state.pendingMessages.length = 0;
+  state.pendingFiles.length = 0;
+  state.pendingSchedules.length = 0;
 }
 
 export function createRunState(): RunState {

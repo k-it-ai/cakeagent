@@ -11,6 +11,7 @@ import { join, relative } from 'node:path';
 import { getDb, getKv, setKv } from './store.js';
 import { log } from './logger.js';
 import { configValue } from './secrets.js';
+import { rcloneConfPath } from './connectors/drive.js';
 
 export interface BackupStatus { at: string; ok: boolean; snapshot?: string; error?: string; seconds?: number }
 
@@ -53,7 +54,7 @@ function resticEnv(dataDir: string, repo?: string): NodeJS.ProcessEnv {
     RESTIC_REPOSITORY: repo ?? configValue('BACKUP_REPO') ?? undefined,
     RESTIC_PASSWORD: configValue('RESTIC_PASSWORD') ?? undefined,
     RESTIC_CACHE_DIR: join(dataDir, '.restic-cache'),
-    RCLONE_CONFIG: join(dataDir, 'rclone', 'rclone.conf'),
+    RCLONE_CONFIG: rcloneConfPath(dataDir),
   };
 }
 

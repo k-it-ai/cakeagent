@@ -15,6 +15,7 @@ import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
 import { loadSettings, saveSettings, logAudit } from './store.js';
 import type { Button } from './types.js';
+import { toolText as text } from './types.js';
 
 export function checkSvg(svg: string): string | null {
   if (Buffer.byteLength(svg, 'utf-8') > 100 * 1024) return 'SVG is larger than 100 KB.';
@@ -73,7 +74,6 @@ const SHORT_RE = /^[^\r\n<>]{1,120}$/;
 const DESC_RE = /^[^<>]{1,512}$/;
 
 export function personaTools(dataDir: string, deps: PersonaDeps): Array<SdkMcpToolDefinition<any>> { // eslint-disable-line @typescript-eslint/no-explicit-any
-  const text = (t: string) => ({ content: [{ type: 'text' as const, text: t }] });
   return [
     tool(
       'set_persona',

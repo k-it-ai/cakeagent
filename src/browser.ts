@@ -23,6 +23,7 @@ import { getKv, logAudit, setKv } from './store.js';
 import { requestApproval } from './approvals.js';
 import type { RunState } from './types.js';
 import { SECRET_NAME_RE, allSecretValues, requestAnswer, resolveSecretRef, scrubSecrets, setSecret, urlMatchesSite } from './secrets.js';
+import { toolText as text } from './types.js';
 
 export const CONTAINER = 'cakeagent-browser';
 export const IMAGE = 'localhost/cakeagent-browser:latest';
@@ -233,7 +234,6 @@ async function screenshot(dataDir: string): Promise<string> {
 let browserOwner: string | null = null;
 
 export function browserTools(state: RunState, dataDir: string, ownerChatId = ''): Array<SdkMcpToolDefinition<any>> { // eslint-disable-line @typescript-eslint/no-explicit-any
-  const text = (t: string) => ({ content: [{ type: 'text' as const, text: t }] });
   // Stored passwords and keys never reach the model, even if a page shows
   // them back (an API-key page, an echoed form value, an error message).
   const run = async (args: string[], wrap = true) => {

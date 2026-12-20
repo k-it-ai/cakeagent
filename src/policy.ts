@@ -20,6 +20,17 @@ import type { RunState } from './types.js';
 // the test, so "GetIssue" still counts.
 const READ_ONLY_VERB = /^(get|list|search|read|find|fetch|query|describe|show|lookup|check|count|view|download|export)(_|-|[A-Z]|$)/;
 
+/** Sender name of stored call results; recording transcripts start with RECORDING_MARK. */
+export const CALL_SENDER = 'Phone call';
+export const RECORDING_MARK = '[Meeting recording';
+
+/** A stored chat message that holds other people's words (a call result or a recording transcript). */
+export function storedMessageTaint(m: { sender_name?: string | null; content?: string | null }): string | null {
+  if (m.sender_name === CALL_SENDER) return 'a phone call transcript';
+  if (m.content?.startsWith(RECORDING_MARK)) return 'a meeting recording';
+  return null;
+}
+
 /** Tools whose results are untrusted outside content. */
 export function taintSource(toolName: string): string | null {
   if (toolName === 'WebFetch' || toolName === 'WebSearch') return 'the web';

@@ -11,8 +11,7 @@
 import { execFile, spawn } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
 import { request } from 'node:http';
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
-import { randomBytes } from 'node:crypto';
+import { mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tool } from '@anthropic-ai/claude-agent-sdk';
 import type { SdkMcpToolDefinition } from '@anthropic-ai/claude-agent-sdk';
@@ -20,9 +19,11 @@ import * as z from 'zod';
 import { configValue, getSecret, setConfig } from '../secrets.js';
 import { vaultDelete } from '../vault.js';
 import { requestApproval } from '../approvals.js';
-import { getKv, logAudit, setKv } from '../store.js';
+import { getKv, logAudit, setKv, writeAtomic } from '../store.js';
+import { rcloneConfPath, rcloneEnv } from './drive.js';
 import { validCaldavUrl } from './setup.js';
 import type { RunState } from '../types.js';
+import { toolText as text } from '../types.js';
 
 export const REMOTE = 'cloud';
 const AUTH_PORT = 53682;
@@ -70,10 +71,6 @@ export function versionAtLeast(version: string, min: [number, number]): boolean 
   return maj > min[0] || (maj === min[0] && minor >= min[1]);
 }
 
-function env(dataDir: string): NodeJS.ProcessEnv {
-  return { PATH: process.env.PATH, HOME: process.env.HOME, RCLONE_CONFIG: join(dataDir, 'rclone', 'rclone.conf') };
-}
-
 /** The useful part of rclone's stderr: its error lines, without timestamps or usage text. */
 export function rcloneError(stderr: string): string {
   const lines = stderr.split('\n').map(l => l.replace(/^\d{4}\/\d\d\/\d\d \d\d:\d\d:\d\d /, '').trim()).filter(Boolean);
@@ -83,7 +80,7 @@ export function rcloneError(stderr: string): string {
 
 function run(dataDir: string, args: string[], input?: string, timeoutMs = 60_000): Promise<{ stdout: string; stderr: string }> {
   return new Promise((resolve, reject) => {
-    const child = execFile('rclone', args, { env: env(dataDir), timeout: timeoutMs, maxBuffer: 2 * 1024 * 1024 }, (err, stdout, stderr) => {
+    const child = execFile('rclone', args, { env: rcloneEnv(dataDir), timeout: timeoutMs, maxBuffer: 2 * 1024 * 1024 }, (err, stdout, stderr) => {
       if (err && !stdout.includes('{')) reject(new Error(rcloneError(stderr) || err.message.slice(-300)));
       else resolve({ stdout, stderr });
     });
@@ -105,16 +102,10 @@ export function remoteSection(name: string, fields: Array<[string, string]>): st
 
 /** Append a section (the remote was deleted before), written atomically, mode 600. */
 function writeRemote(dataDir: string, section: string): void {
-  const file = join(dataDir, 'rclone', 'rclone.conf');
+  const file = rcloneConfPath(dataDir);
   let current = '';
   try { current = readFileSync(file, 'utf-8'); } catch { /* new file */ }
-  const tmp = `${file}.${randomBytes(6).toString('hex')}`;
-  try {
-    writeFileSync(tmp, (current.trimEnd() ? current.trimEnd() + '\n\n' : '') + section, { mode: 0o600, flag: 'wx' });
-    renameSync(tmp, file);
-  } finally {
-    rmSync(tmp, { force: true });
-  }
+  writeAtomic(file, (current.trimEnd() ? current.trimEnd() + '\n\n' : '') + section);
 }
 
 function loopbackGet(path: string): Promise<{ status: number; location: string | null }> {
@@ -168,7 +159,7 @@ function cancelPending(): void {
 
 async function startOauth(dataDir: string, provider: Provider): Promise<string> {
   cancelPending();
-  const child = spawn('rclone', ['config', 'create', REMOTE, provider, 'config_is_local=true', '--non-interactive'], { env: env(dataDir) });
+  const child = spawn('rclone', ['config', 'create', REMOTE, provider, 'config_is_local=true', '--non-interactive'], { env: rcloneEnv(dataDir) });
   let stdout = '', stderr = '';
   child.stdout.on('data', d => { stdout += d; });
   const output = new Promise<{ stdout: string; stderr: string }>(resolve => child.on('close', () => resolve({ stdout, stderr })));
@@ -227,7 +218,6 @@ async function finishIfDone(dataDir: string, q: RcloneQuestion | null, provider:
 }
 
 export function driveSetupTools(state: RunState, dataDir: string): Array<SdkMcpToolDefinition<any>> { // eslint-disable-line @typescript-eslint/no-explicit-any
-  const text = (t: string) => ({ content: [{ type: 'text' as const, text: t }] });
   return [
     tool(
       'connect_drive',
