@@ -55,7 +55,7 @@ export function isValidMcpServerName(name: string): boolean {
     !name.includes('__') && !/^cakeagent/i.test(name) && !/^(?:prototype|constructor)$/i.test(name);
 }
 
-export function isExternalMcpTool(toolName: string): boolean {
+function isExternalMcpTool(toolName: string): boolean {
   return toolName.startsWith('mcp__') && !toolName.startsWith('mcp__cakeagent__');
 }
 

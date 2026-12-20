@@ -153,7 +153,7 @@ export function buildEventIcs(e: IcsEvent): string {
 }
 
 /** RFC 5545 §3.1: lines longer than 75 octets continue on the next line after a space (UTF-8 kept whole). */
-export function foldLine(line: string): string {
+function foldLine(line: string): string {
   const parts: string[] = [];
   let cur = '', size = 0;
   for (const ch of line) {
@@ -166,7 +166,7 @@ export function foldLine(line: string): string {
 }
 
 /** Start/end of an event as epoch ms (TZID/floating times as local wall time). */
-export function eventRange(e: Pick<CalendarEvent, 'start' | 'end' | 'allDay'>): [number, number] | null {
+function eventRange(e: Pick<CalendarEvent, 'start' | 'end' | 'allDay'>): [number, number] | null {
   const p = (v: string) => Date.parse(e.allDay ? `${v}T00:00:00` : v.replace(/ \(.+\)$/, ''));
   const s = p(e.start);
   if (!Number.isFinite(s)) return null;

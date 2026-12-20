@@ -13,6 +13,7 @@ import { randomBytes } from 'node:crypto';
 import { getDb, getKv, setKv, logAudit, checkRateLimit } from './store.js';
 import type { Button } from './types.js';
 import { toolText as text } from './types.js';
+import { oneLine } from './security.js';
 
 export const TASK_KINDS = ['todo', 'waiting', 'promised'] as const;
 export type TaskKind = typeof TASK_KINDS[number];
@@ -48,7 +49,7 @@ function db() {
 }
 
 const ROW = 'id, kind, title, who, due, source, status, created_at AS createdAt, done_at AS doneAt';
-const clean = (s: string | undefined, max: number) => s ? s.replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, max) || null : null;
+const clean = (s: string | undefined, max: number) => (s && oneLine(s, s.length).replace(/\s+/g, ' ').slice(0, max)) || null;
 
 /** A real calendar date as YYYY-MM-DD. */
 export function realDate(d: unknown): d is string {

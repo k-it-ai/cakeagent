@@ -64,7 +64,7 @@ export function setConfig(envName: string, value: string): void {
   setKv(CONFIG_PREFIX + envName, value);
 }
 
-export function listSecretNames(): string[] {
+function listSecretNames(): string[] {
   try {
     return vaultList().filter(e => e.name.startsWith(SECRET_PREFIX)).map(e => e.name.slice(SECRET_PREFIX.length));
   } catch { return []; }

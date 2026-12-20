@@ -141,6 +141,19 @@ UNIT
   systemctl daemon-reload 2>/dev/null || true
 }
 # Exact names only: "update browser" must not pass as a substring.
+# Refuse with a reason (to stderr) and stop.
+deny() { echo "Denied: $*" >&2; exit 1; }
+
+# The service unit for this server: install dir, node binary and user filled in.
+render_unit() {  # SRC NODE_BIN NODE_DIR
+  sed -e "s|/opt/cakeagent|${INSTALL_DIR}|g" \
+      -e "s|^ExecStart=/usr/bin/node |ExecStart=${2} |" \
+      -e "s|User=cakeagent|User=${SERVICE_USER}|g" \
+      -e "s|Group=cakeagent|Group=${SERVICE_USER}|g" \
+      -e "/\[Service\]/a Environment=PATH=${3}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+      "$1"
+}
+
 valid_job() { local j; for j in $JOBS; do [ "${1:-}" = "$j" ] && return 0; done; return 1; }
 
 # apt-get install that also works on a fresh server: a new machine (or an
@@ -300,6 +313,16 @@ record_upstream() {
 
 # --- Shared: validate a target path for install-config / remove-config ---
 # Writes error to stderr and returns 1 on failure, 0 on success.
+# A symlinked parent (for example a sites-enabled link to /etc/ssh) must not
+# redirect a write or removal: the resolved path is checked as well.
+validate_resolved_target() {
+  local real
+  real="$(readlink -f -- "$1" 2>/dev/null || true)"
+  if [ -n "$real" ] && [ "$real" != "$1" ] && ! validate_config_path "$real"; then
+    deny "target resolves to a disallowed path: $real"
+  fi
+}
+
 validate_config_path() {
   local target="$1"
 
@@ -384,10 +407,10 @@ if [ "${1:-}" = "install-config" ]; then
     exit 1
   fi
   # Reject directory-shaped targets (trailing slash, no filename).
-  case "$TARGET" in */) echo "Denied: target must be a file, not a directory: $TARGET" >&2; exit 1 ;; esac
+  case "$TARGET" in */) deny "target must be a file, not a directory: $TARGET" ;; esac
   SOURCE_FD=""
   if [ -n "$SOURCE" ]; then
-    case "$SOURCE" in *..*) echo "Denied: path traversal in source: $SOURCE" >&2; exit 1 ;; esac
+    case "$SOURCE" in *..*) deny "path traversal in source: $SOURCE" ;; esac
     if [ ! -f "$SOURCE" ]; then
       echo "Source file not found: $SOURCE" >&2
       exit 1
@@ -399,24 +422,17 @@ if [ "${1:-}" = "install-config" ]; then
     SOURCE_REAL=$(readlink -f "/proc/self/fd/$SOURCE_FD")
     case "$SOURCE_REAL" in
       "$INSTALL_DIR"/data/tmp/*|/tmp/*) ;;
-      *) echo "Denied: source resolves outside $INSTALL_DIR/data/tmp/ or /tmp/: $SOURCE_REAL" >&2; exit 1 ;;
+      *) deny "source resolves outside $INSTALL_DIR/data/tmp/ or /tmp/: $SOURCE_REAL" ;;
     esac
     if [ ! -f "/proc/self/fd/$SOURCE_FD" ]; then
-      echo "Denied: source is not a regular file: $SOURCE_REAL" >&2
-      exit 1
+      deny "source is not a regular file: $SOURCE_REAL"
     fi
   fi
   PARENT="$(dirname "$TARGET")"
   mkdir -p "$PARENT"
   # Validate the resolved target as well: a symlinked parent (for example a
   # sites-enabled symlink pointing at /etc/ssh) must not redirect this write.
-  TARGET_REAL="$(readlink -f -- "$TARGET" 2>/dev/null || true)"
-  if [ -n "$TARGET_REAL" ] && [ "$TARGET_REAL" != "$TARGET" ]; then
-    if ! validate_config_path "$TARGET_REAL"; then
-      echo "Denied: target resolves to a disallowed path: $TARGET_REAL" >&2
-      exit 1
-    fi
-  fi
+  validate_resolved_target "$TARGET"
   TMP="$(mktemp "${TARGET}.XXXXXX.tmp")"
   trap 'rm -f "$TMP"' EXIT
   if [ -n "$SOURCE_FD" ]; then
@@ -426,8 +442,7 @@ if [ "${1:-}" = "install-config" ]; then
     head -c $((1024 * 1024 + 1)) > "$TMP"
   fi
   if [ "$(wc -c < "$TMP")" -gt $((1024 * 1024)) ]; then
-    echo "Denied: config content exceeds the 1 MiB limit" >&2
-    exit 1
+    deny "config content exceeds the 1 MiB limit"
   fi
   chmod 0644 "$TMP"
   mv "$TMP" "$TARGET"
@@ -448,16 +463,9 @@ if [ "${1:-}" = "remove-config" ]; then
     exit 1
   fi
   if [ ! -f "$TARGET" ]; then
-    echo "Denied: only regular files may be removed: $TARGET" >&2
-    exit 1
+    deny "only regular files may be removed: $TARGET"
   fi
-  TARGET_REAL="$(readlink -f -- "$TARGET" 2>/dev/null || true)"
-  if [ -n "$TARGET_REAL" ] && [ "$TARGET_REAL" != "$TARGET" ]; then
-    if ! validate_config_path "$TARGET_REAL"; then
-      echo "Denied: target resolves to a disallowed path: $TARGET_REAL" >&2
-      exit 1
-    fi
-  fi
+  validate_resolved_target "$TARGET"
   rm -f "$TARGET"
   echo "Removed $TARGET"
   exit 0
@@ -480,12 +488,10 @@ if [ "${1:-}" = "certbot" ]; then
     case "$arg" in
       # Shortest unique prefixes: --dep is --deploy-hook, --po is --post-hook.
       --pre-*|--po*|--dep*|--renew-h*|--manual-a*|--manual-c*)
-        echo "Denied: ${arg%%=*} — use /etc/letsencrypt/renewal-hooks/{pre,deploy,post}/ via install-config instead" >&2
-        exit 1
+        deny "${arg%%=*} — use /etc/letsencrypt/renewal-hooks/{pre,deploy,post}/ via install-config instead"
         ;;
       --con*|--work*|--logs*|--cert-p*|--key-p*|--chain*|--fullchain*|--csr*|--nginx-*|--apache-*|-c*|-[!-]*c*)
-        echo "Denied: ${arg%%=*} — path redirection not allowed (certbot must use default /etc/letsencrypt layout)" >&2
-        exit 1
+        deny "${arg%%=*} — path redirection not allowed (certbot must use default /etc/letsencrypt layout)"
         ;;
     esac
   done
@@ -583,7 +589,7 @@ fi
 # sudo setup.sh run-job <name> — called by the bot; starts the job unit.
 if [ "${1:-}" = "run-job" ]; then
   JOB="${2:-}"
-  if [ $# -ne 2 ] || ! valid_job "$JOB"; then echo "Denied: unknown job" >&2; exit 1; fi
+  if [ $# -ne 2 ] || ! valid_job "$JOB"; then deny "unknown job"; fi
   # Runs inside the bot's sandbox (read-only /run): only start the unit.
   if systemctl is-active --quiet "cakeagent-job@$JOB.service"; then echo "already running"; exit 0; fi
   systemctl start --no-block "cakeagent-job@$JOB.service"
@@ -594,7 +600,7 @@ fi
 # setup.sh job <name> — run by cakeagent-job@.service as root.
 if [ "${1:-}" = "job" ]; then
   JOB="${2:-}"
-  if [ $# -ne 2 ] || ! valid_job "$JOB"; then echo "Denied: unknown job" >&2; exit 1; fi
+  if [ $# -ne 2 ] || ! valid_job "$JOB"; then deny "unknown job"; fi
   install -d -m 0755 -o root -g root "$JOB_DIR"
   # Run a private copy: `update` replaces the helper while it runs, and bash
   # reads scripts as it goes.
@@ -924,12 +930,7 @@ if [ "${1:-}" = "update" ]; then
     if [ "$CHANGED" = 1 ] && [ -f "$UNIT_FILE" ]; then
       PREV_UNIT=$(mktemp); cp -p "$UNIT_FILE" "$PREV_UNIT"
     fi
-    sed -e "s|/opt/cakeagent|${INSTALL_DIR}|g" \
-        -e "s|^ExecStart=/usr/bin/node |ExecStart=${NODE_BIN} |" \
-        -e "s|User=cakeagent|User=${SERVICE_USER}|g" \
-        -e "s|Group=cakeagent|Group=${SERVICE_USER}|g" \
-        -e "/\[Service\]/a Environment=PATH=${NODE_DIR}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
-        "$VERIFIED/cakeagent.service" > "$UNIT_FILE"
+    render_unit "$VERIFIED/cakeagent.service" "$NODE_BIN" "$NODE_DIR" > "$UNIT_FILE"
     rm -rf "$VERIFIED"
     ensure_mcp_user || echo "   ⚠️ Could not set up the MCP user — external MCP servers keep running as $AGENT_USER." >&2
     write_sudoers || exit 1
@@ -1043,18 +1044,15 @@ if [ "${1:-}" = "systemctl" ]; then
   VERB="${1:-}"
   UNIT="${2:-}"
   if [ $# -gt 2 ]; then
-    echo "Denied: systemctl takes one verb and at most one unit" >&2
-    exit 1
+    deny "systemctl takes one verb and at most one unit"
   fi
   # Unit names only: a path (`systemctl enable /opt/.../x.service`) would load
   # an agent-written unit and run its ExecStart as root.
   if [ -n "$UNIT" ] && ! [[ "$UNIT" =~ ^[A-Za-z0-9][A-Za-z0-9@._:-]{0,127}$ ]]; then
-    echo "Denied: invalid unit name: $UNIT" >&2
-    exit 1
+    deny "invalid unit name: $UNIT"
   fi
   if [ -z "$UNIT" ] && [ "$VERB" != "daemon-reload" ] && [ "$VERB" != "list-units" ] && [ "$VERB" != "list-unit-files" ]; then
-    echo "Denied: systemctl $VERB needs a unit name" >&2
-    exit 1
+    deny "systemctl $VERB needs a unit name"
   fi
 
   # Always allow these read-only verbs
@@ -1068,8 +1066,7 @@ if [ "${1:-}" = "systemctl" ]; then
   # Block all operations on cakeagent unit (no self-management)
   case "$UNIT" in
     cakeagent*|"$SERVICE_NAME"*)
-      echo "Denied: operations on cakeagent unit are not allowed" >&2
-      exit 1
+      deny "operations on cakeagent unit are not allowed"
       ;;
   esac
 
@@ -1078,8 +1075,7 @@ if [ "${1:-}" = "systemctl" ]; then
     stop|restart|disable|enable|mask|unmask|kill)
       case "$UNIT" in
         ssh|sshd|ssh.service|sshd.service|ssh.socket|sshd.socket|networking|networking.service)
-          echo "Denied: $VERB on critical unit $UNIT" >&2
-          exit 1
+          deny "$VERB on critical unit $UNIT"
           ;;
       esac
       ;;
@@ -1092,8 +1088,7 @@ if [ "${1:-}" = "systemctl" ]; then
       exit $?
       ;;
     *)
-      echo "Denied: unknown systemctl verb: $VERB" >&2
-      exit 1
+      deny "unknown systemctl verb: $VERB"
       ;;
   esac
 fi
@@ -1121,19 +1116,18 @@ if [ "${1:-}" = "apt" ] || [ "${1:-}" = "apt-get" ]; then
   for arg in "$@"; do
     case "$arg" in
       -y|--yes|-q|--quiet|--no-install-recommends|--only-upgrade) continue ;;
-      -*) echo "Denied: apt option not allowed: $arg" >&2; exit 1 ;;
+      -*) deny "apt option not allowed: $arg" ;;
     esac
     if [ "$VERB" = "search" ]; then
-      [[ "$arg" =~ ^[A-Za-z0-9.+_-]{1,64}$ ]] || { echo "Denied: invalid search term: $arg" >&2; exit 1; }
+      [[ "$arg" =~ ^[A-Za-z0-9.+_-]{1,64}$ ]] || deny "invalid search term: $arg"
     elif ! apt_pkg_ok "$arg"; then
-      echo "Denied: not a plain package name: $arg" >&2
-      exit 1
+      deny "not a plain package name: $arg"
     fi
     PKGS+=("$arg")
   done
   case "$VERB" in
     update|autoclean)
-      [ ${#PKGS[@]} -eq 0 ] || { echo "Denied: apt $VERB takes no arguments" >&2; exit 1; }
+      [ ${#PKGS[@]} -eq 0 ] || deny "apt $VERB takes no arguments"
       DEBIAN_FRONTEND=noninteractive apt-get "$VERB" -q
       exit $?
       ;;
@@ -1144,20 +1138,17 @@ if [ "${1:-}" = "apt" ] || [ "${1:-}" = "apt-get" ]; then
     install|upgrade|full-upgrade|dist-upgrade|remove|purge|autoremove)
       for pkg in "${PKGS[@]}"; do
         if apt_critical "$pkg"; then
-          echo "Denied: critical package: $pkg" >&2
-          exit 1
+          deny "critical package: $pkg"
         fi
       done
       if [ "$VERB" = "install" ] && [ ${#PKGS[@]} -eq 0 ]; then
-        echo "Denied: apt install needs at least one package" >&2
-        exit 1
+        deny "apt install needs at least one package"
       fi
       DEBIAN_FRONTEND=noninteractive apt-get "$VERB" -y "${PKGS[@]}"
       exit $?
       ;;
     *)
-      echo "Denied: unknown apt verb: $VERB" >&2
-      exit 1
+      deny "unknown apt verb: $VERB"
       ;;
   esac
 fi
@@ -1169,8 +1160,7 @@ if [ "${1:-}" = "nft" ]; then
   for arg in "$@"; do
     case "$arg" in
       -f|--file|--file=*|-f*|-I|--includepath|--includepath=*|-I*|-i|--interactive|*include*)
-        echo "Denied: nft $arg (loading files is not allowed; add rules one by one or use install-config for /etc/nftables.d/)" >&2
-        exit 1
+        deny "nft $arg (loading files is not allowed; add rules one by one or use install-config for /etc/nftables.d/)"
         ;;
     esac
   done
@@ -1178,8 +1168,7 @@ if [ "${1:-}" = "nft" ]; then
   # options before it: look at all of it, not just $1.
   ALL=" $* "
   if [[ "$ALL" =~ [[:space:]\;]flush[[:space:]\;] ]] || [[ "$ALL" =~ [[:space:]\;](delete|destroy)[[:space:]]+table ]]; then
-    echo "Denied: nft flush / delete table not allowed (delete single rules, chains or sets instead)" >&2
-    exit 1
+    deny "nft flush / delete table not allowed (delete single rules, chains or sets instead)"
   fi
   nft "$@"
   exit $?
@@ -1211,24 +1200,20 @@ if [ "${1:-}" = "iptables" ] || [ "${1:-}" = "ip6tables" ]; then
     case "$arg" in
       # Joined short options count too: -vF is a flush.
       -[FXZ]*|-[!-]*[FXZ]*|--flush|--delete-chain|--zero)
-        echo "Denied: $CMD $arg (flush/delete/zero not allowed)" >&2
-        exit 1
+        deny "$CMD $arg (flush/delete/zero not allowed)"
         ;;
       # Also abbreviated (--modp=X) and joined (-M/x, -nM/x).
       --modp*|-M*|-[!-]*M*)
-        echo "Denied: $CMD $arg (runs a program as root)" >&2
-        exit 1
+        deny "$CMD $arg (runs a program as root)"
         ;;
       -P|-[!-]*P|--policy)
         if [ "${ARGS[$((i + 2))]:-}" = "ACCEPT" ]; then
-          echo "Denied: $CMD -P ... ACCEPT (default accept policy not allowed)" >&2
-          exit 1
+          deny "$CMD -P ... ACCEPT (default accept policy not allowed)"
         fi
         ;;
       --dport|--sport|--dports|--sports|--destination-port|--source-port|--destination-ports|--source-ports)
         if covers_ssh "${ARGS[$((i + 1))]:-}"; then
-          echo "Denied: $CMD rule touching port 22" >&2
-          exit 1
+          deny "$CMD rule touching port 22"
         fi
         ;;
     esac
@@ -1257,36 +1242,31 @@ if [ "${1:-}" = "ufw" ]; then
       exit $?
       ;;
     enable|disable|reset)
-      echo "Denied: ufw $VERB not allowed" >&2
-      exit 1
+      deny "ufw $VERB not allowed"
       ;;
     allow|deny|limit|reject|delete|route|insert)
       # Port 22 in any form (22/tcp, 20:30, 21,22, ssh, OpenSSH).
       for arg in "$@"; do
         if covers_ssh "$arg"; then
-          echo "Denied: ufw rule on port 22" >&2
-          exit 1
+          deny "ufw rule on port 22"
         fi
       done
       # "delete 3" could be the SSH rule: name the rule instead.
       if [ "$VERB" = "delete" ] && [[ "${1:-}" =~ ^[0-9]+$ ]]; then
-        echo "Denied: ufw delete <number> — delete by rule, e.g. ufw delete allow 80/tcp" >&2
-        exit 1
+        deny "ufw delete <number> — delete by rule, e.g. ufw delete allow 80/tcp"
       fi
       ufw "$VERB" "$@"
       exit $?
       ;;
     default)
       if [ "${1:-}" = "allow" ]; then
-        echo "Denied: ufw default allow not allowed" >&2
-        exit 1
+        deny "ufw default allow not allowed"
       fi
       ufw "$VERB" "$@"
       exit $?
       ;;
     *)
-      echo "Denied: unknown ufw verb: $VERB" >&2
-      exit 1
+      deny "unknown ufw verb: $VERB"
       ;;
   esac
 fi
@@ -1298,7 +1278,6 @@ fi
 # joined (--opt=v) or the next argument (--opt v).
 if [ "${1:-}" = "firewall-cmd" ]; then
   shift
-  fw_deny() { echo "Denied: firewall-cmd $1" >&2; exit 1; }
   ARGS=("$@")
   for i in "${!ARGS[@]}"; do
     arg="${ARGS[$i]}"
@@ -1306,9 +1285,9 @@ if [ "${1:-}" = "firewall-cmd" ]; then
     if [[ "$arg" == *=* ]]; then val="${arg#*=}"; else val="${ARGS[$((i + 1))]:-}"; fi
     case "$key" in
       --panic-on*|--set-def*|--add-int*|--change-i*|--change-z*|--add-sou*|--change-s*|\
-      --*rich*|--dir*|--pas*|--*from-f*|--path*|*modprobe*) fw_deny "$arg" ;;
-      --remove-se*) [ "${val,,}" = ssh ] && fw_deny "$arg" ;;
-      --remove-po*) covers_ssh "$val" && fw_deny "$arg" ;;
+      --*rich*|--dir*|--pas*|--*from-f*|--path*|*modprobe*) deny "firewall-cmd $arg" ;;
+      --remove-se*) [ "${val,,}" = ssh ] && deny "firewall-cmd $arg" ;;
+      --remove-po*) covers_ssh "$val" && deny "firewall-cmd $arg" ;;
     esac
   done
   firewall-cmd "$@"
@@ -1323,13 +1302,11 @@ if [ "${1:-}" = "fail2ban-client" ]; then
   [ $# -gt 0 ] && shift
   case "$VERB" in
     stop)
-      echo "Denied: fail2ban-client stop not allowed" >&2
-      exit 1
+      deny "fail2ban-client stop not allowed"
       ;;
     unban)
       if [ "${1:-}" = "--all" ]; then
-        echo "Denied: fail2ban-client unban --all not allowed" >&2
-        exit 1
+        deny "fail2ban-client unban --all not allowed"
       fi
       fail2ban-client "$VERB" "$@"
       exit $?
@@ -1339,25 +1316,23 @@ if [ "${1:-}" = "fail2ban-client" ]; then
       # and friends define commands fail2ban later runs as root.
       case "${2:-}" in
         banip|unbanip|addignoreip|delignoreip) ;;
-        *) echo "Denied: fail2ban-client set ${2:-} (only banip/unbanip/addignoreip/delignoreip)" >&2; exit 1 ;;
+        *) deny "fail2ban-client set ${2:-} (only banip/unbanip/addignoreip/delignoreip)" ;;
       esac
       if [ $# -ne 3 ] || ! [[ "$3" =~ ^[0-9A-Fa-f:.]+(/[0-9]{1,3})?$ ]] || ! [[ "$1" =~ ^[A-Za-z0-9_-]+$ ]]; then
-        echo "Denied: usage: fail2ban-client set <jail> banip|unbanip|addignoreip|delignoreip <ip>" >&2
-        exit 1
+        deny "usage: fail2ban-client set <jail> banip|unbanip|addignoreip|delignoreip <ip>"
       fi
       fail2ban-client set "$@"
       exit $?
       ;;
     status|get|reload)
       for arg in "$@"; do
-        [[ "$arg" =~ ^[A-Za-z0-9_.:-]+$ ]] || { echo "Denied: invalid argument: $arg" >&2; exit 1; }
+        [[ "$arg" =~ ^[A-Za-z0-9_.:-]+$ ]] || deny "invalid argument: $arg"
       done
       fail2ban-client "$VERB" "$@"
       exit $?
       ;;
     *)
-      echo "Denied: unknown fail2ban-client verb: $VERB" >&2
-      exit 1
+      deny "unknown fail2ban-client verb: $VERB"
       ;;
   esac
 fi
@@ -1369,16 +1344,14 @@ if [ "${1:-}" = "netfilter-persistent" ]; then
   VERB="${1:-}"
   case "$VERB" in
     flush)
-      echo "Denied: netfilter-persistent flush not allowed" >&2
-      exit 1
+      deny "netfilter-persistent flush not allowed"
       ;;
     save|reload)
       netfilter-persistent "$VERB"
       exit $?
       ;;
     *)
-      echo "Denied: unknown netfilter-persistent verb: $VERB" >&2
-      exit 1
+      deny "unknown netfilter-persistent verb: $VERB"
       ;;
   esac
 fi
@@ -1672,12 +1645,7 @@ echo "9️⃣  Starting service..."
 
 NODE_PATH_DIR=$(dirname "$(command -v node)")
 NODE_BIN=$(command -v node)
-sed -e "s|/opt/cakeagent|${INSTALL_DIR}|g" \
-    -e "s|^ExecStart=/usr/bin/node |ExecStart=${NODE_BIN} |" \
-    -e "s|User=cakeagent|User=${SERVICE_USER}|g" \
-    -e "s|Group=cakeagent|Group=${SERVICE_USER}|g" \
-    -e "/\[Service\]/a Environment=PATH=${NODE_PATH_DIR}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
-    "$INSTALL_DIR/cakeagent.service" | sudo tee "/etc/systemd/system/${SERVICE_NAME}.service" > /dev/null
+render_unit "$INSTALL_DIR/cakeagent.service" "$NODE_BIN" "$NODE_PATH_DIR" | sudo tee "/etc/systemd/system/${SERVICE_NAME}.service" > /dev/null
 
 sudo systemctl daemon-reload
 sudo systemctl enable "$SERVICE_NAME"

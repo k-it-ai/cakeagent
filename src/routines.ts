@@ -16,7 +16,7 @@ import type { SdkMcpToolDefinition } from '@anthropic-ai/claude-agent-sdk';
 import * as z from 'zod';
 import { getDb, getKv, setKv, logAudit } from './store.js';
 import { ownerOkIfTainted, requestApproval } from './approvals.js';
-import { untrustedBlock } from './security.js';
+import { oneLine, untrustedBlock } from './security.js';
 import { configValue } from './secrets.js';
 import type { RunState } from './types.js';
 import { toolText as text } from './types.js';
@@ -65,7 +65,7 @@ export function addRoutine(r: { sender: string; subject?: string; action: string
   const action = r.action.replace(/[\u0000-\u0009\u000b-\u001f\u007f]/g, ' ').trim().slice(0, 600);
   if (action.length < 5) return 'Say what to do with the mail.';
   if (listRoutines().length >= MAX_ROUTINES) return `There are already ${MAX_ROUTINES} routines. Remove one first.`;
-  const subject = r.subject?.replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, 100) || null;
+  const subject = (r.subject && oneLine(r.subject, 100)) || null;
   const info = db().prepare('INSERT INTO mail_routines (sender, subject, action, created_at) VALUES (?, ?, ?, ?)').run(sender, subject, action, now);
   logAudit('routine_added', `#${info.lastInsertRowid} ${sender}${subject ? ` "${subject}"` : ''}`);
   return db().prepare(`SELECT ${ROW} FROM mail_routines WHERE id = ?`).get(info.lastInsertRowid) as Routine;

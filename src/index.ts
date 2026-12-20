@@ -880,9 +880,10 @@ function featureTools(state: RunState) {
   ];
 }
 
-function makeRunContext(chatId: string) {
+function makeRunContext(chatId: string, allowedTools?: string[]) {
   const state = createRunState();
   state.currentChatId = chatId;
+  if (allowedTools) state.allowedTools = allowedTools;
   return {
     state,
     picoServer: createTools(state, config.dataDir, workspaceDir, {
@@ -944,13 +945,12 @@ async function extractMemory(chatId: string, currentSettings: CakeSettings): Pro
     if (recent.length === 0) return;
 
     const messagesXml = formatPrompt(recent);
-    const run = makeRunContext(chatId);
     // This is a silent maintenance run over untrusted message text. Restrict
     // it to memory writes so a prompt injection cannot install tools, change
     // settings, or schedule work. The hook enforces this independently of the
     // SDK's allowedTools handling.
     const memoryTools = ['mcp__cakeagent__update_memory', 'mcp__cakeagent__read_memory'];
-    run.state.allowedTools = memoryTools;
+    const run = makeRunContext(chatId, memoryTools);
     const prompt = `You are a memory extraction agent. Review recent messages and extract new information.
 
 [CURRENT MEMORY]
@@ -1157,15 +1157,14 @@ async function executeScheduledTask(task: ScheduledTask): Promise<void> {
     const lang = currentSettings.language;
     const prompt = `[SCHEDULED TASK]\n\n${task.task}${task.system && lang !== 'en' ? `\n\nWrite in the owner's language: ${lang}.` : ''}`;
     const sessionId = task.contextMode === 'chat' ? (store.getSession() ?? undefined) : undefined;
-    run = makeRunContext(task.chatId);
-    run.state.label = label;
-    run.state.scheduleId = task.id;
     // A price check needs only the page and the recorder. (The marker can only
     // narrow a run's tools, so a user task that starts with it gains nothing.)
     const constrainedTools = task.system
       ? SYSTEM_TASK_ALLOWED_TOOLS[task.systemKey ?? ''] ?? SYSTEM_TASK_ALLOWED_TOOLS['system:dream']
       : task.task.startsWith(PRICE_MARK) ? PRICE_WATCH_TOOLS : undefined;
-    if (constrainedTools) run.state.allowedTools = constrainedTools;
+    run = makeRunContext(task.chatId, constrainedTools);
+    run.state.label = label;
+    run.state.scheduleId = task.id;
     // A mail routine acts on outside content from the start. (Marking a task
     // tainted only ever adds approval cards, so the marker cannot be abused.)
     if (task.task.startsWith(ROUTINE_MARK)) run.state.tainted = 'an incoming mail';
@@ -1291,8 +1290,7 @@ function maybeBackupCheck(): void {
 // Mail triage is a tool-less run on the fast model: the email text can only
 // influence a label, never an action.
 async function triageMail(items: MailCandidate[], s: CakeSettings) {
-  const run = makeRunContext(config.telegramChatId);
-  run.state.allowedTools = [];
+  const run = makeRunContext(config.telegramChatId, []);
   run.state.label = 'mail triage';
   const ctrl = beginRun('background', 'mail triage');
   try {
@@ -1319,9 +1317,8 @@ async function triageMail(items: MailCandidate[], s: CakeSettings) {
 // A constrained run: fast model first, strong model only when fields are
 // missing. Read is the only tool, and only for the one file.
 async function extractDocument(tier: ModelTier, prompt: string, readPath: string | null): Promise<string> {
-  const run = makeRunContext(config.telegramChatId);
   const tools = readPath ? ['Read'] : [];
-  run.state.allowedTools = tools;
+  const run = makeRunContext(config.telegramChatId, tools);
   run.state.label = 'document scan';
   const ctrl = beginRun('background', 'document scan');
   try {

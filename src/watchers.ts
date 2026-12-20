@@ -90,7 +90,7 @@ function addItem(i: { source: string; ref: string; sender?: string; title: strin
   return Number(r.lastInsertRowid);
 }
 
-export function getItem(id: number) {
+function getItem(id: number) {
   return db().prepare('SELECT id, source, ref, sender, title, importance, status FROM watch_items WHERE id = ?').get(id) as
     { id: number; source: string; ref: string; sender: string | null; title: string; importance: Importance; status: string } | undefined;
 }

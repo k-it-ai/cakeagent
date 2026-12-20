@@ -55,7 +55,7 @@ test('scan: a digital PDF is read from its text layer, the model gets text (no f
   assert.equal(calls.length, 1, 'confident fast answer: no strong-model retry');
   assert.equal(calls[0]!.tier, 'fast');
   assert.equal(calls[0]!.readPath, null, 'text layer used: the model gets no file access');
-  assert.match(calls[0]!.prompt, /<<<DOCUMENT[\s\S]*Total: 23\.45 EUR[\s\S]*DOCUMENT>>>/);
+  assert.match(calls[0]!.prompt, /\[UNTRUSTED DOCUMENT TEXT[\s\S]*Total: 23\.45 EUR[\s\S]*\[\/UNTRUSTED/);
   assert.ok(existsSync(r.receipt!.filePath));
   assert.match(r.receipt!.filePath, /receipts\/2026\/12\/2026-12-01_ACME-Hosting-GmbH_23\.45EUR\.pdf$/);
 });

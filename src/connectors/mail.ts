@@ -5,7 +5,7 @@ import { ImapFlow } from 'imapflow';
 import type { MessageStructureObject } from 'imapflow';
 import nodemailer from 'nodemailer';
 import MailComposer from 'nodemailer/lib/mail-composer/index.js';
-import { htmlToText } from '../tools.js';
+import { htmlToText } from '../security.js';
 import { configValue } from '../secrets.js';
 import { log } from '../logger.js';
 

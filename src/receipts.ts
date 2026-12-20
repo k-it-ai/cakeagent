@@ -239,7 +239,7 @@ export function cardText(r: Receipt): string {
 }
 
 /** Send the card; false when no chat is wired up (tests, CLI). */
-export function sendCard(r: Receipt, note = ''): boolean {
+function sendCard(r: Receipt, note = ''): boolean {
   if (!cardSender) return false;
   cardSender(cardText(r) + (note ? `\n${note}` : ''), cardButtons(r))
     .catch(err => log.warn({ context: 'receipts', err: (err as Error).message }, 'Receipt card failed'));

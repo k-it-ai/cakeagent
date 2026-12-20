@@ -8,7 +8,7 @@
 import { execFile } from 'node:child_process';
 import { copyFileSync, chmodSync, existsSync, mkdirSync, rmSync } from 'node:fs';
 import { join, relative } from 'node:path';
-import { getDb, getKv, setKv } from './store.js';
+import { getDb, getKv, getKvJson, setKv } from './store.js';
 import { log } from './logger.js';
 import { configValue } from './secrets.js';
 import { rcloneConfPath } from './connectors/drive.js';
@@ -24,9 +24,7 @@ export function backupConfigured(env = process.env): boolean {
 }
 
 export function lastBackup(): BackupStatus | null {
-  const raw = getKv(LAST_KEY);
-  if (!raw) return null;
-  try { return JSON.parse(raw) as BackupStatus; } catch { return null; }
+  return getKvJson<BackupStatus>(LAST_KEY);
 }
 
 /** Once a night, after 03:00 local time, unless a run succeeded in the last 20h. */
@@ -144,9 +142,7 @@ export interface CheckStatus { at: string; ok: boolean; subset: string; error?: 
 const CHECK_KEY = 'backup:last_check';
 
 export function lastCheck(): CheckStatus | null {
-  const raw = getKv(CHECK_KEY);
-  if (!raw) return null;
-  try { return JSON.parse(raw) as CheckStatus; } catch { return null; }
+  return getKvJson<CheckStatus>(CHECK_KEY);
 }
 
 /** Month 1..12 → "1/12".."12/12". */

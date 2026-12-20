@@ -20,7 +20,7 @@ export interface MailPreset { imap: string; smtp: string; smtpPort: number; note
 
 // Hosts and ports from the providers' own help pages (Gmail and Fastmail are
 // the long-standing documented values). The login test catches any drift.
-export const MAIL_PRESETS: Record<string, MailPreset> = {
+const MAIL_PRESETS: Record<string, MailPreset> = {
   'gmail.com': { imap: 'imap.gmail.com', smtp: 'smtp.gmail.com', smtpPort: 465, note: 'Needs an app password: myaccount.google.com/apppasswords (2-step verification must be on).' },
   'icloud.com': { imap: 'imap.mail.me.com', smtp: 'smtp.mail.me.com', smtpPort: 587, note: 'Needs an app-specific password: account.apple.com → Sign-In and Security → App-Specific Passwords.', caldav: 'https://caldav.icloud.com' },
   'gmx.net': { imap: 'imap.gmx.net', smtp: 'mail.gmx.net', smtpPort: 587, note: 'Turn on "POP3/IMAP access" in the GMX settings first.' },

@@ -29,7 +29,6 @@ export interface IncomingMessage {
 // === Channels ===
 
 export interface Channel {
-  name: string;
   poll(signal: AbortSignal): AsyncGenerator<TelegramUpdate>;
   send(chatId: string, text: string, opts?: SendOptions): Promise<void>;
   sendButtons(chatId: string, text: string, buttons: Button[][], opts?: SendOptions): Promise<number>;

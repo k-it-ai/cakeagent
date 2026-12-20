@@ -18,7 +18,7 @@ import * as z from 'zod';
 import { execFile } from 'node:child_process';
 import { closeSync, constants, fstatSync, mkdirSync, openSync, readSync, rmSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
-import { ensureSharedDir, isSafeOutboundUrl, sharedMode, untrustedBlock, writeNewFile } from './security.js';
+import { ensureSharedDir, isSafeOutboundUrl, oneLine, sharedMode, untrustedBlock, writeNewFile } from './security.js';
 import { getKv, logAudit, setKv } from './store.js';
 import { requestApproval } from './approvals.js';
 import type { RunState } from './types.js';
@@ -66,7 +66,7 @@ export const CHROME_ARGS = [
 ].join(',');
 
 /** The server's own addresses (all interfaces, loopback aside), for the egress filter. */
-export function hostAddresses(): string[] {
+function hostAddresses(): string[] {
   return Object.values(networkInterfaces()).flat()
     .filter((i): i is NonNullable<typeof i> => !!i && !i.internal)
     .map(i => i.address.replace(/%.*$/, ''));
@@ -374,7 +374,7 @@ export function browserTools(state: RunState, dataDir: string, ownerChatId = '')
             try { shot = await screenshot(dataDir); } catch { /* text only */ }
             // The real host comes from the browser, not from the model, so a
             // page cannot pose as the owner's bank in the request.
-            const ask = a.text.replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, 200);
+            const ask = oneLine(a.text, 200);
             const answer = await requestAnswer(ownerChatId,
               `I need your help on *${host}*: ${ask}${ref ? '' : '\nReply "done" when you have finished.'}\nOnly answer if you expected this.`,
               shot, state);

@@ -379,6 +379,13 @@ export function loadSettings(): CakeSettings {
   }
 }
 
+/** A JSON value kept in KV; null when missing, empty or unreadable. */
+export function getKvJson<T>(key: string): T | null {
+  const raw = getKv(key);
+  if (!raw) return null;
+  try { return JSON.parse(raw) as T; } catch { return null; }
+}
+
 export function writeAtomic(filePath: string, data: string, mode = 0o600): void {
   // Use an unpredictable exclusive path. A predictable `.tmp` name lets the
   // agent place a symlink there, causing a later settings/index write to

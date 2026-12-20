@@ -191,7 +191,6 @@ export function createTelegramChannel(
   let typingInterval: ReturnType<typeof setInterval> | null = null;
 
   return {
-    name: 'telegram',
 
     async *poll(signal: AbortSignal): AsyncGenerator<TelegramUpdate> {
       while (!signal.aborted) {

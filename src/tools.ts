@@ -13,7 +13,7 @@ import {
   VALID_TTS_VOICE_RE, STT_MODELS, MAX_SKILL_BYTES, MAX_SCHEDULE_INTERVAL_MS, sanitizeMemory,
 } from './types.js';
 import { parseCronExpression, computeNextCronRun, cronToHuman } from './cron.js';
-import { isPathInside, canonicalPath, isSafeOutboundUrl, safeFetch, untrustedBlock, readFileNoFollow } from './security.js';
+import { isPathInside, canonicalPath, isSafeOutboundUrl, safeFetch, untrustedBlock, readFileNoFollow, htmlToText } from './security.js';
 import { log } from './logger.js';
 import { isValidMcpServerName, storedMessageTaint } from './policy.js';
 import { confirmTainted, requestApproval } from './approvals.js';
@@ -155,24 +155,6 @@ async function readLimitedText(res: Response, maxBytes = MAX_FETCH_BYTES): Promi
   return Buffer.concat(chunks.map(c => Buffer.from(c))).toString('utf-8');
 }
 
-/** Page text for the agent: scripts, styles, comments and tags removed, common entities decoded once. */
-export function htmlToText(html: string): string {
-  const named: Record<string, string> = { lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ', amp: '&' };
-  return html
-    .replace(/<(script|style)\b[^>]*>[\s\S]*?<\s*\/\s*\1\b[^>]*>/gi, ' ')
-    .replace(/<!--[\s\S]*?-->/g, ' ')
-    .replace(/<[!?][^>]*>/g, ' ')
-    .replace(/<[^>]*>/g, ' ')
-    // One pass, so "&amp;lt;" becomes "&lt;", not "<".
-    .replace(/&(?:#(\d{1,7})|#x([0-9a-f]{1,6})|([a-z]+));/gi, (m, dec, hex, name) => {
-      if (name) return named[name.toLowerCase()] ?? m;
-      const cp = dec ? Number(dec) : parseInt(hex, 16);
-      return cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : m;
-    })
-    .replace(/\s+/g, ' ')
-    .trim();
-}
-
 interface RegistryServer {
   name?: string; description?: string; version?: string; repository?: { url?: string };
   packages?: Array<{ registryType?: string; identifier?: string; version?: string; environmentVariables?: Array<{ name?: string; isSecret?: boolean }> }>;
@@ -243,6 +225,15 @@ function throttle(toolKey: string, max: number, windowMs: number): { ok: boolean
   return { ok: true };
 }
 
+/**
+ * A constrained run lists only the tools it may use (the hook still refuses
+ * the rest): no point paying for ~70 tool descriptions a triage cannot call.
+ */
+function onlyAllowed(state: RunState, tools: Array<SdkMcpToolDefinition<any>>): Array<SdkMcpToolDefinition<any>> {
+  const allowed = state.allowedTools;
+  return allowed ? tools.filter(t => allowed.includes(`mcp__cakeagent__${t.name}`)) : tools;
+}
+
 export function createTools(
   state: RunState,
   dataDir: string,
@@ -254,7 +245,7 @@ export function createTools(
   return createSdkMcpServer({
     name: 'cakeagent',
     version: '0.1.0',
-    tools: [
+    tools: onlyAllowed(state, [
 
       tool(
         'send_message',
@@ -1030,6 +1021,6 @@ export function createTools(
         },
       ),
       ...(deps.extraTools ?? []),
-    ],
+    ]),
   });
 }

@@ -232,12 +232,15 @@ async function runOnce(
           'Agent',
           'mcp__cakeagent__*',
         ],
-        agents: {
-          worker: {
-            description: 'General-purpose worker for complex subtasks. Use when a task benefits from isolated context — research, multi-step file operations, or any work that would clutter the main conversation.',
-            prompt: 'You are a worker agent for a personal AI assistant. Complete the assigned task thoroughly and return concise results. You have the same tools as the main agent.',
+        // A constrained run sees only its built-in tools ([] = none) and no worker.
+        ...(deps.allowedTools ? { tools: deps.allowedTools.filter(t => !t.startsWith('mcp__')) } : {
+          agents: {
+            worker: {
+              description: 'General-purpose worker for complex subtasks. Use when a task benefits from isolated context — research, multi-step file operations, or any work that would clutter the main conversation.',
+              prompt: 'You are a worker agent for a personal AI assistant. Complete the assigned task thoroughly and return concise results. You have the same tools as the main agent.',
+            },
           },
-        },
+        }),
         settingSources: ['project'],
         maxTurns: 25,
         mcpServers: {

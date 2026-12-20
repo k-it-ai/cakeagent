@@ -11,7 +11,7 @@ import { join } from 'node:path';
 import { tool } from '@anthropic-ai/claude-agent-sdk';
 import type { SdkMcpToolDefinition } from '@anthropic-ai/claude-agent-sdk';
 import * as z from 'zod';
-import { getKv, setKv, logAudit } from './store.js';
+import { getKvJson, setKv, logAudit } from './store.js';
 import { requestApproval } from './approvals.js';
 import { log } from './logger.js';
 import type { RunState } from './types.js';
@@ -69,12 +69,8 @@ export function startJob(name: JobName, chatId: string): Promise<string> {
 }
 
 export function pendingJob(): PendingJob | null {
-  try {
-    const raw = getKv(PENDING_KEY);
-    if (!raw) return null;
-    const p = JSON.parse(raw) as PendingJob;
-    return isJobName(p.name) ? p : null;
-  } catch { return null; }
+  const p = getKvJson<PendingJob>(PENDING_KEY);
+  return p && isJobName(p.name) ? p : null;
 }
 
 const DONE_TEXT: Record<JobName, [ok: string, failed: string]> = {

@@ -226,7 +226,7 @@ function isSamePathToken(token: string, expected: string, baseDir: string): bool
 }
 
 /** Find a path under this installation's protected source tree in a Bash command. */
-export function findBashSelfWrite(cmd: string, baseDir = join(PROJECT_ROOT, 'workspace')): RegExp | null {
+function findBashSelfWrite(cmd: string, baseDir = join(PROJECT_ROOT, 'workspace')): RegExp | null {
   const normalized = normalizeCommand(cmd);
   const helper = trustedHelperPath(normalized);
   let skippedHelper = false;
@@ -333,7 +333,7 @@ export function isUnsafeGlob(pattern: string): boolean {
 }
 
 /** Does a Grep/Glob pattern target a sensitive filename? */
-export function isSensitiveGlob(pattern: string): boolean {
+function isSensitiveGlob(pattern: string): boolean {
   const normalized = pattern.replace(/\\/g, '/').toLowerCase();
   return [
     '.env', '/.ssh', 'credentials/', '/id_rsa', '/id_ed25519', '/id_ecdsa', '/id_dsa',

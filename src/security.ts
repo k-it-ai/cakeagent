@@ -112,6 +112,29 @@ export function canonicalPath(filePath: string): string {
 // the model sees where it starts and ends. Markers inside the body are
 // defused first: otherwise a page could write "[/UNTRUSTED]" and continue
 // with text that looks like it came from us.
+/** Page text for the agent: scripts, styles, comments and tags removed, common entities decoded once. */
+export function htmlToText(html: string): string {
+  const named: Record<string, string> = { lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ', amp: '&' };
+  return html
+    .replace(/<(script|style)\b[^>]*>[\s\S]*?<\s*\/\s*\1\b[^>]*>/gi, ' ')
+    .replace(/<!--[\s\S]*?-->/g, ' ')
+    .replace(/<[!?][^>]*>/g, ' ')
+    .replace(/<[^>]*>/g, ' ')
+    // One pass, so "&amp;lt;" becomes "&lt;", not "<".
+    .replace(/&(?:#(\d{1,7})|#x([0-9a-f]{1,6})|([a-z]+));/gi, (m, dec, hex, name) => {
+      if (name) return named[name.toLowerCase()] ?? m;
+      const cp = dec ? Number(dec) : parseInt(hex, 16);
+      return cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : m;
+    })
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/** One line of text: control characters become spaces, then trimmed and cut. */
+export function oneLine(s: string, max: number): string {
+  return s.replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, max);
+}
+
 export function untrustedBlock(label: string, body: string): string {
   const safeLabel = label.replace(/[[\]\r\n]/g, ' ').slice(0, 80);
   const defused = body.replace(/\[(\s*\/?\s*)UNTRUSTED/gi, '[$1untrusted-quote');
