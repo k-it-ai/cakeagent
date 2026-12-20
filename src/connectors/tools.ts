@@ -199,15 +199,7 @@ export function connectorTools(ctx: ConnectorContext) {
         async (a): Promise<ToolText> => {
           const thread = await threadOf(a.replyToUid).catch(() => ({}));
           const m = { to: a.to, cc: a.cc, subject: a.subject, body: a.body, ...thread };
-          if (!draftsReady()) {
-            // No chat wired up (tests, CLI): the classic blocking approval.
-            const detail = `To: ${a.to.join(', ')}${a.cc?.length ? `\nCc: ${a.cc.join(', ')}` : ''}\nSubject: ${a.subject}\n\n${a.body}`;
-            const decision = await requestApproval({ title: `Send email to ${a.to.join(', ')}`, detail }, state);
-            if (decision !== 'approved') return text('Not sent: not approved.');
-            if (!store.checkRateLimit('tool:send_mail', 20, 60 * 60_000)) return text('Rate limit: at most 20 emails per hour.');
-            try { await mail.sendMail(m); store.logAudit('mail_sent', `to=${a.to.join(',')} subject=${a.subject.slice(0, 80)}`); return text('Sent.'); }
-            catch (err) { return fail('Sending', err); }
-          }
+          if (!draftsReady()) return text('Sending mail needs the Telegram chat (draft cards).');
           try {
             await proposeMail(m);
             return text('Shown to the owner as a draft card. It is sent when they tap 📤 Send — nothing more to do now.');

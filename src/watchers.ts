@@ -18,7 +18,7 @@ import { untrustedBlock } from './security.js';
 import { ownerOkIfTainted } from './approvals.js';
 import { getDb, getKv, setKv, logAudit } from './store.js';
 import { log } from './logger.js';
-import { mailConfigured, newImapClient, readMail, moveMail, documentParts, displayName } from './connectors/mail.js';
+import { mailConfigured, newImapClient, readMails, moveMail, documentParts, displayName } from './connectors/mail.js';
 import type { DocPart } from './connectors/mail.js';
 import { calendarConfigured, listEvents } from './connectors/calendar.js';
 import type { Button, CakeSettings, RunState } from './types.js';
@@ -280,9 +280,9 @@ export class MailWatcher {
       ask.push(m);
     }
     if (ask.length && !this.deps.isPaused()) {
-      for (const m of ask) {
-        try { m.snippet = (await readMail(m.uid, 'INBOX', 1500))?.text ?? ''; } catch { /* headers only */ }
-      }
+      // One connection for the batch, not a login per mail.
+      const read = await readMails(ask.map(m => m.uid), 'INBOX', 1500).catch(() => new Map<number, { text: string }>());
+      for (const m of ask) m.snippet = read.get(m.uid)?.text ?? '';
       for (const r of await this.deps.triage(ask, settings)) decided.set(r.uid, r);
     }
     for (const m of items) {

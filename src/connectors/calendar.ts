@@ -31,7 +31,7 @@ export async function testCalendarLogin(url: string, username: string, password:
   return (await (await login(url, username, password)).fetchCalendars()).filter(isEventCalendar).length;
 }
 
-let cached: { client: DAVClient; at: number } | null = null;
+let cached: { client: DAVClient; at: number; calendars?: DAVCalendar[] } | null = null;
 
 /** Drop the cached client after the settings change. */
 export function resetCalendarClient(): void { cached = null; }
@@ -41,6 +41,14 @@ async function client(): Promise<DAVClient> {
   const c = await login(configValue('CALDAV_URL') ?? '', configValue('CALDAV_USERNAME') ?? '', configValue('CALDAV_PASSWORD') ?? '');
   cached = { client: c, at: Date.now() };
   return c;
+}
+
+/** The event calendars, discovered once per client (30 min) instead of on every lookup. */
+async function eventCalendars(c: DAVClient): Promise<DAVCalendar[]> {
+  if (cached?.client === c && cached.calendars) return cached.calendars;
+  const cals = await eventCalendars(c);
+  if (cached?.client === c) cached.calendars = cals;
+  return cals;
 }
 
 function isEventCalendar(cal: DAVCalendar): boolean {
@@ -99,8 +107,10 @@ export function icsDate(value: string, params: string): { iso: string; allDay: b
 export async function listEvents(fromIso: string, toIso: string): Promise<CalendarEvent[]> {
   const c = await client();
   const out: CalendarEvent[] = [];
-  for (const cal of (await c.fetchCalendars()).filter(isEventCalendar)) {
-    const objs = await c.fetchCalendarObjects({ calendar: cal, timeRange: { start: fromIso, end: toIso }, expand: true });
+  const cals = await eventCalendars(c);
+  const fetched = await Promise.all(cals.map(cal => c.fetchCalendarObjects({ calendar: cal, timeRange: { start: fromIso, end: toIso }, expand: true })));
+  for (const [i, objs] of fetched.entries()) {
+    const cal = cals[i]!;
     for (const o of objs) {
       for (const ev of parseIcsEvents(String(o.data ?? ''))) {
         if (!ev.DTSTART) continue;
@@ -210,7 +220,7 @@ export function freeSlots(events: CalendarEvent[], o: { from: Date; to: Date; mi
 /** Add a personal event (no attendees: CalDAV servers would email invitations). */
 export async function addEvent(e: Omit<IcsEvent, 'invite'> & { calendar?: string }): Promise<string> {
   const c = await client();
-  const cals = (await c.fetchCalendars()).filter(isEventCalendar);
+  const cals = await eventCalendars(c);
   const cal = (e.calendar && cals.find(x => calName(x).toLowerCase() === e.calendar!.toLowerCase())) || cals[0];
   if (!cal) throw new Error('No calendar found');
   const uid = e.uid ?? `${randomUUID()}@cakeagent`;
