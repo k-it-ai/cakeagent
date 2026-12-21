@@ -51,7 +51,7 @@ cd cakeagent
 sudo bash setup.sh
 ```
 
-The setup script creates a `cakeagent` system user, installs everything to `/opt/cakeagent`, asks for your Telegram bot token and Claude credentials, offers the optional features, and starts the service. The agent then says hello first: it picks a name, draws its own avatar, and asks a few questions about you.
+The setup script creates a `cakeagent` system user (and a weaker one for the agent's shell), installs everything to `/opt/cakeagent`, asks for your Telegram bot token and Claude credentials, offers the optional features, and starts the service. The agent then says hello first: it picks a name, draws its own avatar, and asks a few questions about you.
 
 The setup script:
 
@@ -67,7 +67,7 @@ The setup script:
    - **Cloud drive and encrypted backup** — installs rclone and restic; the agent connects the drive with you in the chat
    - **Phone calls** — Vapi, set up in the chat
    - **Browser** — isolated Chromium in Podman
-9. Installs and starts the systemd service
+9. Installs and starts the systemd service, with the agent's shell as a separate, weaker user (privilege split)
 
 ### After the install: everything in the chat
 
@@ -79,7 +79,7 @@ You do not need SSH again. Tell the agent what you want and it walks you through
 | "Connect my Google Drive" (or Dropbox, OneDrive, iCloud Drive/Photos, Nextcloud) | It sends you the sign-in link. After you sign in, the browser lands on a page that does not load — copy that address and send it back. iCloud asks for your regular Apple ID password (app-specific passwords do not work) and the code Apple sends; turn on *Access iCloud Data on the Web* first (iPhone: Settings → Apple Account → iCloud). Apple makes rclone sign in again every 30 days; the agent reminds you a few days before. iCloud Photos is read-only, so receipts and backups need one of the other drives (one drive at a time). |
 | "Turn on the backup" | Needs the drive. You make up a backup password in your password manager and send it once; the first backup starts right away. |
 | "Restore the backup" | Lists the snapshots; you pick one and confirm with a button. |
-| "Set up the browser" / "Turn on the privilege split" / "Set up voice" | Runs the installer step as root on the server after you tap ✅. |
+| "Set up the browser" / "Set up voice" | Runs the installer step as root on the server after you tap ✅. |
 | `/update` | Installs the newest release, including installer changes. |
 
 Admin steps that need root run as short-lived systemd jobs (`cakeagent-job@<name>`) from a fixed list — `update`, `browser`, `privsep`, `cloudtools`, `voice`. The agent can only ask for one; you confirm each with a button (turning voice on in `/settings` is that tap), and the result appears in the chat, also after a restart.
@@ -232,7 +232,7 @@ There is no free option for outgoing calls: every provider that connects to the 
 
 ### Browser
 
-For sites without an API, the agent drives a real Chromium ([agent-browser](https://github.com/vercel-labs/agent-browser)) inside a rootless Podman container: read-only root, no capabilities, memory and process limits, destroyed after 10 idle minutes. All its traffic goes through a filter inside the container that only lets public internet addresses through — your home network, the server itself (loopback and its own public address) and cloud metadata addresses are blocked. The image is rebuilt weekly (03–06h) with fresh security updates. Page text is marked as untrusted. It refuses to type card numbers. **Hand-off:** on a CAPTCHA, an SMS/2FA code or "confirm in your app", you get a screenshot with the real website name; your answer is typed into the page, deleted from the chat and never shown to the AI. Ask the agent to set it up (a root job you confirm), or run `sudo bash /usr/local/lib/cakeagent/setup.sh browser`.
+For sites without an API, the agent drives a real Chromium ([agent-browser](https://github.com/vercel-labs/agent-browser)) inside a rootless Podman container: read-only root, no capabilities, destroyed after 10 idle minutes. All its traffic goes through a filter inside the container that only lets public internet addresses through — your home network, the server itself (loopback and its own public address) and cloud metadata addresses are blocked. The image is rebuilt weekly (03–06h) with fresh security updates. Page text is marked as untrusted. It refuses to type card numbers. **Hand-off:** on a CAPTCHA, an SMS/2FA code or "confirm in your app", you get a screenshot with the real website name; your answer is typed into the page, deleted from the chat and never shown to the AI. Ask the agent to set it up (a root job you confirm), or run `sudo bash /usr/local/lib/cakeagent/setup.sh browser`.
 
 ### Keys and passwords
 
@@ -325,21 +325,21 @@ CakeAgent gives Claude real system access — it installs packages, manages serv
 | Layer | What it does |
 |-------|-------------|
 | **OS sandbox** | Dedicated `cakeagent` user (nologin shell), systemd `ProtectSystem=strict`, `ProtectHome=true`, `PrivateTmp=true`, hang watchdog (restart after a 60 s stall) |
-| **Admin commands** | The agent has no `sudo`: it asks for one command (`admin_command`: packages, services, firewall, config files, certificates), you see it in full on a card, and the bot runs the root helper `setup.sh`, which refuses destructive arguments. With the privilege split the agent's shell has no sudo rights at all; without it, shell and bot are the same system user, so a script could still call the helper, bypassing the card. |
+| **Admin commands** | The agent has no `sudo`: it asks for one command (`admin_command`: packages, services, firewall, config files, certificates), you see it in full on a card, and the bot runs the root helper `setup.sh`, which refuses destructive arguments. The agent's shell has no sudo rights at all. (With the privilege split turned off, shell and bot are the same system user, so a script could call the helper without the card.) |
 | **PreToolUse hooks** | 8 hook groups validate every Bash, Read, Grep, Glob, Write, Edit, MultiEdit, NotebookEdit, WebFetch and external MCP call. ~85 Bash deny patterns cover shell injection, reverse shells, inline execution, destructive ops, secret access, critical system files, `sudo`, source code writes, Unicode whitespace injection, control characters, IFS manipulation, process substitution, and zsh dangerous builtins. Commands are normalized (quotes/backslashes stripped, newlines folded) before pattern matching. |
 | **Agent controls** | `acceptEdits` permission mode, `maxTurns: 25`, owner-only chat (anyone else is ignored before anything is stored), rate limiting |
 | **Runtime checks** | Prompt injection detection, memory/skill content sanitization, startup permission auto-fix (`.env`, `data/`, `.mcp.json`, `credentials/`) |
 | **Structured logging** | JSON lines to stdout/stderr (`log.info/warn/error({fields}, message)`); `LOG_LEVEL` env var; secrets auto-redacted |
 | **Approvals** | Placing calls, uploading files, any admin command, new mail routines, installing an integration, and write actions of external MCP tools show you a card with ✅ / ❌ and wait (10 min, then no). Mail and invitations are cards that stay until you tap 📤 Send or a time. |
 | **Approval rules** | `/rules`: per external tool or integration — *allow* (no card), *ask* (always a card, even for reads) or *block*. Cards offer ♾ Always / 🚫 Never. Paying, deleting, sending, sharing and permission changes can never be set to *allow*. |
-| **External tool servers** | Hosted servers are reached by the bot itself, through the address check, with their sign-ins kept in the vault. With the privilege split, installed MCP servers run as a third user, `cakeagent-mcp`, with its own home; they see neither the bot's data nor the agent's files. |
+| **External tool servers** | Hosted servers are reached by the bot itself, through the address check, with their sign-ins kept in the vault. Installed MCP servers run as a third user, `cakeagent-mcp`, with its own home; they see neither the bot's data nor the agent's files (part of the privilege split). |
 | **Verified triggers** | Mail routines fire only for senders your provider authenticated (DMARC/DKIM, the topmost `Authentication-Results` header, which must carry your provider's own server name, learned from your newest mail when you add the first routine); a forged From: or a "pass" written by another server does nothing. If your provider marks no mail, routines are refused. |
 | **Taint rule** | Once a task has read outside content (web, mail, calendar, browser, downloads, external tools and their error messages, messages you forward, shell commands that fetch from the network), every shell command beyond simple reads needs your OK, and so does anything that would last beyond the task: new scheduled tasks, settings changes, skill installs, price watches, mail rules and every deletion. A web page cannot quietly make the agent run `curl … | sh`, plant a task for later, or wipe what you keep. A script the agent wrote in such a task counts as outside content too: running it later asks again, with its content on the card. |
 | **Honest cards** | A card shows everything you approve: nothing is cut (too long is refused), and characters that would be invisible are written out as `⟨U+200B⟩`. |
 | **Untrusted fences** | Outside content reaches the model wrapped in `[UNTRUSTED …]` markers; markers inside the content are defused so it cannot close its own fence. |
 | **Secrets** | Mail/backup/Vapi credentials stay in the orchestrator; the agent sees names and tools, never values. Keys sent in Telegram are deleted at once and never logged; browser output is scrubbed of stored passwords; a site password is only typed on its own site. Everything is encrypted at rest. |
-| **Model key** | Claude Code never gets your Anthropic/OpenRouter key. Each task gets a throwaway token for a relay inside the bot (local address only), which passes on model requests only and swaps in the real key; the token dies when the task ends. With the privilege split the shell cannot reach the real key at all. |
-| **Privilege split (opt-in)** | Ask the agent, or `sudo bash /usr/local/lib/cakeagent/setup.sh privsep`: runs Claude Code and its shell as a second user, `cakeagent-agent`. It cannot read the orchestrator's environment or `data/`, only `data/tmp` and `data/downloads`, and it cannot use `sudo`. Recommended. |
+| **Model key** | Claude Code never gets your Anthropic/OpenRouter key. Each task gets a throwaway token for a relay inside the bot (local address only), which passes on model requests only and swaps in the real key; the token dies when the task ends. The shell cannot reach the real key at all (privilege split). |
+| **Privilege split (on by default)** | Claude Code and its shell run as a second user, `cakeagent-agent`. It cannot read the bot's environment or `data/` (only `data/tmp` and `data/downloads`), cannot change the bot's code and cannot use `sudo`. To turn it off, remove `CAKEAGENT_AGENT_USER` from `.env` and restart; to turn it on again, ask the agent or run `sudo bash /usr/local/lib/cakeagent/setup.sh privsep`. |
 
 Additional hooks: **SubagentStart** logs all subagent launches to audit. **PreCompact** queues a memory extraction before the session is compacted.
 
@@ -374,7 +374,7 @@ Shell commands (allowed and denied), approvals, installs and every change a tool
 ```bash
 sudo bash /usr/local/lib/cakeagent/setup.sh update    # Same as /update, plus a health check after restart
 sudo bash /usr/local/lib/cakeagent/setup.sh browser   # Install Podman and build the browser container
-sudo bash /usr/local/lib/cakeagent/setup.sh privsep   # Run the agent as a second, weaker user
+sudo bash /usr/local/lib/cakeagent/setup.sh privsep   # Turn the privilege split on again (default at install) or repair it
 sudo bash /usr/local/lib/cakeagent/setup.sh voice     # Speech recognition (ffmpeg, whisper.cpp, model)
 sudo journalctl -u cakeagent -f             # Live logs
 sudo systemctl status cakeagent             # Service status

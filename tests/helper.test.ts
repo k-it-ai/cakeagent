@@ -4,7 +4,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { resolve, join } from 'node:path';
-import { mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 
 const SETUP = resolve('setup.sh');
@@ -216,4 +216,47 @@ test('update: database copy is taken and put back', async () => {
   // A failed start rolls back too, and the old unit file is put back.
   assert.match(upd, /if systemctl start "\$SERVICE_NAME"; then/);
   assert.match(upd, /mv -f "\$PREV_UNIT" "\$UNIT_FILE"/);
+});
+
+test('privilege split: the agent user (same group) cannot write to the code', () => {
+  const src = readFileSync(SETUP, 'utf-8');
+  const fns = src.slice(src.indexOf('# >>> svcfiles'), src.indexOf('# <<< svcfiles'));
+  const dir = mkdtempSync(join(tmpdir(), 'svcfiles-'));
+  // sudo with the distro default umask 002; `sudo -u user cmd…` runs cmd here.
+  const run = (cmd: string) => spawnSync('bash', ['-c', `umask 002; sudo() { shift 2; "$@"; }\nSERVICE_USER=$(id -un) INSTALL_DIR='${dir}'\n${fns}\n${cmd}`], { encoding: 'utf-8' });
+  const mode = (p: string) => statSync(join(dir, p)).mode & 0o777;
+  assert.equal(run(`as_svc mkdir '${dir}/dist'; as_svc touch '${dir}/dist/index.js'`).status, 0);
+  assert.equal(mode('dist'), 0o755);
+  assert.equal(mode('dist/index.js'), 0o644);
+  // What an older install left writable is closed; the shared folders stay open.
+  assert.equal(run(`mkdir -p '${dir}/node_modules' '${dir}/workspace' '${dir}/data/tmp'; touch '${dir}/node_modules/a.js' '${dir}/workspace/n.md'; close_code`).status, 0);
+  assert.equal(mode('node_modules'), 0o755);
+  assert.equal(mode('node_modules/a.js'), 0o644);
+  assert.equal(mode('workspace/n.md'), 0o664);
+  assert.equal(mode('data/tmp'), 0o775);
+  // Every npm, build and git step goes through as_svc.
+  assert.doesNotMatch(src, /sudo -u "\$SERVICE_USER" bash/);
+});
+
+test('install: the privilege split is on from the first start', () => {
+  const src = readFileSync(SETUP, 'utf-8');
+  const install = src.slice(src.indexOf('# --- Install ---'));
+  const on = install.indexOf('if ! "$BASH_BIN" "$HELPER" privsep; then');
+  assert.ok(on > install.indexOf('sudo systemctl enable "$SERVICE_NAME"'), 'after .env, helper and unit are in place');
+  assert.ok(on < install.indexOf('sudo systemctl start "$SERVICE_NAME"'), 'a start without it only when it failed');
+  // The bot uses the split once this is set, so it comes last.
+  const job = src.slice(src.indexOf('if [ "${1:-}" = "privsep" ]'), src.indexOf('# --- Update'));
+  assert.ok(job.indexOf('set_env_var CAKEAGENT_AGENT_USER') > job.indexOf('write_sudoers ||'));
+});
+
+test('service file: containers can start in it', () => {
+  // Checked for real in a VM: with any of these the browser never starts.
+  const unit = readFileSync(resolve('cakeagent.service'), 'utf-8');
+  assert.doesNotMatch(unit, /^(?:ProtectHostname|ProtectKernelTunables)=(?:true|yes)/m);
+  assert.match(unit, /^DeviceAllow=\/dev\/net\/tun rw$/m);
+  assert.match(unit, /^BindPaths=-\/dev\/net\/tun$/m);
+  // The build (setup.sh browser) and the service use the same runtime dir.
+  assert.match(unit, /^RuntimeDirectory=cakeagent$/m);
+  assert.match(unit, /^Environment=XDG_RUNTIME_DIR=\/run\/cakeagent$/m);
+  assert.match(readFileSync(SETUP, 'utf-8'), /RUNTIME_DIR="\/run\/\$SERVICE_NAME"/);
 });

@@ -37,6 +37,20 @@ MCP_USER="cakeagent-mcp"
 MCP_HOME="/var/lib/cakeagent-mcp"
 BASH_BIN="$(command -v bash || echo /usr/bin/bash)"
 
+# >>> svcfiles
+# Run as the service user. umask 022: the distro's default for sudo is often
+# 002, which would leave the code writable for the agent user (same group).
+as_svc() { sudo -u "$SERVICE_USER" sh -c 'umask 022; exec "$@"' sh "$@"; }
+
+# Under the privilege split the agent user must not be able to change what the
+# bot runs. Done as the service user, which owns the files: no root on a path
+# it could swap.
+close_code() {
+  as_svc find "$INSTALL_DIR" -xdev \( -path "$INSTALL_DIR/workspace" -o -path "$INSTALL_DIR/data" -o -path "$INSTALL_DIR/agent-home" \) -prune \
+    -o -user "$SERVICE_USER" ! -type l -perm /022 -exec chmod go-w {} +
+}
+# <<< svcfiles
+
 # The orchestrator may invoke only these setup.sh subcommands through sudo,
 # each after the owner's card. Not `update` or `uninstall`: those mutate the
 # installation and are human/root operations (or a root job).
@@ -626,13 +640,12 @@ if [ "${1:-}" = "browser" ]; then
   if ! grep -q "^${SERVICE_USER}:" /etc/subuid 2>/dev/null; then
     usermod --add-subuids 200000-265535 --add-subgids 200000-265535 "$SERVICE_USER"
   fi
-  # Rootless Podman needs a runtime dir for the service user.
-  loginctl enable-linger "$SERVICE_USER" 2>/dev/null || true
-  RUNTIME_DIR="/run/user/$(id -u "$SERVICE_USER")"
-  for _ in 1 2 3 4 5; do [ -d "$RUNTIME_DIR" ] && break; sleep 1; done
+  # The same runtime dir as in cakeagent.service: Podman remembers it.
+  RUNTIME_DIR="/run/$SERVICE_NAME"
+  install -d -m 0700 -o "$SERVICE_USER" -g "$SERVICE_USER" "$RUNTIME_DIR"
   sudo -u "$SERVICE_USER" env XDG_RUNTIME_DIR="$RUNTIME_DIR" HOME="$INSTALL_DIR" \
     podman build -t cakeagent-browser -f "$INSTALL_DIR/container/browser.Containerfile" "$INSTALL_DIR/container"
-  # The service sandbox only picks up the new runtime dir at start.
+  # The service looks for the image at start.
   systemctl restart "$SERVICE_NAME" 2>/dev/null || true
   echo "✅ Browser ready."
   exit 0
@@ -698,8 +711,8 @@ ensure_mcp_user() {
   fi
 }
 
-# --- Privilege split (human/root only) ---
-# Claude Code, its shell and external MCP servers run as $AGENT_USER. The
+# --- Privilege split (run by the installer; again to repair it) ---
+# Claude Code and its shell run as $AGENT_USER. The
 # orchestrator keeps the secrets: .env values live only in its process, and
 # data/ is closed to the agent except data/tmp and data/downloads.
 if [ "${1:-}" = "privsep" ]; then
@@ -723,6 +736,10 @@ if [ "${1:-}" = "privsep" ]; then
     useradd --system --shell /usr/sbin/nologin --home-dir "$AGENT_HOME" --no-create-home \
       --gid "$SERVICE_USER" "$AGENT_USER"
   fi
+  # `podman run` in the agent's shell needs an ID range of its own.
+  if ! grep -q "^${AGENT_USER}:" /etc/subuid 2>/dev/null; then
+    usermod --add-subuids 400000-465535 --add-subgids 400000-465535 "$AGENT_USER"
+  fi
   # Shared trees: setgid + default ACL so both users can read what the other
   # writes, whatever the creating process's umask is.
   share_dir() {
@@ -740,12 +757,14 @@ if [ "${1:-}" = "privsep" ]; then
   # except the two shared folders is private to the orchestrator.
   chgrp "$SERVICE_USER" "$INSTALL_DIR" "$INSTALL_DIR/data"
   chmod 750 "$INSTALL_DIR"
+  close_code
   chmod 710 "$INSTALL_DIR/data"
   find "$INSTALL_DIR/data" -xdev -mindepth 1 ! -type l ! -path "$INSTALL_DIR/data/tmp*" ! -path "$INSTALL_DIR/data/downloads*" -exec chmod go-rwx {} +
   ENV_FILE="$INSTALL_DIR/.env"
-  set_env_var CAKEAGENT_AGENT_USER "$AGENT_USER" || exit 1
   ensure_mcp_user || exit 1
   write_sudoers || exit 1
+  # Last: the bot uses the split once this is set, so all of it must be there.
+  set_env_var CAKEAGENT_AGENT_USER "$AGENT_USER" || exit 1
   trap - EXIT
   systemctl restart "$SERVICE_NAME"
   echo "✅ Privilege split on. Conversations start fresh (memory is kept)."
@@ -786,7 +805,6 @@ ALLOWED_SIGNERS="/etc/cakeagent/allowed_signers"
 if [ "${1:-}" = "update" ]; then
   echo "🍰 Updating CakeAgent..."
   cd "$INSTALL_DIR"
-  as_svc() { sudo -u "$SERVICE_USER" "$@"; }
   if [ -n "$(as_svc git status --porcelain --untracked-files=no)" ]; then
     echo "   ❌ Working tree has local changes — commit or stash them first." >&2
     exit 1
@@ -893,6 +911,7 @@ if [ "${1:-}" = "update" ]; then
     fi
     render_unit "$VERIFIED/cakeagent.service" "$NODE_BIN" "$NODE_DIR" > "$UNIT_FILE"
     rm -rf "$VERIFIED"
+    if id "$AGENT_USER" &>/dev/null; then close_code; fi
     ensure_mcp_user || echo "   ⚠️ Could not set up the MCP user — external MCP servers keep running as $AGENT_USER." >&2
     write_sudoers || exit 1
     ensure_vault
@@ -972,7 +991,7 @@ if [ "${1:-}" = "uninstall" ]; then
   echo "   ✅ Service and root jobs removed"
 
   sudo rm -f "/etc/sudoers.d/$SERVICE_NAME"
-  sudo rm -rf "$HELPER_DIR" "$JOB_DIR" /etc/cakeagent /var/lib/cakeagent
+  sudo rm -rf "$HELPER_DIR" "$JOB_DIR" "/run/$SERVICE_NAME" /etc/cakeagent /var/lib/cakeagent
   sudo rm -f /etc/credstore.encrypted/cakeagent-vault /etc/credstore/cakeagent-vault
   echo "   ✅ Sudoers entry, root helper, update mirror and vault key removed"
 
@@ -1383,9 +1402,9 @@ echo "4️⃣  Installing dependencies..."
 NPM_BIN=$(command -v npm)
 NODE_DIR=$(dirname "$(command -v node)")
 
-sudo -u "$SERVICE_USER" bash -c "export PATH='$NODE_DIR':\$PATH && cd '$INSTALL_DIR' && '$NPM_BIN' ci --ignore-scripts --no-fund --no-audit 2>&1" | tail -3
+as_svc bash -c "export PATH='$NODE_DIR':\$PATH && cd '$INSTALL_DIR' && '$NPM_BIN' ci --ignore-scripts --no-fund --no-audit 2>&1" | tail -3
 echo "   Building..."
-sudo -u "$SERVICE_USER" bash -c "export PATH='$NODE_DIR':\$PATH && cd '$INSTALL_DIR' && '$NPM_BIN' run build" || {
+as_svc bash -c "export PATH='$NODE_DIR':\$PATH && cd '$INSTALL_DIR' && '$NPM_BIN' run build" || {
   echo "   ❌ Build failed"
   exit 1
 }
@@ -1627,7 +1646,14 @@ render_unit "$INSTALL_DIR/cakeagent.service" "$NODE_BIN" "$NODE_PATH_DIR" | sudo
 
 sudo systemctl daemon-reload
 sudo systemctl enable "$SERVICE_NAME"
-sudo systemctl start "$SERVICE_NAME"
+# The agent's shell runs as its own, weaker user from the first start on
+# (this starts the service).
+if ! "$BASH_BIN" "$HELPER" privsep; then
+  # Never quietly weaker than promised: say so, and how to repair it.
+  echo "   ⚠️  The privilege split could not be set up: the agent's shell can read the bot's keys." >&2
+  echo "      Fix the error above, then run: sudo bash $HELPER privsep" >&2
+  sudo systemctl start "$SERVICE_NAME"
+fi
 
 echo "   ✅ Running"
 
