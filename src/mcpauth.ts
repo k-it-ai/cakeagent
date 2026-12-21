@@ -116,6 +116,9 @@ export async function startSignIn(server: string, url: string, kind: Transport, 
   }
 }
 
+/** Drop a sign-in that was started but not finished. */
+export function cancelSignIn(server: string): void { pending.delete(server); forgetSignIn(server); }
+
 /**
  * The address the owner pasted or shared (a shared page also carries its
  * title). It must be our loopback callback with the state of this sign-in.

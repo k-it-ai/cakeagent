@@ -264,7 +264,7 @@ export function callTools(state: RunState): Array<SdkMcpToolDefinition<any>> { /
         phoneNumber: z.string().describe('International format, e.g. +49301234567'),
         // No control characters or "+": the name must not pass for the number on the card.
         callee: z.string().min(2).max(80).regex(/^[^\x00-\x1f\x7f+]+$/).describe('Who you are calling, e.g. "Praxis Dr. Weber"'),
-        onBehalfOf: z.string().min(2).max(80).describe('The owner\'s name as it should be said'),
+        onBehalfOf: z.string().min(2).max(80).regex(/^[\p{L}\p{M}\p{N} .,'’-]+$/u).describe('The owner\'s name as it should be said'),
         goal: z.string().min(10).max(800).describe('What to achieve, with acceptable options (e.g. "book a cleaning, weekday mornings next week")'),
         mayShare: z.string().max(500).describe('Details the assistant may give (name, date of birth for a doctor, booking number) — nothing else'),
         language: z.string().regex(/^[a-z]{2,3}(-[A-Z]{2})?$/).optional().describe('Language the callee speaks, e.g. "en" for a London hotel; default: owner\'s language'),
@@ -285,7 +285,7 @@ export function callTools(state: RunState): Array<SdkMcpToolDefinition<any>> { /
         };
         const decision = await requestApproval({
           title: `📞 Call ${req.phoneNumber} (${a.callee})`,
-          detail: `Goal: ${a.goal}\nMay share: ${a.mayShare || '(name only)'}\nLanguage: ${req.language} · voice ${voiceConfig(req.voiceId, req.language).voiceId} · max ${req.maxMinutes} min`,
+          detail: `Calling for: ${a.onBehalfOf}\nGoal: ${a.goal}\nMay share: ${a.mayShare || '(name only)'}\nLanguage: ${req.language} · voice ${voiceConfig(req.voiceId, req.language).voiceId} · max ${req.maxMinutes} min`,
           reason: 'The assistant says it is an AI calling for you.',
         }, state);
         if (decision !== 'approved') return text('Call not placed: not approved.');

@@ -141,8 +141,16 @@ async function ensureContainer(): Promise<void> {
 }
 
 export async function stopBrowser(): Promise<void> {
+  secretPages.clear();
   if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; }
   await podman(['rm', '-f', '-t', '2', CONTAINER], 30_000).catch(() => {});
+}
+
+// Pages where a stored password or the owner's code was typed. A picture is
+// not scrubbed, and "show password" makes it readable.
+const secretPages = new Set<string>();
+function pageOf(url: string): string {
+  try { const u = new URL(url); return u.origin + u.pathname; } catch { return ''; }
 }
 
 async function ab(args: string[], timeoutMs = 60_000): Promise<string> {
@@ -322,6 +330,7 @@ export function browserTools(state: RunState, dataDir: string, ownerChatId = '')
               if (type !== 'password') return text('Refused: that element is not a password field. Snapshot again and pick the password input.');
             }
             logAudit('secret_filled', secret.site);
+            secretPages.add(pageOf(here));
             try { await ab(['fill', ref, '--', secret.value]); } catch (err) {
               return text(`Browser error: ${scrubSecrets((err as Error).message, [secret.value])}`);
             }
@@ -359,6 +368,9 @@ export function browserTools(state: RunState, dataDir: string, ownerChatId = '')
             return run(['scroll', a.text === 'up' ? 'up' : 'down'], false);
           case 'screenshot': {
             try {
+              if (secretPages.has(pageOf((await ab(['get', 'url'])).trim()))) {
+                return text('No screenshot of a page where a password or code was typed: it could show it. Use snapshot, or go on to the next page.');
+              }
               const out = await screenshot(dataDir);
               return text(`Screenshot saved to ${out} — Read it to look, or send_file it to the owner.`);
             } catch (err) { return text(`Screenshot failed: ${(err as Error).message}`); }
@@ -387,6 +399,7 @@ export function browserTools(state: RunState, dataDir: string, ownerChatId = '')
               if (u.protocol !== 'https:' || u.hostname !== host) return text(`Not typed: the page moved away from https://${host} meanwhile.`);
             } catch { return text('Not typed: the page is gone.'); }
             rememberHandoff(answer);
+            secretPages.add(pageOf(now));
             try { await ab(['fill', ref, '--', answer]); } catch (err) {
               return text(`Browser error: ${scrubSecrets((err as Error).message, [answer])}`);
             }

@@ -135,6 +135,51 @@ export function oneLine(s: string, max: number): string {
   return s.replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, max);
 }
 
+/** The same registrable site, roughly: "mcp.notion.com" and "www.notion.com". */
+export function sameSite(a: string, b: string): boolean {
+  const site = (h: string) => {
+    const l = h.toLowerCase().replace(/\.$/, '').split('.');
+    // co.uk, com.au: two short labels are a public ending, so take one more.
+    return l.slice(l.length > 2 && l.at(-1)!.length === 2 && l.at(-2)!.length <= 3 ? -3 : -2).join('.');
+  };
+  return site(a) === site(b);
+}
+
+// Characters a Telegram client shows as nothing: control, format, unassigned
+// and tag characters, blank letters, variation selectors.
+const HIDDEN = /[\p{C}\p{Zl}\p{Zp}\u034F\u115F\u1160\u17B4\u17B5\u180B-\u180F\u2800\u3164\uFFA0\uFE00-\uFE0F\u{E0100}-\u{E01EF}]/gu;
+
+/** Text for a card: what would be invisible is written out as ⟨U+…⟩. */
+export function visible(text: string): string {
+  return text.replace(/\r\n/g, '\n').replace(HIDDEN, (c, at: number, all: string) => {
+    if (c === '\n' || c === '\t') return c;
+    const before = all.slice(Math.max(0, at - 2), at);
+    // Parts of an emoji: the emoji style mark, and the joiner between two.
+    if (c === '\uFE0F' && /\p{Emoji}$/u.test(before)) return c;
+    if (c === '\u200D' && /(?:\p{Extended_Pictographic}|\p{Emoji_Modifier}|\uFE0F)$/u.test(before) &&
+      /^\p{Extended_Pictographic}/u.test(all.slice(at + 1, at + 3))) return c;
+    return `⟨U+${c.codePointAt(0)!.toString(16).toUpperCase().padStart(4, '0')}⟩`;
+  });
+}
+
+/**
+ * A ``` block for a card that shows every character: backticks in the text
+ * get a zero-width space in between, so they cannot end the block early.
+ */
+export const literal = (text: string) => '```\n' + visible(text).replace(/`(?=`)/g, '`\u200B') + '\n```';
+
+/** One line of a card outside such a block; a [text](link) shows its address. */
+export const cardLine = (text: string) => visible(text).replace(/`/g, 'ʼ').replace(/\s*\n\s*/g, ' ').replace(/\]\(/g, ']\u200B(');
+
+/** mcp__<server>__<tool>: a server name never holds "__", a tool name may. */
+export function splitMcpName(toolName: string): { server: string; tool: string } {
+  const m = /^mcp__(.*?)__([\s\S]*)$/.exec(toolName);
+  return { server: m?.[1] ?? '', tool: m?.[2] ?? '' };
+}
+
+/** How a card shows one command argument: as typed, quoted when that is not obvious. */
+export const shownArg = (arg: string) => (/^[\w@%+=:,./-]+$/.test(arg) ? arg : JSON.stringify(arg));
+
 export function untrustedBlock(label: string, body: string): string {
   const safeLabel = label.replace(/[[\]\r\n]/g, ' ').slice(0, 80);
   const defused = body.replace(/\[(\s*\/?\s*)UNTRUSTED/gi, '[$1untrusted-quote');

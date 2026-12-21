@@ -1,4 +1,5 @@
 import type { Channel, TelegramUpdate, BotCommand, CakeSettings, Button, SendOptions } from '../src/types.js';
+import { MAIL_ALERT_ICON, MAX_CARD_TEXT } from '../src/types.js';
 import { closeSync, constants, fstatSync, openSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { basename, extname } from 'node:path';
@@ -109,6 +110,16 @@ function chunkText(text: string, maxLen = 3800): string[] {
   return chunks;
 }
 
+/** Forwarded (or inserted through another bot): not the owner's own words. */
+function isOutside(m: any, ownerId: string): boolean {
+  return !!m.via_bot || (!!m.forward_origin && String(m.forward_origin.sender_user?.id ?? '') !== ownerId);
+}
+
+function originName(m: any): string {
+  const o = m.forward_origin ?? {};
+  return o.sender_user?.first_name ?? o.sender_user_name ?? (o.sender_chat ?? o.chat)?.title ?? m.via_bot?.username ?? 'someone';
+}
+
 function escapeHtml(text: string): string {
   return text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }
@@ -124,7 +135,8 @@ function renderMarkdownText(text: string): string {
 export function markdownToHtml(text: string): string {
   // Tokenise fenced/inline code first, then apply markdown only to the
   // surrounding prose. This prevents ** or _ inside code from becoming HTML.
-  const token = /```[^\n`]*\n?([\s\S]*?)```|`([^`\n]+)`/g;
+  // Only a language name alone on the opening line is left out.
+  const token = /```(?:[\w+#.-]*\n)?([\s\S]*?)```|`([^`\n]+)`/g;
   let out = '';
   let last = 0;
   let match: RegExpExecArray | null;
@@ -264,7 +276,9 @@ export function createTelegramChannel(
                   replyTo: reply ? {
                     text: m.quote?.text ?? reply.text ?? reply.caption,
                     senderName: reply.from?.first_name,
+                    outside: isOutside(reply, ownerChatId) || Object.values(MAIL_ALERT_ICON).some(i => reply.text?.startsWith(i)),
                   } : undefined,
+                  forwardedFrom: isOutside(m, ownerChatId) ? originName(m) : undefined,
                 },
               };
               persistOffset?.save(offset);
@@ -410,7 +424,7 @@ export function createTelegramChannel(
     async sendButtons(chatId: string, text: string, buttons: Button[][], opts?: SendOptions): Promise<number> {
       const body = {
         chat_id: chatId,
-        text: markdownToHtml(text.slice(0, 3800)),
+        text: markdownToHtml(text.slice(0, MAX_CARD_TEXT)),
         parse_mode: 'HTML',
         reply_markup: buildButtons(buttons),
         ...(opts?.silent ? { disable_notification: true } : {}),
@@ -419,7 +433,7 @@ export function createTelegramChannel(
         const result = await tg(token, 'sendMessage', body);
         return result.message_id;
       } catch {
-        const result = await tg(token, 'sendMessage', { ...body, text: text.slice(0, 3800), parse_mode: undefined });
+        const result = await tg(token, 'sendMessage', { ...body, text: text.slice(0, MAX_CARD_TEXT), parse_mode: undefined });
         return result.message_id;
       }
     },
@@ -428,7 +442,7 @@ export function createTelegramChannel(
       await tg(token, 'editMessageText', {
         chat_id: chatId,
         message_id: messageId,
-        text: markdownToHtml(text.slice(0, 3800)),
+        text: markdownToHtml(text.slice(0, MAX_CARD_TEXT)),
         parse_mode: 'HTML',
         reply_markup: buttons ? buildButtons(buttons) : { inline_keyboard: [] },
       }).catch(err => log.warn({ context: 'telegram', err: (err as Error).message }, 'editMessage failed'));

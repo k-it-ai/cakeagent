@@ -13,6 +13,7 @@
 
 import { normalizeCommand } from './hooks.js';
 import type { ApprovalRequest } from './approvals.js';
+import { splitMcpName } from './security.js';
 import type { RunState } from './types.js';
 
 // Case-sensitive on purpose: with /i, [A-Z] would also match lowercase and
@@ -23,11 +24,15 @@ const READ_ONLY_VERB = /^(get|list|search|read|find|fetch|query|describe|show|lo
 /** Sender name of stored call results; recording transcripts start with RECORDING_MARK. */
 export const CALL_SENDER = 'Phone call';
 export const RECORDING_MARK = '[Meeting recording';
+/** First words of a stored message the owner forwarded, or of a reply to such a message or a mail alert. */
+export const FORWARD_MARK = '[Forwarded by the owner';
+export const REPLY_MARK = '[Reply to outside content';
 
-/** A stored chat message that holds other people's words (a call result or a recording transcript). */
+/** A stored chat message that holds other people's words (call result, recording, forward). */
 export function storedMessageTaint(m: { sender_name?: string | null; content?: string | null }): string | null {
   if (m.sender_name === CALL_SENDER) return 'a phone call transcript';
   if (m.content?.startsWith(RECORDING_MARK)) return 'a meeting recording';
+  if (m.content?.startsWith(FORWARD_MARK) || m.content?.startsWith(REPLY_MARK)) return 'a forwarded or quoted message';
   return null;
 }
 
@@ -40,7 +45,7 @@ export function taintSource(toolName: string): string | null {
   if (toolName === 'mcp__cakeagent__list_calls') return 'a phone call transcript';
   // Stored text that came from outside: scanned documents (also mailed
   // invoices filed without a run), receipts, tasks a routine added, drive files.
-  if (/^mcp__cakeagent__(scan_document|list_receipts|find_subscriptions|task_list|drive_list|drive_download)$/.test(toolName)) return 'a stored document or list';
+  if (/^mcp__cakeagent__(scan_document|list_receipts|find_subscriptions|task_list|drive_list|drive_download|list_audit_events)$/.test(toolName)) return 'a stored document or list';
   if (toolName.startsWith('mcp__') && !toolName.startsWith('mcp__cakeagent__')) return 'an external integration';
   return null;
 }
@@ -63,12 +68,25 @@ function isExternalMcpTool(toolName: string): boolean {
 // `uniq IN OUT` write files.
 const SIMPLE_READ_COMMAND = /^(ls|cat|head|tail|wc|grep|find|echo|date|pwd|df|du|free|uptime|whoami|stat|file|jq|which)(\s|$)/;
 const SHELL_META = /[|;&`<>$()]/;
+
+/** Quoted text and escaped characters: what bash does not expand. */
+export const QUOTED = /\\[\s\S]|'[^']*'|"(?:[^"\\]|\\[\s\S])*"/g;
+
+/** Commands that fetch from the network: what they print is outside content. */
+const NETWORK_COMMAND = /(?:^|[\s;|&(/])(?:curl|wget|aria2c|https?|xh|gh|glab|gws|himalaya|ssh|scp|sftp|rsync|lynx|w3m|links|yt-dlp|[\w-]*(?:mail|calendar)[\w-]*\.(?:sh|py|js))(?=\s|$)|\bgit\s+(?:-\S+\s+(?:\S+\s+)?)*?(?:clone|fetch|pull|ls-remote|submodule)\b|\bhttps?:\/\//i;
+
+export function fetchesFromNetwork(command: string): boolean {
+  return NETWORK_COMMAND.test(normalizeCommand(command));
+}
 // find options that run programs or write files; file -C writes a magic file.
 const RUNS_OR_WRITES = /\s-(exec|execdir|ok|okdir|delete|fprint|fprint0|fprintf|fls)\b|^file\b.*\s-[a-zA-Z]*C/;
 
 export function isSimpleReadCommand(command: string): boolean {
   // A line break separates commands in bash; the normalizer folds it away.
   if (/[\r\n]/.test(command)) return false;
+  // Braces and globs become further words: {-exec,sh,x}, or a file named -delete.
+  const bare = command.replace(QUOTED, 'x');
+  if (/[{}'"]/.test(bare) || (/^\s*(?:find|file)\b/.test(bare) && /[*?[]/.test(bare))) return false;
   const c = normalizeCommand(command);
   return SIMPLE_READ_COMMAND.test(c) && !SHELL_META.test(c) && !RUNS_OR_WRITES.test(c);
 }
@@ -87,8 +105,10 @@ export function bashApproval(command: string, state: RunState): ApprovalRequest 
 /** `force`: the owner set "ask" for this tool, so reads ask too. */
 export function mcpApproval(toolName: string, input: unknown, force = false): ApprovalRequest | null {
   if (!isExternalMcpTool(toolName)) return null;
-  const [, server = '', tool = ''] = toolName.split('__');
-  if (!force && READ_ONLY_VERB.test(tool.charAt(0).toLowerCase() + tool.slice(1))) return null;
+  const { server, tool } = splitMcpName(toolName);
+  // Gateways call their tools <service>__<action>: the action decides.
+  const action = tool.slice(tool.lastIndexOf('__') + 1).replace(/^_/, '');
+  if (!force && READ_ONLY_VERB.test(action.charAt(0).toLowerCase() + action.slice(1))) return null;
   let detail = '';
   try { detail = JSON.stringify(input, null, 1); } catch { /* unprintable */ }
   return {

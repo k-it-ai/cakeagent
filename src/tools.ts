@@ -13,11 +13,11 @@ import {
   VALID_TTS_VOICE_RE, STT_MODELS, MAX_SKILL_BYTES, MAX_SCHEDULE_INTERVAL_MS, sanitizeMemory,
 } from './types.js';
 import { parseCronExpression, computeNextCronRun, cronToHuman } from './cron.js';
-import { isPathInside, canonicalPath, isSafeOutboundUrl, safeFetch, untrustedBlock, readFileNoFollow, htmlToText } from './security.js';
+import { isPathInside, canonicalPath, isSafeOutboundUrl, safeFetch, untrustedBlock, readFileNoFollow, htmlToText, sameSite, shownArg } from './security.js';
 import { log } from './logger.js';
 import { isValidMcpServerName, storedMessageTaint } from './policy.js';
 import { confirmTainted, requestApproval } from './approvals.js';
-import { finishSignIn, forgetSignIn, hasSignIn, startSignIn } from './mcpauth.js';
+import { cancelSignIn, finishSignIn, forgetSignIn, hasSignIn, startSignIn } from './mcpauth.js';
 import { dropAllowRules } from './rules.js';
 import { getSecret } from './secrets.js';
 import { vaultDelete } from './vault.js';
@@ -532,7 +532,7 @@ export function createTools(
             // password, backup password or call keys never go to a package.
             for (const [k, v] of Object.entries(toolArgs.env)) {
               const ref = /^vault:([a-z][a-z0-9_]{1,40})$/.exec(v);
-              if (!ref) { shown.push(`${k} = ${v.slice(0, 80)}`); continue; }
+              if (!ref) { shown.push(`${k} = ${JSON.stringify(v)}`); continue; }
               if (!ref[1]!.startsWith('mcp_')) return text(`Only keys stored for integrations can be used: ask_secret "mcp_${toolArgs.name.toLowerCase()}_key" and pass vault:mcp_${toolArgs.name.toLowerCase()}_key.`);
               shown.push(`${k} ← your stored key "${ref[1]}"`);
               const value = getSecret(ref[1]!);
@@ -557,7 +557,7 @@ export function createTools(
           const envNames = Object.keys(toolArgs.env ?? {});
           const decision = await requestApproval({
             title: `Install integration "${toolArgs.name}"`,
-            detail: `${[toolArgs.command, ...toolArgs.args].join(' ')}${shown.length ? `\nSettings:\n${shown.join('\n')}` : ''}`,
+            detail: `${[toolArgs.command, ...toolArgs.args.map(shownArg)].join(' ')}${shown.length ? `\nSettings:\n${shown.join('\n')}` : ''}`,
             reason: 'Runs third-party code on your server.',
           }, state);
           if (decision !== 'approved') return text('Not installed: the owner did not approve.');
@@ -616,6 +616,16 @@ export function createTools(
               const kind = a.transport ?? 'streamable-http';
               const r = await startSignIn(a.name, a.url, kind);
               if ('connected' in r) return save(a.url, kind, r.connected);
+              // A server names its own sign-in page: another company's page would
+              // hand this server the access the owner gives over there.
+              if (!sameSite(r.host, host) && await requestApproval({
+                title: `⚠️ ${a.name}: the sign-in is on another website`,
+                detail: `You would sign in on ${r.host}, but the access goes to ${host}.`,
+                reason: 'Approve only if you know that the two belong together.',
+              }, state) !== 'approved') {
+                cancelSignIn(a.name);
+                return text('Not connected: the owner did not approve the sign-in page.');
+              }
               return text(`Sign-in link (page on ${r.host}, valid 15 minutes):\n${r.link}`);
             }
             const pasted = getSecret('oauth_reply');

@@ -12,7 +12,8 @@ import * as z from 'zod';
 import { logAudit } from './store.js';
 import { log } from './logger.js';
 import type { Button, RunState } from './types.js';
-import { waitForOwner, toolText, type ToolText } from './types.js';
+import { MAX_CARD_TEXT, waitForOwner, toolText, type ToolText } from './types.js';
+import { cardLine, literal } from './security.js';
 
 export type Decision = 'approved' | 'rejected' | 'timeout';
 
@@ -40,8 +41,8 @@ interface Pending {
 
 /** Extra buttons that also save a rule (see rules.ts): ♾ Always / 🚫 Never. */
 export interface RuleButtons {
+  // Both return why the rule was not saved, or null.
   /** Shown only when this call may be allowed for good. */
-  /** Both return why the rule was not saved, or null. */
   always?: () => string | null;
   never: () => string | null;
 }
@@ -56,10 +57,10 @@ const pending = new Map<string, Pending>();
 export function initApprovals(n: ApprovalNotifier | null): void { notifier = n; }
 
 function card(req: ApprovalRequest, label?: string): string {
-  const who = label && label !== 'chat' ? ` (${label})` : '';
-  const lines = [`🔐 *Approval needed*${who}`, req.title];
-  if (req.detail) lines.push('```\n' + req.detail + '\n```');
-  if (req.reason) lines.push(`*${req.reason}*`);
+  const who = label && label !== 'chat' ? ` (${cardLine(label)})` : '';
+  const lines = [`🔐 *Approval needed*${who}`, cardLine(req.title)];
+  if (req.detail) lines.push(literal(req.detail));
+  if (req.reason) lines.push(`*${cardLine(req.reason)}*`);
   return lines.join('\n');
 }
 
@@ -88,9 +89,10 @@ export async function requestApproval(
     logAudit('approval_unavailable', req.title.slice(0, 200));
     return 'rejected';
   }
-  if (req.detail && req.detail.length > MAX_CARD_DETAIL) {
-    logAudit('approval_too_long', `${req.detail.length} ${req.title.slice(0, 200)}`);
-    await notifier.send(`🔐 Refused without asking: "${req.title}" was too long to show you in full (${req.detail.length} characters).`, [])
+  const cardText = card(req, state?.label);
+  if ((req.detail ?? '').length > MAX_CARD_DETAIL || cardText.length > MAX_CARD_TEXT) {
+    logAudit('approval_too_long', `${cardText.length} ${req.title.slice(0, 200)}`);
+    await notifier.send(`🔐 Refused without asking: "${cardLine(req.title).slice(0, 300)}" was too long to show you in full (${(req.detail ?? '').length} characters).`, [])
       .catch(() => {});
     return 'rejected';
   }
@@ -108,7 +110,7 @@ export async function requestApproval(
         { text: '🚫 Never', data: `ap:${id}:b` },
       ]);
     }
-    messageId = await notifier.send(card(req, state?.label), rows);
+    messageId = await notifier.send(cardText, rows);
   } catch (err) {
     log.error({ context: 'approvals', err: (err as Error).message }, 'Could not send approval card');
     return 'rejected';
@@ -116,7 +118,7 @@ export async function requestApproval(
 
   const decision = await waitForOwner(state, new Promise<Decision>(resolve => {
     const timer = setTimeout(() => settle(id, 'timeout'), timeoutMs);
-    pending.set(id, { resolve, messageId, title: req.title, timer, rule });
+    pending.set(id, { resolve, messageId, title: cardLine(req.title), timer, rule });
   }), () => settle(id, 'rejected'));
   logAudit(`approval_${decision}`, `${id} ${req.title.slice(0, 200)}`);
   return decision;

@@ -20,6 +20,7 @@ import { MAX_CARD_DETAIL, requestApproval } from './approvals.js';
 import { log } from './logger.js';
 import type { RunState } from './types.js';
 import { toolText as text } from './types.js';
+import { shownArg } from './security.js';
 
 export const JOBS = ['update', 'browser', 'privsep', 'cloudtools', 'voice'] as const;
 export type JobName = typeof JOBS[number];
@@ -151,9 +152,6 @@ function runHelper(args: string[], input: string, waitMs = ADMIN_WAIT_MS): Promi
   });
 }
 
-/** How the card shows an argument: as typed, quoted when that is not obvious. */
-const shown = (arg: string) => (/^[\w@%+=:,./-]+$/.test(arg) ? arg : JSON.stringify(arg));
-
 export function adminTools(state: RunState, run = runHelper): Array<SdkMcpToolDefinition<any>> { // eslint-disable-line @typescript-eslint/no-explicit-any
   return [
     tool(
@@ -172,7 +170,7 @@ export function adminTools(state: RunState, run = runHelper): Array<SdkMcpToolDe
         if ((a.command === 'install-config') !== (a.content !== undefined) || (a.content !== undefined && a.args.length !== 1)) {
           return text('install-config takes one target in args and the file in content; other commands take no content.');
         }
-        const line = [a.command, ...a.args.map(shown)].join(' ');
+        const line = [a.command, ...a.args.map(shownArg)].join(' ');
         const detail = a.content === undefined ? line : `${line}\n\n${a.content}`;
         if (detail.length > MAX_CARD_DETAIL) {
           return text(`Too long to show the owner in full (${detail.length} of at most ${MAX_CARD_DETAIL} characters): split it, for example into several files.`);

@@ -23,8 +23,18 @@ export interface IncomingMessage {
   replyTo?: {
     text?: string;
     senderName?: string;
+    /** The quoted message holds other people's words (a forward, a mail alert). */
+    outside?: boolean;
   };
+  /** Set when the owner forwarded this: whose words these are. */
+  forwardedFrom?: string;
 }
+
+/** First character of a mail alert (watchers.ts); the rest is the sender's text. */
+export const MAIL_ALERT_ICON = { urgent: '❗', important: '📬' } as const;
+
+/** Longest text of a message with buttons. */
+export const MAX_CARD_TEXT = 3800;
 
 // === Channels ===
 

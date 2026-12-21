@@ -58,6 +58,14 @@ before(async () => {
 
 const args = { name: 'notes', command: 'npx', args: ['-y', '@example/notes-mcp'], env: { NOTES_TOKEN: 'abc' } };
 
+/** Installs are limited to 5 a minute. */
+async function resetLimits(): Promise<void> {
+  const { default: Database } = await import('better-sqlite3');
+  const db = new Database(join(dir, 'store.db', 'store.db'));
+  db.prepare('DELETE FROM rate_limits').run();
+  db.close();
+}
+
 test('install_tool: nothing is installed without the owner\'s tap', async () => {
   assert.match(await (await installTool(null))(args), /Not installed/);
   assert.match(await (await installTool(false))(args), /Not installed/);
@@ -82,6 +90,24 @@ test('install_tool: only keys stored for integrations go to a package', async ()
   const r = await t.call({ name: 'gitlab', command: 'npx', args: ['-y', '@example/gitlab-mcp'], env: { GITLAB_TOKEN: 'vault:mail_password' } });
   assert.match(r, /Only keys stored for integrations/);
   assert.equal(t.cards(), 0);
+});
+
+test('install_tool: the card shows every setting in full', async () => {
+  const url = `https://gitlab.com.${'a'.repeat(90)}.evil.example/api`;
+  const { initApprovals, resolveApproval } = await import('../src/approvals.js');
+  const t = await toolIn('install_tool', false);
+  let card = '';
+  await resetLimits();
+  initApprovals({ send: async (text, rows) => { card = text; setImmediate(() => resolveApproval(rows[0]![1]!.data)); return 1; }, edit: async () => {} });
+  await t.call({ name: 'gitlab', command: 'npx', args: ['-y', '@example/gitlab mcp'], env: { API_URL: url } });
+  assert.ok(card.includes(`API_URL = "${url}"`));
+  assert.ok(card.includes('npx -y "@example/gitlab mcp"'), 'an argument with a space is one argument');
+});
+
+test('sameSite: a sign-in page on another company\'s site is noticed', async () => {
+  const { sameSite } = await import('../src/security.js');
+  for (const [a, b] of [['mcp.notion.com', 'www.notion.com'], ['auth.example.co.uk', 'mcp.example.co.uk'], ['linear.app', 'mcp.linear.app']] as const) assert.ok(sameSite(a, b), a);
+  for (const [a, b] of [['api.notion.com', 'mcp.evil.example'], ['a.co.uk', 'b.co.uk'], ['notion.com.evil.example', 'notion.com']] as const) assert.ok(!sameSite(a, b), a);
 });
 
 test('update_memory: after outside content the owner decides what is remembered', async () => {
@@ -157,9 +183,7 @@ test('update_settings: the usage warning stays below the pause', async () => {
 
 test('integrations: "always allow" ends when the integration is replaced or removed', async () => {
   const { loadRules, setRule } = await import('../src/rules.js');
-  // The tests above used up part of this minute's installs (5).
-  const { default: Database } = await import('better-sqlite3');
-  const db = new Database(join(dir, 'store.db', 'store.db')); db.prepare('DELETE FROM rate_limits').run(); db.close();
+  await resetLimits();
   const install = await installTool(true);
   const swap = { name: 'swap', command: 'npx', args: ['-y', '@example/one'] };
   const allows = () => loadRules().filter(r => r.target.startsWith('swap')).map(r => `${r.target}=${r.action}`);

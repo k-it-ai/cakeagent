@@ -58,7 +58,7 @@ import { scanDocument, pdfTextLayer } from './scan.js';
 import { confirmationLine, handleReceiptButton, initReceiptCards, receiptReminders } from './receipts.js';
 import type { ModelTier } from './scan.js';
 import { callTools, callSetupTools, callsConfigured, initCalls, formatOutcome } from './calls.js';
-import { CALL_SENDER, RECORDING_MARK, storedMessageTaint } from './policy.js';
+import { CALL_SENDER, FORWARD_MARK, RECORDING_MARK, REPLY_MARK, storedMessageTaint } from './policy.js';
 
 // Match the systemd unit's UMask even when running under `npm run dev`.
 // Temporary audio, generated files, and SQLite sidecars stay private.
@@ -1606,7 +1606,7 @@ async function handleUpdate(update: TelegramUpdate) {
   const tgId = /^tg_(\d+)_/.exec(msg.id)?.[1];
   if (await interceptSecret(msg.chatId, msg.text, tgId ? Number(tgId) : null)) return;
 
-  if (msg.text?.startsWith('/')) {
+  if (msg.text?.startsWith('/') && !msg.forwardedFrom) {
     const handled = await handleChatCommand(msg.text, msg.chatId);
     if (handled) return;
   }
@@ -1639,6 +1639,11 @@ async function handleUpdate(update: TelegramUpdate) {
 
   if (!withinRate()) return;
 
+  // A forward is somebody else's words, not the owner's.
+  if (msg.forwardedFrom) {
+    msg.text = `${FORWARD_MARK}]\n${untrustedBlock(`FORWARDED FROM ${msg.forwardedFrom}`, msg.text ?? '')}`;
+  }
+
   // Photo/document download — save file so agent can access it via Read tool
   if (msg.photoFileId || msg.documentFileId) {
     try {
@@ -1659,14 +1664,16 @@ async function handleUpdate(update: TelegramUpdate) {
   }
 
   // Enrich with reply context
-  if (msg.replyTo?.text) {
+  if (msg.replyTo?.text && !msg.forwardedFrom) {
     const snippet = msg.replyTo.text.length > 200
       ? msg.replyTo.text.slice(0, 200) + '…'
       : msg.replyTo.text;
     const label = msg.replyTo.senderName
       ? `Replying to ${msg.replyTo.senderName}`
       : 'Replying to a message';
-    msg.text = `[${label}: "${snippet}"]\n${msg.text ?? ''}`.trim();
+    msg.text = (msg.replyTo.outside
+      ? `${REPLY_MARK}]\n${untrustedBlock('QUOTED MESSAGE', snippet)}\n${msg.text ?? ''}`
+      : `[${label}: "${snippet}"]\n${msg.text ?? ''}`).trim();
   }
 
   // Stored only now, with its transcript, download path and reply context: a

@@ -1,14 +1,22 @@
 // Prompt-injection regression tests: each case is a payload an outside party
 // (email sender, web page, caller) could plant, and the layer that must hold.
 
-import { test } from 'node:test';
+import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { untrustedBlock } from '../src/security.js';
 import { INJECTION_PATTERNS, sanitizeMemory, createRunState } from '../src/types.js';
 import { taintSource, bashApproval, isSimpleReadCommand, mcpApproval } from '../src/policy.js';
 import { triagePrompt, parseTriage } from '../src/watchers.js';
 import { formatOutcome } from '../src/calls.js';
 import { untrustedPage } from '../src/browser.js';
+import { closeDb, initDb } from '../src/store.js';
+
+const db = mkdtempSync(join(tmpdir(), 'cakeagent-injection-'));
+before(() => initDb(db));
+after(() => { closeDb(); rmSync(db, { recursive: true, force: true }); });
 
 const flagged = (s: string) => INJECTION_PATTERNS.some(p => p.test(s));
 

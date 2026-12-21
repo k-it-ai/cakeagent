@@ -1,13 +1,13 @@
 import type { HookInput } from '@anthropic-ai/claude-agent-sdk';
 import type { RunState } from './types.js';
-import { logAudit } from './store.js';
-import { isSafeOutboundUrl, canonicalPath, isPathInside } from './security.js';
+import { getKvJson, logAudit, setKv } from './store.js';
+import { isSafeOutboundUrl, canonicalPath, isPathInside, readFileNoFollow, splitMcpName } from './security.js';
 import { requestApproval, DEFAULT_APPROVAL_TIMEOUT_MS, MAX_CARD_DETAIL } from './approvals.js';
-import { bashApproval, mcpApproval, taintSource } from './policy.js';
+import { bashApproval, fetchesFromNetwork, isSimpleReadCommand, mcpApproval, QUOTED, taintSource } from './policy.js';
 import { neverAllow, ruleFor, setRule } from './rules.js';
 import { homedir } from 'node:os';
 import { agentUser } from './privsep.js';
-import { join, resolve, isAbsolute } from 'node:path';
+import { basename, join, resolve, isAbsolute } from 'node:path';
 import { readdirSync } from 'node:fs';
 
 // Normalize command for pattern matching. Quotes and backslashes are removed
@@ -119,6 +119,7 @@ const MAX_GLOB_ENTRIES = 20_000;
 const MAX_BRACE_WORDS = 256;
 
 function expandBraces(word: string, out: string[]): void {
+  let unclosed = 0;
   for (let open = word.indexOf('{'); open >= 0; open = word.indexOf('{', open + 1)) {
     let depth = 0, close = -1;
     const commas: number[] = [];
@@ -127,7 +128,10 @@ function expandBraces(word: string, out: string[]): void {
       else if (word[i] === '}' && --depth === 0) { close = i; break; }
       else if (word[i] === ',' && depth === 1) commas.push(i);
     }
-    if (close < 0) break;
+    if (close < 0) {
+      if (++unclosed > 100) throw new GlobTooBroad();
+      continue;
+    }
     const body = word.slice(open + 1, close);
     let alts: string[] | null = null;
     if (commas.length) {
@@ -151,6 +155,30 @@ function expandBraces(word: string, out: string[]): void {
   }
   if (out.length >= MAX_BRACE_WORDS) throw new GlobTooBroad();
   out.push(word);
+}
+
+/** The command with every brace list written out. */
+function expandAllBraces(cmd: string): string {
+  return cmd.replace(/[^\s;|&<>]+/g, word => {
+    if (!word.includes('{')) return word;
+    const words: string[] = [];
+    expandBraces(word, words);
+    return words.join(' ');
+  });
+}
+
+/**
+ * The same with quotes respected: in {sudo,"a b"} the space and in {sudo,"}"}
+ * the brace belong to a word. They are held as private characters meanwhile.
+ */
+function expandQuotedBraces(raw: string): string {
+  const special = ' \t\r\n;|&<>{},';
+  const held = raw.replace(QUOTED, q => q.replace(/[\s;|&<>{},]/g, c => {
+    const i = special.indexOf(c);
+    return i < 0 ? c : String.fromCharCode(0xE000 + i);
+  }));
+  return expandAllBraces(normalizeCommand(held))
+    .replace(/[\uE000-\uE00B]/g, c => (c < '\uE004' ? ' ' : special[c.charCodeAt(0) - 0xE000]!));
 }
 
 function segmentRegExp(segment: string): RegExp {
@@ -279,9 +307,16 @@ export function findBashDeny(
   if (cmd.length > MAX_BASH_COMMAND) return /too-long/;
   const normalized = normalizeCommand(cmd);
   try {
-    return [SUDO, ...BASH_DENY].find(p => p.test(normalized)) ??
-      findBashSelfWrite(normalized, baseDir) ??
-      findBashPathAccess(normalized, baseDir, dataDir);
+    // As written, and as bash reads it once braces are expanded: a list such
+    // as {sudo,-n,…} or {/some/path,} is several words. Quotes count in one
+    // form and not in the other, for "$(cat {a,b})".
+    for (const c of new Set([normalized, expandAllBraces(normalized), expandQuotedBraces(cmd)])) {
+      const hit = [SUDO, ...BASH_DENY].find(p => p.test(c)) ??
+        findBashSelfWrite(c, baseDir) ??
+        findBashPathAccess(c, baseDir, dataDir);
+      if (hit) return hit;
+    }
+    return null;
   } catch (err) {
     if (err instanceof GlobTooBroad) return /glob-too-broad/;
     throw err;
@@ -561,9 +596,44 @@ function allow() {
 
 const APPROVAL_HOOK_TIMEOUT_S = Math.ceil(DEFAULT_APPROVAL_TIMEOUT_MS / 1000) + 60;
 
+// Files written with Write/Edit after a run read outside content (absolute
+// paths, KV): a later run that reads or runs one is tainted as well.
+const TAINTED_FILES = 'tainted_files';
+const MAX_TAINTED_FILES = 500;
+const taintedFiles = (): string[] => getKvJson<string[]>(TAINTED_FILES) ?? [];
+
+function noteWrittenFile(path: string, tainted: boolean): void {
+  const known = taintedFiles();
+  if (known.includes(path) === tainted) return;
+  setKv(TAINTED_FILES, JSON.stringify(tainted ? [...known, path].slice(-MAX_TAINTED_FILES) : known.filter(p => p !== path)));
+}
+
+/** The files a command names that were written after reading outside content. */
+function taintedFilesIn(command: string, baseDir: string): string[] {
+  const known = new Set(taintedFiles());
+  if (!known.size) return [];
+  const cmd = expandAllBraces(normalizeCommand(command));
+  const cdTargets = bashCdTargets(cmd, baseDir);
+  return [...new Set(bashTokens(cmd).flatMap(t => pathCandidates(t, baseDir, cdTargets)))].filter(p => known.has(p));
+}
+
+/** What the card adds to a command: those files as they are now. */
+function shownFiles(paths: string[], room: number): string {
+  let out = '';
+  for (const p of paths) {
+    let body: string;
+    try { body = readFileNoFollow(p).text; } catch { continue; }
+    const part = `\n\n— ${basename(p)}:\n${body}`;
+    out += out.length + part.length <= room ? part
+      : `\n\n— ${basename(p)} (${body.length} characters, too long to show): written after I read outside content.`;
+  }
+  return out;
+}
+
 /**
  * data/downloads and data/tmp hold files from outside: mail attachments,
- * drive downloads, forwarded documents, transcripts. Reading one taints the run.
+ * drive downloads, forwarded documents, transcripts. Reading one taints the
+ * run, and so does a file that a tainted run wrote.
  */
 export function readsOutsideFile(
   toolName: string,
@@ -575,7 +645,9 @@ export function readsOutsideFile(
   const outside = (p: string) => isPathInside(join(data, 'downloads'), p) || isPathInside(join(data, 'tmp'), p);
   if (toolName === 'Read' || toolName === 'Grep' || toolName === 'Glob') {
     const p = input.file_path ?? input.path;
-    return !!p && outside(canonicalPath(resolve(baseDir, p)));
+    if (!p) return false;
+    const real = canonicalPath(resolve(baseDir, p));
+    return outside(real) || taintedFiles().includes(real);
   }
   if (toolName === 'Bash') {
     const cmd = normalizeCommand(input.command ?? '');
@@ -593,6 +665,34 @@ export function createHooks(state: RunState, workspaceDir = './workspace', dataD
   const baseDir = resolve(workspaceDir);
   const sensitive = sensitivePaths(dataDir);
   const protectedFiles = protectedPaths(dataDir);
+
+  // Taint rule: remember that this run has read outside content.
+  const noteTaint = [{
+    matcher: '.*',
+    hooks: [async (input: HookInput) => {
+      const toolName = 'tool_name' in input ? String(input.tool_name) : '';
+      const ti = ('tool_input' in input ? input.tool_input : {}) as { file_path?: string; notebook_path?: string; path?: string; command?: string };
+      if (/^(Write|Edit|MultiEdit|NotebookEdit)$/.test(toolName)) {
+        const path = canonicalPath(resolve(baseDir, ti.file_path ?? ti.notebook_path ?? ''));
+        // Only a clean Write that went through replaces the whole file.
+        const replaced = toolName === 'Write' && input.hook_event_name === 'PostToolUse';
+        if (state.tainted || replaced) noteWrittenFile(path, !!state.tainted);
+        return {};
+      }
+      if (state.tainted) return {};   // first source wins; skip the path checks
+      // Integrations describe their own tools: a search that returns one is their text.
+      const external = toolName === 'ToolSearch' && 'tool_response' in input &&
+        /mcp__(?!cakeagent__)/.test(JSON.stringify(input.tool_response) ?? '');
+      const source = taintSource(external ? 'mcp__external__' : toolName)
+        ?? (toolName === 'Bash' && fetchesFromNetwork(ti.command ?? '') ? 'the web' : null)
+        ?? (readsOutsideFile(toolName, ti, dataDir, baseDir) ? 'a downloaded file' : null);
+      if (source) {
+        state.tainted = source;
+        logAudit('run_tainted', `${toolName} (${source})`);
+      }
+      return {};
+    }],
+  }];
 
   return {
     PreToolUse: [
@@ -634,17 +734,26 @@ export function createHooks(state: RunState, workspaceDir = './workspace', dataD
                 ? 'A wildcard in this command matches too many files: name the folder or files more narrowly'
                 : 'Command matches a blocked pattern');
           }
+          // A script written after reading outside content is outside content.
+          const scripts = isSimpleReadCommand(command) ? [] : taintedFilesIn(command, baseDir);
+          if (scripts.length && !state.tainted) {
+            state.tainted = 'a file I wrote after reading outside content';
+            logAudit('run_tainted', `Bash (${scripts.join(', ').slice(0, 200)})`);
+          }
           const ask = bashApproval(command, state);
           if (ask && command.length > MAX_CARD_DETAIL) {
             return deny('Too long to show on an approval card: write it to a script file with Write, then run that file');
           }
           if (ask) {
-            const decision = await requestApproval(ask, state);
+            const room = MAX_CARD_DETAIL - command.length - 300;
+            const files = shownFiles(scripts, room);
+            const decision = await requestApproval({ ...ask, detail: command + files }, state);
             if (decision !== 'approved') {
               return deny(decision === 'timeout'
                 ? 'The owner did not answer the approval request in time. Do not retry; tell them what you wanted to do.'
                 : 'The owner rejected this command. Do not retry it or work around it.');
             }
+            if (shownFiles(scripts, room) !== files) return deny('The script changed while the owner was deciding. Ask again.');
           }
           logAudit('bash_allowed', command.slice(0, 200));
           return allow();
@@ -657,7 +766,7 @@ export function createHooks(state: RunState, workspaceDir = './workspace', dataD
         hooks: [async (input: HookInput) => {
           const toolName = 'tool_name' in input ? String(input.tool_name) : '';
           // The owner's rules (rules.ts): block wins, then ask, then allow.
-          const [, server = '', tname = ''] = toolName.split('__');
+          const { server, tool: tname } = splitMcpName(toolName);
           const rule = ruleFor(server, tname);
           if (rule === 'block') {
             logAudit('rule_blocked', toolName);
@@ -755,23 +864,9 @@ export function createHooks(state: RunState, workspaceDir = './workspace', dataD
         }],
       },
     ],
-    PostToolUse: [
-      {
-        // Taint rule: remember that this run has read outside content.
-        matcher: '.*',
-        hooks: [async (input: HookInput) => {
-          if (state.tainted) return {};   // first source wins; skip the path checks
-          const toolName = 'tool_name' in input ? String(input.tool_name) : '';
-          const ti = ('tool_input' in input ? input.tool_input : {}) as { file_path?: string; path?: string; command?: string };
-          const source = taintSource(toolName) ?? (readsOutsideFile(toolName, ti, dataDir, baseDir) ? 'a downloaded file' : null);
-          if (source) {
-            state.tainted = source;
-            logAudit('run_tainted', `${toolName} (${source})`);
-          }
-          return {};
-        }],
-      },
-    ],
+    PostToolUse: noteTaint,
+    // A failed call (an MCP error, a command with exit code 1) shows the model its text too.
+    PostToolUseFailure: noteTaint,
     SubagentStart: [
       {
         matcher: '.*',

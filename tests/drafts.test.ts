@@ -165,3 +165,13 @@ test('draft parts never split an emoji', async () => {
   assert.equal(shown, body);
   assert.ok(plain.every(p => !/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/.test(p)), 'no lone surrogate');
 });
+
+test('cards: characters nobody would see are written out, emoji stay', async () => {
+  const { visible } = await import('../src/security.js');
+  const secret = [...'pw'].map(c => String.fromCodePoint(0xE0000 + c.charCodeAt(0))).join('');
+  await proposeMail({ to: ['a@example.com'], subject: 'Hi', body: `Thanks, received.${secret}` });
+  assert.match(cards.at(-1)!.text, /received\.⟨U\+E0070⟩⟨U\+E0077⟩/);
+  assert.equal(visible('a\u200Bb\u202Ec\tx\r\ny'), 'a⟨U+200B⟩b⟨U+202E⟩c\tx\ny');
+  for (const plainText of ['👩‍💻 ❤️ 👍🏽 1️⃣ Grüße, 你好', 'א ב']) assert.equal(visible(plainText), plainText);
+  await assert.rejects(proposeMail({ to: ['a@example.com'], subject: secret.repeat(250), body: 'x' }), /too long for a card/);
+});

@@ -25,7 +25,7 @@ import type { Button, CakeSettings, RunState } from './types.js';
 import { tool } from '@anthropic-ai/claude-agent-sdk';
 import type { SdkMcpToolDefinition } from '@anthropic-ai/claude-agent-sdk';
 import * as z from 'zod';
-import { toolText as text } from './types.js';
+import { MAIL_ALERT_ICON, toolText as text } from './types.js';
 
 export type Importance = 'urgent' | 'important' | 'normal' | 'low';
 
@@ -305,7 +305,7 @@ export class MailWatcher {
       this.deps.onMail?.(m);
     }
     if (!push) return;
-    const icon = r.importance === 'urgent' ? '❗' : '📬';
+    const icon = MAIL_ALERT_ICON[r.importance === 'urgent' ? 'urgent' : 'important'];
     const text = `${icon} *${displayName(m.from)}*: ${m.subject}${r.summary ? `\n${r.summary}` : ''}`;
     await this.deps.sendButtons(text, [[
       { text: '👍 Important', data: `fb:${id}:u` },
