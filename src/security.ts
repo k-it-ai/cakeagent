@@ -169,7 +169,7 @@ export function visible(text: string): string {
 export const literal = (text: string) => '```\n' + visible(text).replace(/`(?=`)/g, '`\u200B') + '\n```';
 
 /** One line of a card outside such a block; a [text](link) shows its address. */
-export const cardLine = (text: string) => visible(text).replace(/`/g, 'ʼ').replace(/\s*\n\s*/g, ' ').replace(/\]\(/g, ']\u200B(');
+export const cardLine = (text: string) => visible(text).replace(/`/g, 'ʼ').split('\n').map(l => l.trim()).join(' ').replace(/\]\(/g, ']\u200B(');
 
 /** mcp__<server>__<tool>: a server name never holds "__", a tool name may. */
 export function splitMcpName(toolName: string): { server: string; tool: string } {

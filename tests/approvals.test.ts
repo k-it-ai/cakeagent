@@ -240,8 +240,13 @@ test('policy: forwards and replies to outside content are outside content', asyn
   assert.ok(storedMessageTaint({ sender_name: 'Alex', content: `${FORWARD_MARK}]\nx` }));
   assert.ok(storedMessageTaint({ sender_name: 'Alex', content: `${REPLY_MARK}]\nx` }));
   assert.equal(storedMessageTaint({ sender_name: 'Alex', content: 'hello' }), null);
-  for (const cmd of ['curl -s x.example', '/usr/bin/wget x', 'git clone git@x:y', 'git -C a pull', 'gh issue view 1', 'gws gmail list', './outlook-mail.sh inbox', 'python3 get.py https://x.example']) assert.ok(fetchesFromNetwork(cmd), cmd);
-  for (const cmd of ['git status', 'ls curl-notes', 'npm test', 'echo hi', 'cat mail.txt']) assert.ok(!fetchesFromNetwork(cmd), cmd);
+  for (const cmd of ['curl -s x.example', '/usr/bin/wget x', 'git clone git@x:y', 'git -C a pull', '/usr/bin/git --no-pager -c x=y --git-dir z fetch', 'cd a && git clone b', 'gh issue view 1', 'gws gmail list', './outlook-mail.sh inbox', 'python3 get.py https://x.example']) assert.ok(fetchesFromNetwork(cmd), cmd);
+  for (const cmd of ['git status', 'git commit -m pull', 'git -C fetch status', 'ls curl-notes', 'npm test', 'echo hi', 'cat mail.txt']) assert.ok(!fetchesFromNetwork(cmd), cmd);
+  for (const evil of ['git ' + '-! '.repeat(6000), 'git -C '.repeat(2800), 'mail'.repeat(4900), '-mail '.repeat(3300), ' '.repeat(19000)]) {
+    const t = Date.now();
+    fetchesFromNetwork(evil);
+    assert.ok(Date.now() - t < 1000, evil.slice(0, 12));
+  }
 });
 
 test('hooks: a script written after outside content is shown on the card, also in a later run', async () => {

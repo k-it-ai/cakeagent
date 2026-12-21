@@ -73,10 +73,21 @@ const SHELL_META = /[|;&`<>$()]/;
 export const QUOTED = /\\[\s\S]|'[^']*'|"(?:[^"\\]|\\[\s\S])*"/g;
 
 /** Commands that fetch from the network: what they print is outside content. */
-const NETWORK_COMMAND = /(?:^|[\s;|&(/])(?:curl|wget|aria2c|https?|xh|gh|glab|gws|himalaya|ssh|scp|sftp|rsync|lynx|w3m|links|yt-dlp|[\w-]*(?:mail|calendar)[\w-]*\.(?:sh|py|js))(?=\s|$)|\bgit\s+(?:-\S+\s+(?:\S+\s+)?)*?(?:clone|fetch|pull|ls-remote|submodule)\b|\bhttps?:\/\//i;
+const NETWORK_COMMAND = /(?:^|[\s;|&(/])(?:curl|wget|aria2c|https?|xh|gh|glab|gws|himalaya|ssh|scp|sftp|rsync|lynx|w3m|links|yt-dlp|[\w-]*(?:mail|calendar)[\w-]*\.(?:sh|py|js))(?=\s|$)|\bhttps?:\/\//i;
+
+const GIT_FETCH = /^(?:clone|fetch|pull|ls-remote|submodule)$/;
+const GIT_OPTION_WITH_VALUE = /^(?:-[Cc]|--(?:git-dir|work-tree|namespace|config-env))$/;
 
 export function fetchesFromNetwork(command: string): boolean {
-  return NETWORK_COMMAND.test(normalizeCommand(command));
+  const c = normalizeCommand(command);
+  if (NETWORK_COMMAND.test(c)) return true;
+  const words = c.split(/[\s;|&()`]+/);
+  return words.some((w, i) => {
+    if (w !== 'git' && !w.endsWith('/git')) return false;
+    let j = i + 1;
+    while (words[j]?.startsWith('-')) j += GIT_OPTION_WITH_VALUE.test(words[j]!) ? 2 : 1;
+    return GIT_FETCH.test(words[j] ?? '');
+  });
 }
 // find options that run programs or write files; file -C writes a magic file.
 const RUNS_OR_WRITES = /\s-(exec|execdir|ok|okdir|delete|fprint|fprint0|fprintf|fls)\b|^file\b.*\s-[a-zA-Z]*C/;
