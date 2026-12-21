@@ -46,7 +46,7 @@ async function client(): Promise<DAVClient> {
 /** The event calendars, discovered once per client (30 min) instead of on every lookup. */
 async function eventCalendars(c: DAVClient): Promise<DAVCalendar[]> {
   if (cached?.client === c && cached.calendars) return cached.calendars;
-  const cals = await eventCalendars(c);
+  const cals = (await c.fetchCalendars()).filter(isEventCalendar);
   if (cached?.client === c) cached.calendars = cals;
   return cals;
 }

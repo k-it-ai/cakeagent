@@ -110,9 +110,14 @@ test('update_settings: tainted runs cannot change settings without the owner', a
   assert.equal(loadSettings().voiceSend, false);
 });
 
-test('update_settings: model takes a known model or an OpenRouter id, nothing else', async () => {
+test('update_settings: model takes a known model or, with OpenRouter, its id', async (ctx) => {
   const t = await toolIn('update_settings', true);
   const { loadSettings } = await import('../src/store.js');
+  const base = process.env.ANTHROPIC_BASE_URL;
+  ctx.after(() => { if (base === undefined) delete process.env.ANTHROPIC_BASE_URL; else process.env.ANTHROPIC_BASE_URL = base; });
+  delete process.env.ANTHROPIC_BASE_URL;
+  assert.match(await t.call({ key: 'model', value: 'deepseek/deepseek-v4' }), /Invalid/, 'another backend would silently use the default');
+  process.env.ANTHROPIC_BASE_URL = 'https://openrouter.ai/api';
   assert.doesNotMatch(await t.call({ key: 'model', value: 'deepseek/deepseek-v4' }), /Invalid/);
   assert.equal(loadSettings().model, 'deepseek/deepseek-v4');
   assert.match(await t.call({ key: 'model', value: 'gpt; rm -rf /' }), /Invalid/);
@@ -138,4 +143,33 @@ test('web_fetch text: tags, scripts and comments go, entities are decoded once',
   assert.equal(htmlToText('a &amp;lt; b'), 'a &lt; b');
   assert.equal(htmlToText('<script>x</script><style>y</style><!-- c --><!DOCTYPE html>Caf&#233; &#x2014; &euro;'), 'Café — &euro;');
   assert.equal(htmlToText('<a href="x">link</a>&nbsp;text'), 'link text');
+});
+
+test('update_settings: the usage warning stays below the pause', async () => {
+  const t = await toolIn('update_settings', true);
+  const { loadSettings } = await import('../src/store.js');
+  assert.match(await t.call({ key: 'usageWarnPercent', value: '95' }), /must stay below/);
+  assert.match(await t.call({ key: 'usagePausePercent', value: '80' }), /must stay below/);
+  assert.equal(loadSettings().usageWarnPercent, 80);
+  assert.match(await t.call({ key: 'usageWarnPercent', value: '70' }), /Updated/);
+  assert.match(await t.call({ key: 'watchMail', value: 'false' }), /routines and invoice filing pause/);
+});
+
+test('integrations: "always allow" ends when the integration is replaced or removed', async () => {
+  const { loadRules, setRule } = await import('../src/rules.js');
+  // The tests above used up part of this minute's installs (5).
+  const { default: Database } = await import('better-sqlite3');
+  const db = new Database(join(dir, 'store.db', 'store.db')); db.prepare('DELETE FROM rate_limits').run(); db.close();
+  const install = await installTool(true);
+  const swap = { name: 'swap', command: 'npx', args: ['-y', '@example/one'] };
+  const allows = () => loadRules().filter(r => r.target.startsWith('swap')).map(r => `${r.target}=${r.action}`);
+  await install(swap);
+  setRule('swap:create_page', 'allow'); setRule('swap:update_page', 'block');
+  await install(swap);
+  assert.deepEqual(allows(), ['swap:create_page=allow', 'swap:update_page=block'], 'the same package keeps its rules');
+  await install({ ...swap, args: ['-y', '@example/two'] });
+  assert.deepEqual(allows(), ['swap:update_page=block']);
+  setRule('swap:create_page', 'allow');
+  await (await toolIn('remove_tool', true)).call({ name: 'swap' });
+  assert.deepEqual(allows(), ['swap:update_page=block']);
 });

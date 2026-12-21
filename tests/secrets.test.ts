@@ -172,3 +172,14 @@ test('scrubSecrets: also the URL-, form- and HTML-encoded value', async () => {
   const out = scrubSecrets(`q=${encodeURIComponent(pw)} f=${encodeURIComponent(pw).replace(/%20/g, '+')} h=Ab3#k!x y&amp;&lt; raw=${pw}`, [pw]);
   assert.equal(out, 'q=[secret] f=[secret] h=[secret] raw=[secret]');
 });
+
+test('ask_secret: a background task never takes the owner\'s next message', async () => {
+  const { secretTools, captureActive } = await import('../src/secrets.js');
+  const { createRunState } = await import('../src/types.js');
+  for (const extra of [{ scheduleId: 3 }, { allowedTools: ['mcp__cakeagent__ask_secret'] }]) {
+    const ask = secretTools(Object.assign(createRunState(), extra), '7').find(t => t.name === 'ask_secret')!;
+    const r = await ask.handler({ name: 'some_key', label: 'Some key' } as never, {}) as { content: Array<{ text: string }> };
+    assert.match(r.content[0]!.text, /Not in a background task/);
+    assert.equal(captureActive('7'), false);
+  }
+});

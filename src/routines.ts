@@ -14,7 +14,7 @@
 import { tool } from '@anthropic-ai/claude-agent-sdk';
 import type { SdkMcpToolDefinition } from '@anthropic-ai/claude-agent-sdk';
 import * as z from 'zod';
-import { getDb, getKv, setKv, logAudit } from './store.js';
+import { getDb, getKv, setKv, loadSettings, logAudit } from './store.js';
 import { ownerOkIfTainted, requestApproval } from './approvals.js';
 import { oneLine, untrustedBlock } from './security.js';
 import { configValue } from './secrets.js';
@@ -216,6 +216,7 @@ export function routineTools(state: RunState): Array<SdkMcpToolDefinition<any>> 
           return text(`Removed routine #${a.id}.`);
         }
         if (!a.sender || !a.action) return text('add needs sender and action.');
+        if (!loadSettings().watchMail) return text('Not saved: mail watching is off, so no routine would run. Ask the owner, then set watchMail to true first.');
         const sender = normSender(a.sender);
         if (!sender) return text('sender must be an address (anna@example.com) or a domain (@example.com).');
         if (getKv(authservKey()) === null) {

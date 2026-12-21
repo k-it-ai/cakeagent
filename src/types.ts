@@ -124,8 +124,8 @@ export interface CakeSettings {
   memoryExtractionInterval: number;
   // Usage guard: warn at usageWarnPercent of a subscription window or of the
   // daily budget, pause background work at usagePausePercent. A daily budget
-  // of 0 means no budget (API key / OpenRouter only; subscriptions use the
-  // plan's own windows).
+  // of 0 means no budget (meant for an API key or OpenRouter; with a
+  // subscription it counts what the usage would have cost).
   usageWarnPercent: number;
   usagePausePercent: number;
   dailyBudgetUsd: number;
@@ -298,6 +298,8 @@ export interface RunState {
   tainted?: string;
   // Lane the run belongs to, for approval cards ("background task wants…").
   label?: string;
+  // A document scan may read this one file and nothing else.
+  readOnlyPath?: string;
   // The scheduled task this run executes, if any.
   scheduleId?: number;
 }

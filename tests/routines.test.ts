@@ -100,3 +100,13 @@ test('routines: adding needs the owner\'s card', async () => {
   assert.equal(listRoutines().length, n);
   assert.match((await main.handler({ op: 'list' }, {})).content[0].text, /#\d+ @bank\.de · subject contains "Kontoauszug"/);
 });
+
+test('routines: not saved while mail watching is off', async () => {
+  const { loadSettings, saveSettings } = await import('../src/store.js');
+  const s = loadSettings();
+  saveSettings({ ...s, watchMail: false });
+  try {
+    const r = await routineTools({} as RunState)[0]!.handler({ op: 'add', sender: '@x.com', action: 'File it' }, {});
+    assert.match(r.content[0].text, /mail watching is off/);
+  } finally { saveSettings(s); }
+});

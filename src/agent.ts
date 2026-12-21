@@ -2,7 +2,7 @@ import { query } from '@anthropic-ai/claude-agent-sdk';
 import { agentUser, makeSpawner } from './privsep.js';
 import { mcpUser, relayServers } from './mcpproxy.js';
 import type { HookCallbackMatcher } from '@anthropic-ai/claude-agent-sdk';
-import { resolve } from 'node:path';
+import { join, resolve } from 'node:path';
 import { readFileNoFollow } from './security.js';
 import type { AgentRunParams, CakeSettings } from './types.js';
 import { log } from './logger.js';
@@ -12,6 +12,23 @@ import { detectProvider, providerEnv, providerModelId } from './provider.js';
 import type { RateLimitInfo } from './usage.js';
 
 const MCP_JSON_PATH = resolve('.mcp.json');
+
+// Claude Code's own tools in a normal run. Named in full: by default it also
+// offers session-only reminders (CronCreate), skills, workflows and more, and
+// most of those run without asking canUseTool.
+const BUILTIN_TOOLS = ['Read', 'Write', 'Edit', 'Bash', 'Glob', 'Grep', 'WebSearch', 'Agent'];
+
+/**
+ * The agent's instructions, read here instead of through Claude Code's
+ * project settings: those would also run hooks from workspace/.claude (a
+ * folder scripts can write) and add this repo's own CLAUDE.md to every request.
+ */
+function instructions(workspace: string): string {
+  try { return readFileNoFollow(join(workspace, 'CLAUDE.md')).text; } catch (err) {
+    log.warn({ context: 'agent', err: (err as Error).message }, 'Could not read workspace/CLAUDE.md');
+    return '';
+  }
+}
 
 // The Claude subprocess and any MCP servers it spawns do not need the bot
 // token or other application secrets. Passing a filtered environment keeps
@@ -152,6 +169,7 @@ async function runOnce(
   onText?: (text: string) => Promise<void>,
 ): Promise<{ sessionId: string; result: string }> {
   const workspace = resolve(deps.workspaceDir);
+  const rules = instructions(workspace);
 
   let externalMcp: Record<string, unknown> = {};
   try {
@@ -226,22 +244,23 @@ async function runOnce(
           if (external && !deps.allowedTools) return { behavior: 'allow' as const };
           return { behavior: 'deny' as const, message: 'This tool is not available here.' };
         },
-        allowedTools: deps.allowedTools ?? [
-          'Read', 'Write', 'Edit', 'Bash', 'Glob', 'Grep',
-          'WebSearch',
-          'Agent',
-          'mcp__cakeagent__*',
-        ],
+        allowedTools: deps.allowedTools ?? [...BUILTIN_TOOLS, 'mcp__cakeagent__*'],
         // A constrained run sees only its built-in tools ([] = none) and no worker.
         ...(deps.allowedTools ? { tools: deps.allowedTools.filter(t => !t.startsWith('mcp__')) } : {
+          // ToolSearch: our ~70 tools are looked up when needed, not all sent each time.
+          tools: [...BUILTIN_TOOLS, 'ToolSearch'],
           agents: {
             worker: {
               description: 'General-purpose worker for complex subtasks. Use when a task benefits from isolated context — research, multi-step file operations, or any work that would clutter the main conversation.',
-              prompt: 'You are a worker agent for a personal AI assistant. Complete the assigned task thoroughly and return concise results. You have the same tools as the main agent.',
+              prompt: 'You are a worker agent for a personal AI assistant. Complete the assigned task thoroughly and return concise results. You have the same tools as the main agent.\n\n' + rules,
             },
           },
         }),
-        settingSources: ['project'],
+        settingSources: [],
+        // Read fresh each run (no snapshot): an update's new rules apply at once.
+        systemPrompt: { type: 'custom', prompt: rules, snapshot: false },
+        // Without a title Claude Code pays for a model call to name each new session.
+        title: 'CakeAgent',
         maxTurns: 25,
         mcpServers: {
           ...externalMcp,

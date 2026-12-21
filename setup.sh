@@ -37,19 +37,17 @@ MCP_USER="cakeagent-mcp"
 MCP_HOME="/var/lib/cakeagent-mcp"
 BASH_BIN="$(command -v bash || echo /usr/bin/bash)"
 
-# The agent may invoke only these setup.sh subcommands through sudo. In
-# particular it may not run `update` or `uninstall`: those mutate the
-# installation and are human/root operations.
+# The orchestrator may invoke only these setup.sh subcommands through sudo,
+# each after the owner's card. Not `update` or `uninstall`: those mutate the
+# installation and are human/root operations (or a root job).
 write_sudoers() {
-  local file="/etc/sudoers.d/$SERVICE_NAME" users="$SERVICE_USER" split=""
+  local file="/etc/sudoers.d/$SERVICE_NAME" split=""
   # With the privilege split (setup.sh privsep) the agent's shell runs as
-  # $AGENT_USER: it gets the same admin helpers, and the orchestrator may
-  # start processes as it (dropping privileges, never gaining them).
+  # $AGENT_USER, which gets no sudo rights at all. The orchestrator may start
+  # processes as it (dropping privileges, never gaining them).
   if id "$AGENT_USER" &>/dev/null; then
-    users="$SERVICE_USER, $AGENT_USER"
     split="$SERVICE_USER ALL=($AGENT_USER) NOPASSWD:SETENV: ALL
-Defaults:$AGENT_USER !requiretty
-Defaults:$AGENT_USER env_keep += \"DEBIAN_FRONTEND\""
+Defaults:$AGENT_USER !requiretty"
     if id "$MCP_USER" &>/dev/null; then
       split="$split
 $SERVICE_USER ALL=($MCP_USER) NOPASSWD:SETENV: ALL
@@ -57,11 +55,8 @@ Defaults:$MCP_USER !requiretty"
     fi
   fi
   cat <<SUDOERS > "$file"
-# Root jobs start only from the orchestrator (after the owner's card), never
-# from the agent's shell under the privilege split.
-$SERVICE_USER ALL=(ALL) NOPASSWD: $BASH_BIN $HELPER run-job *
-User_Alias CAKEAGENT_USERS = $users
-CAKEAGENT_USERS ALL=(ALL) NOPASSWD: \\
+$SERVICE_USER ALL=(ALL) NOPASSWD: \\
+  $BASH_BIN $HELPER run-job *, \\
   $BASH_BIN $HELPER install-config *, \\
   $BASH_BIN $HELPER remove-config *, \\
   $BASH_BIN $HELPER certbot *, \\
@@ -391,43 +386,14 @@ validate_config_path() {
 }
 
 # --- install-config: write a config file to /etc/ with path validation ---
-# Usage:
-#   sudo bash setup.sh install-config <target>                  # content from stdin
-#   sudo bash setup.sh install-config <target> <source-file>    # copy from source
-# The file-input form lets agents avoid embedding nginx-style `{...;...}` in
-# shell commands (the bash hook treats those as brace groups). Write the
-# content with the Write tool first, then install it. Sources must be in the
-# agent-writable data/tmp/ (or the service's private /tmp) so the helper cannot
-# copy settings.json, memory, the database, or conversation archives into a
-# world-readable /etc file.
+# Usage: sudo bash setup.sh install-config <target>   # content from stdin
 if [ "${1:-}" = "install-config" ]; then
   TARGET="${2:-}"
-  SOURCE="${3:-}"
   if ! validate_config_path "$TARGET"; then
     exit 1
   fi
   # Reject directory-shaped targets (trailing slash, no filename).
   case "$TARGET" in */) deny "target must be a file, not a directory: $TARGET" ;; esac
-  SOURCE_FD=""
-  if [ -n "$SOURCE" ]; then
-    case "$SOURCE" in *..*) deny "path traversal in source: $SOURCE" ;; esac
-    if [ ! -f "$SOURCE" ]; then
-      echo "Source file not found: $SOURCE" >&2
-      exit 1
-    fi
-    # Open first, then verify the opened descriptor rather than re-reading a
-    # path that a same-user process could swap for a symlink to .env. This
-    # closes the realpath/read TOCTOU window.
-    exec {SOURCE_FD}< "$SOURCE"
-    SOURCE_REAL=$(readlink -f "/proc/self/fd/$SOURCE_FD")
-    case "$SOURCE_REAL" in
-      "$INSTALL_DIR"/data/tmp/*|/tmp/*) ;;
-      *) deny "source resolves outside $INSTALL_DIR/data/tmp/ or /tmp/: $SOURCE_REAL" ;;
-    esac
-    if [ ! -f "/proc/self/fd/$SOURCE_FD" ]; then
-      deny "source is not a regular file: $SOURCE_REAL"
-    fi
-  fi
   PARENT="$(dirname "$TARGET")"
   mkdir -p "$PARENT"
   # Validate the resolved target as well: a symlinked parent (for example a
@@ -435,12 +401,7 @@ if [ "${1:-}" = "install-config" ]; then
   validate_resolved_target "$TARGET"
   TMP="$(mktemp "${TARGET}.XXXXXX.tmp")"
   trap 'rm -f "$TMP"' EXIT
-  if [ -n "$SOURCE_FD" ]; then
-    head -c $((1024 * 1024 + 1)) <&"$SOURCE_FD" > "$TMP"
-    exec {SOURCE_FD}<&-
-  else
-    head -c $((1024 * 1024 + 1)) > "$TMP"
-  fi
+  head -c $((1024 * 1024 + 1)) > "$TMP"
   if [ "$(wc -c < "$TMP")" -gt $((1024 * 1024)) ]; then
     deny "config content exceeds the 1 MiB limit"
   fi
@@ -1080,6 +1041,12 @@ if [ "${1:-}" = "systemctl" ]; then
       esac
       ;;
   esac
+  case "$VERB ${UNIT%.service}" in
+    stop\ nftables|stop\ firewalld|stop\ ufw|stop\ fail2ban|kill\ nftables|kill\ firewalld|kill\ ufw|kill\ fail2ban|\
+    disable\ nftables|disable\ firewalld|disable\ ufw|disable\ fail2ban|mask\ nftables|mask\ firewalld|mask\ ufw|mask\ fail2ban)
+      deny "$VERB would switch the firewall off: $UNIT"
+      ;;
+  esac
 
   # Allow other verbs (start, reload, etc.) on non-critical units
   case "$VERB" in
@@ -1153,8 +1120,23 @@ if [ "${1:-}" = "apt" ] || [ "${1:-}" = "apt-get" ]; then
   esac
 fi
 
+# 0 when a port spec covers SSH: 22, 22/tcp, 20:30, 21,22, ssh, OpenSSH.
+covers_ssh() {
+  local spec="${1,,}" p
+  case "$spec" in ssh|ssh/*|openssh|openssh/*) return 0 ;; esac
+  IFS=',' read -ra ports <<< "${spec%%/*}"
+  for p in "${ports[@]}"; do
+    if [[ "$p" =~ ^([0-9]{1,5})[:-]([0-9]{1,5})$ ]]; then
+      (( 10#${BASH_REMATCH[1]} <= 22 && 22 <= 10#${BASH_REMATCH[2]} )) && return 0
+    elif [[ "$p" =~ ^[0-9]{1,5}$ ]]; then
+      (( 10#$p == 22 )) && return 0
+    fi
+  done
+  return 1
+}
+
 # --- nft: safe nftables wrapper ---
-# Allows rule/chain/set add/delete/list. Blocks flush/delete table.
+# Allows rule/chain/set add/delete/list. Blocks flush/delete table, port 22 rules.
 if [ "${1:-}" = "nft" ]; then
   shift
   for arg in "$@"; do
@@ -1170,24 +1152,20 @@ if [ "${1:-}" = "nft" ]; then
   if [[ "$ALL" =~ [[:space:]\;]flush[[:space:]\;] ]] || [[ "$ALL" =~ [[:space:]\;](delete|destroy)[[:space:]]+table ]]; then
     deny "nft flush / delete table not allowed (delete single rules, chains or sets instead)"
   fi
+  # Every value after the first port match: 22, 20-30, { 22, 80 }, ssh.
+  if [[ "${ALL,,}" =~ (dport|sport|proto-dst|proto-src)(.*) ]]; then
+    PORTS=$(sed -E 's/[[:space:]]*-[[:space:]]*/-/g' <<< "${BASH_REMATCH[2]}")
+    if [[ "$PORTS" =~ [\<\>]|[[:space:]](lt|gt|le|ge)[[:space:]]|[[:space:],\{]0[0-9x] ]]; then
+      deny "nft port comparison or hex/octal port (write plain ports or a range such as 8000-8010)"
+    fi
+    read -ra PORTS <<< "${PORTS//[^a-z0-9\/-]/ }"
+    for p in "${PORTS[@]}"; do
+      if covers_ssh "$p"; then deny "nft rule touching port 22"; fi
+    done
+  fi
   nft "$@"
   exit $?
 fi
-
-# 0 when a port spec covers SSH: 22, 22/tcp, 20:30, 21,22, ssh, OpenSSH.
-covers_ssh() {
-  local spec="${1,,}" p
-  case "$spec" in ssh|ssh/*|openssh|openssh/*) return 0 ;; esac
-  IFS=',' read -ra ports <<< "${spec%%/*}"
-  for p in "${ports[@]}"; do
-    if [[ "$p" =~ ^([0-9]{1,5})[:-]([0-9]{1,5})$ ]]; then
-      (( 10#${BASH_REMATCH[1]} <= 22 && 22 <= 10#${BASH_REMATCH[2]} )) && return 0
-    elif [[ "$p" =~ ^[0-9]{1,5}$ ]]; then
-      (( 10#$p == 22 )) && return 0
-    fi
-  done
-  return 1
-}
 
 # --- iptables / ip6tables: safe wrapper ---
 # Blocks -F/-X/-Z (flush/delete/zero) and -P ACCEPT (default accept policy)

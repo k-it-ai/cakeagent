@@ -7,7 +7,7 @@ import * as store from './store.js';
 import * as memory from './memory.js';
 import { writeAtomic } from './store.js';
 import type { RunState, CakeSettings } from './types.js';
-import { isValidModel } from './provider.js';
+import { OPENROUTER_SLUG_RE, detectProvider, isValidModel } from './provider.js';
 import {
   CakeSettingsSchema, DEFAULT_SETTINGS, VALID_MODELS, VALID_THINKING_LEVELS,
   VALID_TTS_VOICE_RE, STT_MODELS, MAX_SKILL_BYTES, MAX_SCHEDULE_INTERVAL_MS, sanitizeMemory,
@@ -18,6 +18,7 @@ import { log } from './logger.js';
 import { isValidMcpServerName, storedMessageTaint } from './policy.js';
 import { confirmTainted, requestApproval } from './approvals.js';
 import { finishSignIn, forgetSignIn, hasSignIn, startSignIn } from './mcpauth.js';
+import { dropAllowRules } from './rules.js';
 import { getSecret } from './secrets.js';
 import { vaultDelete } from './vault.js';
 import { toolText as text } from './types.js';
@@ -200,6 +201,8 @@ function mcpEntry(name: string): McpEntry | undefined {
 function saveMcpEntry(name: string, entry: McpEntry): void {
   const prev = mcpEntry(name);
   if (prev && (prev.url !== entry.url || !entry.oauth)) forgetSignIn(name);
+  const what = (e: McpEntry) => JSON.stringify([e.command, e.args, e.url]);
+  if (!prev || what(prev) !== what(entry)) dropAllowRules(name);
   let cfg: { mcpServers?: Record<string, McpEntry> } = {};
   if (existsSync(MCP_JSON_PATH)) {
     try { cfg = readMcpConfig(); } catch (err) {
@@ -646,6 +649,7 @@ export function createTools(
               delete mcpConfig.mcpServers[args.name];
               writeAtomic(MCP_JSON_PATH, JSON.stringify(mcpConfig, null, 2));
               forgetSignIn(args.name);
+              dropAllowRules(args.name);
               store.logAudit('tool_removed', args.name);
               return text(`Removed "${args.name}".`);
             }
@@ -731,8 +735,11 @@ export function createTools(
           }
 
           // Friendly, explicit errors for the common constrained settings.
-          if (k === 'model' && !isValidModel(parsed as string)) {
-            return text(`Invalid model. Valid: ${[...VALID_MODELS].join(', ')}, or an OpenRouter id like vendor/model`);
+          if (k === 'model' && (!isValidModel(parsed as string) || (OPENROUTER_SLUG_RE.test(parsed as string) && detectProvider() !== 'openrouter'))) {
+            return text(`Invalid model. Valid: ${[...VALID_MODELS].join(', ')}, or with OpenRouter an id like vendor/model`);
+          }
+          if ((k === 'usageWarnPercent' || k === 'usagePausePercent') && validation.data.usageWarnPercent >= validation.data.usagePausePercent) {
+            return text(`usageWarnPercent (${validation.data.usageWarnPercent}) must stay below usagePausePercent (${validation.data.usagePausePercent}), or the warning never comes.`);
           }
           if (k === 'thinkingLevel' && !VALID_THINKING_LEVELS.has(parsed as string)) {
             return text(`Invalid thinking level. Valid: ${[...VALID_THINKING_LEVELS].join(', ')}`);
@@ -751,7 +758,8 @@ export function createTools(
             log.error({ context: 'tools', err: (err as Error).message }, 'settings change callback failed');
           }
           store.logAudit('settings_updated', `${args.key}=${args.value}`);
-          return text(`Updated ${args.key} = ${args.value}`);
+          const note = k === 'watchMail' && !parsed ? ' Mail routines and invoice filing pause too until it is on again.' : '';
+          return text(`Updated ${args.key} = ${args.value}.${note}`);
         },
       ),
 

@@ -6,7 +6,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer, type Server } from 'node:http';
 import { spawn, type ChildProcess } from 'node:child_process';
-import { mkdtempSync, mkdirSync, writeFileSync, chmodSync, existsSync, cpSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, chmodSync, existsSync, cpSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { randomBytes, createHash } from 'node:crypto';
@@ -51,7 +51,7 @@ function fakeTelegram() {
     update_id: nextUpdate++,
     message: { message_id: nextMessage++, chat: { id: Number(chatId), type: 'private' }, from: { id: Number(from), first_name: 'Alex' }, date: Math.floor(Date.now() / 1000), text },
   });
-  const button = (data: string, messageId = 100) => queue.push({
+  const button = (data: string, messageId = 100_000) => queue.push({
     update_id: nextUpdate++,
     callback_query: { id: `cq${nextUpdate}`, data, from: { id: Number(OWNER) }, message: { message_id: messageId, chat: { id: Number(OWNER) } } },
   });
@@ -115,7 +115,19 @@ test('orchestrator: boots, answers the owner, ignores strangers, shuts down clea
   assert.match(refused.output(), /\.env must be 0600/);
   assert.equal(tg.calls.length, 0);
 
+  // So is a workspace that contains the data folder.
   chmodSync(join(dir, '.env'), 0o600);
+  const envText = readFileSync(join(dir, '.env'), 'utf-8');
+  writeFileSync(join(dir, '.env'), envText.replace('WORKSPACE_DIR=./workspace', 'WORKSPACE_DIR=.'));
+  const nested = boot(dir, port);
+  assert.equal(await new Promise<number | null>(r => nested.child.on('exit', r)), 1);
+  assert.match(nested.output(), /must be separate folders/);
+  writeFileSync(join(dir, '.env'), envText);
+  // This start follows a restore.
+  const store = await import('../src/store.js');
+  store.initDb(join(dir, 'data'));
+  store.setKv('restore:done', JSON.stringify({ snapshot: 'abc123', time: '2026-12-01T03:00:00Z' }));
+  store.closeDb();
   const app = boot(dir, port);
   t.after(() => { if (app.child.exitCode === null) app.child.kill('SIGKILL'); });
   const sentTo = (chat: string, re: RegExp) => () => tg.calls.find(c => c.method === 'sendMessage' && String(c.body.chat_id) === chat && re.test(c.body.text));
@@ -161,6 +173,11 @@ test('orchestrator: boots, answers the owner, ignores strangers, shuts down clea
   await waitFor('/resume', sentTo(OWNER, /^Background tasks resumed/));
   tg.message(OWNER, '/stop');
   await waitFor('/stop', sentTo(OWNER, /^Nothing is running right now/));
+
+  // A button from before the restore may carry an id that now means something else.
+  await waitFor('restore note', sentTo(OWNER, /^♻️ Restored the backup/));
+  tg.button('tk:d:1', 1);
+  await waitFor('old button', () => tg.calls.find(c => c.method === 'answerCallbackQuery' && /before the restore/.test(c.body.text ?? '')));
 
   // Buttons: an approval that no run is waiting for, and a pause button.
   tg.button('ap:deadbeef:y');

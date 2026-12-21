@@ -56,6 +56,8 @@ function bashTokens(cmd: string): string[] {
     if (token.startsWith('@')) token = token.slice(1);
     if (token) tokens.push(token);
   }
+  // A bare `cd` goes home.
+  if (/(?:^|[;&|]\s*)\s*cd\s*(?:$|[;&|])/.test(cmd)) tokens.push('~');
   return tokens;
 }
 
@@ -82,8 +84,8 @@ function tokenCandidates(token: string, baseDir: string, extraDirs: string[] = [
   };
 
   if (isAbsolute(token)) add(resolve(token));
-  else if (token.startsWith('~/')) add(resolve(agentHome(), token.slice(2)));
-  else if (token.startsWith('~')) return [];
+  // `~`, `~/x` and, to be safe, `~name/x`: the named user may be this one.
+  else if (token.startsWith('~')) add(join(agentHome(), token.replace(/^[^/]*/, '')));
   else {
     add(resolve(baseDir, token));
     // A `cd dir && ...` chain changes how later relative paths resolve. The
@@ -209,33 +211,11 @@ function pathCandidates(token: string, baseDir: string, extraDirs: string[] = []
   return candidates;
 }
 
-const TRUSTED_HELPER = join(HELPER_DIR, 'setup.sh');
-const TRUSTED_HELPER_RE = new RegExp(
-  `(?:^|[|;&]\\s*)\\s*sudo\\s+(?:-n\\s+)?bash\\s+(${escapeRegExp(TRUSTED_HELPER)})\\s+` +
-  // Every subcommand sudoers grants the agent (setup.sh write_sudoers) but run-job.
-  `(?:install-config|remove-config|certbot|harden-sshd|systemctl|apt|apt-get|nft|iptables|ip6tables|ufw|` +
-  `firewall-cmd|fail2ban-client|netfilter-persistent)(?:\\s|$)`,
-);
-
-function trustedHelperPath(cmd: string): string | null {
-  return TRUSTED_HELPER_RE.exec(cmd)?.[1] ?? null;
-}
-
-function isSamePathToken(token: string, expected: string, baseDir: string): boolean {
-  return tokenCandidates(token, baseDir).some(c => c === expected);
-}
-
 /** Find a path under this installation's protected source tree in a Bash command. */
 function findBashSelfWrite(cmd: string, baseDir = join(PROJECT_ROOT, 'workspace')): RegExp | null {
   const normalized = normalizeCommand(cmd);
-  const helper = trustedHelperPath(normalized);
-  let skippedHelper = false;
   const cdTargets = bashCdTargets(normalized, baseDir);
   for (const token of bashTokens(normalized)) {
-    if (helper && !skippedHelper && isSamePathToken(token, helper, baseDir)) {
-      skippedHelper = true;
-      continue;
-    }
     // A shell glob can expand into protected children even though the literal
     // path (`/opt/cakeagent/*`) is not itself in the deny list; one that matches
     // nothing yet (a new file) is caught by its literal prefix.
@@ -273,22 +253,16 @@ function findBashPathAccess(cmd: string, baseDir: string, dataDir: string): RegE
   const patterns = writes ? protectedPaths(dataDir) : [
     ...sensitivePaths(dataDir),
     new RegExp(`^${escapeRegExp(canonicalPath(resolve(dataDir)))}/memory\\.md$`),
-    // Recursive readers must not start at the installation root; the root
-    // contains .env and data alongside the intentionally readable source.
-    new RegExp(`^${escapeRegExp(PROJECT_ROOT)}$`),
-    /^\/$/,
   ];
-  const helper = trustedHelperPath(cmd);
-  let skippedHelper = false;
+  // Recursive readers must not start at the installation root (it holds .env
+  // and data/) or at any folder above it or above the data folder.
+  const tops = writes ? [] : [PROJECT_ROOT, canonicalPath(resolve(dataDir))];
   const cdTargets = bashCdTargets(cmd, baseDir);
   for (const token of bashTokens(cmd)) {
-    if (helper && !skippedHelper && isSamePathToken(token, helper, baseDir)) {
-      skippedHelper = true;
-      continue;
-    }
     const candidates = pathCandidates(token, baseDir, cdTargets);
     const hit = patterns.find(p => candidates.some(c => p.test(c)));
     if (hit) return hit;
+    if (tops.some(top => candidates.some(c => isPathInside(c, top)))) return /above-the-install/;
   }
   return null;
 }
@@ -305,7 +279,7 @@ export function findBashDeny(
   if (cmd.length > MAX_BASH_COMMAND) return /too-long/;
   const normalized = normalizeCommand(cmd);
   try {
-    return BASH_DENY.find(p => p.test(normalized)) ??
+    return [SUDO, ...BASH_DENY].find(p => p.test(normalized)) ??
       findBashSelfWrite(normalized, baseDir) ??
       findBashPathAccess(normalized, baseDir, dataDir);
   } catch (err) {
@@ -344,6 +318,11 @@ function isSensitiveGlob(pattern: string): boolean {
 // Deny patterns for Bash commands — defense-in-depth layer.
 // Primary security: systemd sandboxing + scoped sudoers + file path hooks.
 // $() is allowed for legitimate CLI use (skills, jq, date, etc.).
+// Admin commands go through the admin_command tool: the orchestrator shows the
+// owner a card and runs the root helper, which checks the arguments. By
+// basename too: /usr/bin/sudo and /usr/bi?/sudo are the same program.
+const SUDO = /(^|[\s;&|(`])(?:\S*\/)?sudo(\s|$)/;
+
 const BASH_DENY = [
   // Shell injection / inline execution
   /\$\(\s*(curl|wget)\b/,              // subshell exfiltration
@@ -397,8 +376,7 @@ const BASH_DENY = [
   /\bcompgen\s+-[a-zA-Z]*[ve]/,
 
   // Critical system files — block all access via Bash (reads, writes, redirects)
-  // Agent can still configure nginx, mysql, letsencrypt, systemd services, sysctl.d, sources.list.d
-  // via `sudo bash setup.sh install-config <path>` which validates the target against an allowlist.
+  // Other config files go through admin_command install-config (allowlisted targets).
   /\/etc\/(shadow|passwd|group|gshadow)(-|\b)/,
   /\/etc\/sudoers(\.d)?\b/,
   /\/etc\/ssh\//,
@@ -420,21 +398,12 @@ const BASH_DENY = [
   /\/etc\/apt\/trusted\.gpg/,
   /\/etc\/systemd\/system\/cakeagent/,
 
-  // System administration — allow service management, protect critical services
-  /\bsystemctl\b.*\bcakeagent\b/,
   // The browser container runs as this user (without the privilege split):
   // only the browse tool drives it, so the agent never reads a filled password.
   // Addressing it by id still works; after outside content every podman
   // command asks the owner anyway, and the privilege split closes it fully.
   /\bpodman\b.*\bcakeagent-browser\b/,
   /\bpodman\s+(?:container\s+)?(?:exec|attach|cp|export|commit|mount|top|logs)\b.*\s(?:-l|--latest)\b/,
-  // Root jobs (update/browser/privsep) start only via the server_job tool,
-  // which asks the owner first.
-  /\brun-job\b/,
-  /\bsetup\.sh\s+job\b/,
-  /\bsystemctl\s+(stop|restart|start|disable|enable|mask|unmask|kill)\s+\S*\b(sshd?|networking)(\.service|\.socket)?\b/,
-  /\bsystemctl\b.*\b(stop|disable)\b.*\b(nftables|firewalld|ufw|fail2ban)\b/,
-  /\bsystemctl\b.*\bmask\b/,
   /\breboot\b/,
   /\bshutdown\b/,
   /\bpasswd\b/,
@@ -446,26 +415,6 @@ const BASH_DENY = [
   // Filesystem security
   /\bchmod\b.*\.(ssh|env|pem)/,
   /\bchown\b.*\.(ssh|env|pem)/,
-  // Firewall — allow rule management, block destructive operations
-  /\bnft\s+flush\b/,
-  /\bnft\s+delete\s+table\b/,
-  /\biptables\s+-[FXZ]\b/,
-  /\biptables\s+-P\b.*\bACCEPT\b/,
-  /\b(nft|iptables)\b.*\bdport\s+22\b/,
-  /\bufw\s+(--force\s+)?reset\b/,
-  /\bufw\s+disable\b/,
-  /\bufw\s+default\s+allow\b/,
-  /\bufw\s+(allow|deny|limit|reject|delete)\b.*\b22(\/tcp)?\b/,
-  /\bfirewall-cmd\s+.*--panic-on\b/,
-  /\bfirewall-cmd\s+.*--remove-service=ssh\b/,
-  /\bfirewall-cmd\s+.*--remove-port=22\b/,
-  /\bfirewall-cmd\s+.*--set-default-zone=trusted\b/,
-  /\bfail2ban-client\s+stop\b/,
-  /\bfail2ban-client\s+unban\s+--all\b/,
-  /\bnetfilter-persistent\s+flush\b/,
-  /\biptables-restore\b/,
-  /\bip6tables-restore\b/,
-
   // Managed data (skills/memory/settings) and the installation tree are
   // blocked by findBashPathAccess(), anchored to the configured data directory.
 
@@ -549,7 +498,7 @@ function protectedPaths(dataDir: string): RegExp[] {
     new RegExp(`^${data}/memory\\.md$`),
 
     // Critical /etc/ paths — individual entries (replaces the blanket /etc/ block
-    // so the agent can use install-config for non-critical /etc/ writes).
+    // so a project's own etc/ folder stays editable; the real /etc is root's).
     /\/etc\/(shadow|passwd|group|gshadow)(-|$)/,
     /\/etc\/sudoers(\.d)?(\/|$)/,
     /\/etc\/ssh(\/|$)/,
@@ -680,9 +629,10 @@ export function createHooks(state: RunState, workspaceDir = './workspace', dataD
           const denied = findBashDeny(command, baseDir, dataDir);
           if (denied) {
             logAudit('bash_denied', command.slice(0, 500));
-            return deny(denied.source === 'glob-too-broad'
-              ? 'A wildcard in this command matches too many files: name the folder or files more narrowly'
-              : 'Command matches a blocked pattern');
+            return deny(denied === SUDO ? 'No sudo in Bash: use the admin_command tool (the owner confirms on a card)'
+              : denied.source === 'glob-too-broad'
+                ? 'A wildcard in this command matches too many files: name the folder or files more narrowly'
+                : 'Command matches a blocked pattern');
           }
           const ask = bashApproval(command, state);
           if (ask && command.length > MAX_CARD_DETAIL) {
@@ -739,6 +689,10 @@ export function createHooks(state: RunState, workspaceDir = './workspace', dataD
           if (resolvedPathBlocked(filePath, sensitive, baseDir)) {
             logAudit('read_denied', filePath);
             return deny('Sensitive file — access blocked');
+          }
+          if (state.readOnlyPath && canonicalPath(resolve(baseDir, filePath)) !== canonicalPath(state.readOnlyPath)) {
+            logAudit('read_denied', `${filePath} (not the document of this scan)`);
+            return deny('Only the document itself can be read in this run');
           }
           return allow();
         }],

@@ -118,11 +118,6 @@ test('injection: a tainted run cannot exfiltrate through the shell without appro
   }
 });
 
-test('injection: sudo always needs approval, tainted or not', () => {
-  assert.ok(bashApproval('sudo apt-get install -y nmap', createRunState()));
-  assert.ok(bashApproval('ls && sudo systemctl stop nginx', createRunState()));
-});
-
 test('injection: read-only check does not accept shell tricks', () => {
   assert.equal(isSimpleReadCommand('cat a > b'), false);
   assert.equal(isSimpleReadCommand('cat a `curl x`'), false);

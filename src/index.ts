@@ -11,7 +11,7 @@ import {
 } from './usage.js';
 import type { Lane, RateLimitInfo, UsageAlert } from './usage.js';
 import { safeUpdate, savePendingUpdate, takePendingUpdate, writeHealthMarker, whatsNew, whatsNewText } from './update.js';
-import { jobTools, jobsAvailable, onJobDone, pendingJob, startJob, watchPendingJob } from './jobs.js';
+import { adminTools, jobTools, jobsAvailable, onJobDone, pendingJob, startJob, watchPendingJob } from './jobs.js';
 import { connectionTools } from './connectors/setup.js';
 import { driveReminder, driveSetupTools } from './connectors/drivesetup.js';
 import { backupConfigured, backupDue, backupReport, backupRunning, checkDue, lastBackup, lastCheck, runBackup, runBackupCheck } from './backup.js';
@@ -25,7 +25,7 @@ import { secretTools, initSecretCapture, interceptSecret, cancelAllCaptures } fr
 import { initVoice, transcribeAudio, synthesizeSpeech, checkVoiceDeps, edgeTtsPath, EDGE_TTS_VERSION } from './voice.js';
 import { createTelegramChannel, acquireTelegramLock } from '../channels/telegram.js';
 import { log } from './logger.js';
-import { ensureSharedDir, readFileNoFollow, sharedMode, untrustedBlock, writeNewFile } from './security.js';
+import { canonicalPath, ensureSharedDir, isPathInside, readFileNoFollow, sharedMode, untrustedBlock, writeNewFile } from './security.js';
 import { agentUser } from './privsep.js';
 import { startWatchdog } from './watchdog.js';
 import { existsSync, writeFileSync, readFileSync, mkdirSync, chmodSync, lstatSync } from 'node:fs';
@@ -128,12 +128,17 @@ function loadConfig(): Config {
     process.exit(1);
   }
 
-  return {
-    telegramBotToken: token,
-    telegramChatId: chatId,
-    dataDir: resolve(get('DATA_DIR') || './data'),
-    workspaceDir: resolve(get('WORKSPACE_DIR') || './workspace'),
-  };
+  // The agent works freely in its workspace and is kept out of the data
+  // folder: one inside the other would undo that.
+  const dataDir = resolve(get('DATA_DIR') || './data');
+  const workspaceDir = resolve(get('WORKSPACE_DIR') || './workspace');
+  const [realData, realWorkspace] = [canonicalPath(dataDir), canonicalPath(workspaceDir)];
+  if (isPathInside(realData, realWorkspace) || isPathInside(realWorkspace, realData)) {
+    log.error({ context: 'config', dataDir, workspaceDir }, 'DATA_DIR and WORKSPACE_DIR must be separate folders, neither inside the other');
+    process.exit(1);
+  }
+
+  return { telegramBotToken: token, telegramChatId: chatId, dataDir, workspaceDir };
 }
 
 const nodeMajor = Number(process.versions.node.split('.')[0]);
@@ -865,6 +870,7 @@ function featureTools(state: RunState) {
     ...moneyTools(state, config.telegramChatId),
     ...documentTools(config.dataDir),
     ...secretTools(state, config.telegramChatId),
+    ...adminTools(state),
     ...jobTools(state, config.telegramChatId, (chatId, t) => telegram.send(chatId, t)),
     ...connectionTools(state, () => restartWatchers()),
     ...driveSetupTools(state, config.dataDir),
@@ -1320,6 +1326,7 @@ async function extractDocument(tier: ModelTier, prompt: string, readPath: string
   const tools = readPath ? ['Read'] : [];
   const run = makeRunContext(config.telegramChatId, tools);
   run.state.label = 'document scan';
+  if (readPath) run.state.readOnlyPath = readPath;
   const ctrl = beginRun('background', 'document scan');
   try {
     const s = store.loadSettings();
@@ -1442,6 +1449,9 @@ initCalls((outcome) => {
   scheduleAgentRun();
 });
 
+/** KV: the message that announced the last restore. */
+const RESTORE_MESSAGE_KEY = 'restore_message';
+
 let stopWatchdog: () => void = () => {};
 
 async function main() {
@@ -1463,7 +1473,11 @@ async function main() {
   });
   if (pendingJob()) watchPendingJob((c, t) => telegram.send(c, t));
   const restored = takeRestoreNote();
-  if (restored) telegram.send(config.telegramChatId, restored).catch(() => {});
+  if (restored) {
+    // Buttons in older messages carry ids of the replaced database.
+    await telegram.sendButtons(config.telegramChatId, restored, [])
+      .then(id => store.setKv(RESTORE_MESSAGE_KEY, String(id))).catch(() => {});
+  }
   if (!vaultOk) {
     telegram.send(config.telegramChatId, '⚠️ My vault did not open, so stored passwords and keys are unavailable. ' +
       'On the server: `journalctl -u cakeagent | grep -i vault`.').catch(() => {});
@@ -1483,6 +1497,10 @@ async function handleUpdate(update: TelegramUpdate) {
     const cq = update.callbackQuery;
     if (cq.chatId !== config.telegramChatId || cq.senderId !== config.telegramChatId) {
       await telegram.answerCallback(cq.id, 'Not authorized');
+      return;
+    }
+    if (cq.messageId < Number(store.getKv(RESTORE_MESSAGE_KEY) ?? 0)) {
+      await telegram.answerCallback(cq.id, 'This button is from before the restore. Ask me again.');
       return;
     }
     if (cq.data.startsWith('inv:')) {

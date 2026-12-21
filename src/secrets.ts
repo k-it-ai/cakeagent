@@ -109,9 +109,9 @@ export async function requestSecret(chatId: string, name: string, label: string,
   await notifier.send(chatId,
     `🔑 *Send me your ${label}* as the next message.\n${hint ? hint + '\n' : ''}` +
     `I store it encrypted and delete your message right away. It never goes into the chat history or to the AI model.\n` +
-    // The terminal route writes .env (read via configValue); a one-time
-    // pasted address has no business there.
-    (name === 'oauth_reply' ? '/cancel to stop.'
+    // The terminal route writes .env (read via configValue): not for a
+    // one-time pasted address, nor for integration keys (vault only).
+    (name === 'oauth_reply' || name.startsWith('mcp_') ? '/cancel to stop.'
       : `/cancel to stop. Prefer a terminal? Run \`sudo bash /usr/local/lib/cakeagent/setup.sh secret ${name}\`, then tell me here.`));
   let timedOut = false;
   let entry: PendingCapture | undefined;
@@ -320,6 +320,10 @@ export function secretTools(state: RunState, chatId: string): Array<SdkMcpToolDe
         hint: z.string().max(300).optional().describe('Where to find it, e.g. "Vapi dashboard → API Keys → Private"'),
       },
       async (a) => {
+        // A background run would take the owner's next message, whatever it is about.
+        if (state.scheduleId !== undefined || state.allowedTools) {
+          return text('Not in a background task. Say in your result which key is missing; they can give it to you in the chat.');
+        }
         const r = await requestSecret(chatId, a.name, a.label, a.hint ?? '', state);
         if (r === 'saved') return text(`Stored as "${a.name}"; you will never see the value. Continue right away with the step that needed it (do not ask for it again).`);
         return text(r === 'timeout' ? 'The owner did not send it within 10 minutes.' : 'The owner cancelled.');

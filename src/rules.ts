@@ -86,6 +86,18 @@ export function removeRule(target: string): boolean {
 }
 
 /**
+ * An "always allow" was given to the integration behind this name: once that
+ * is removed or replaced, whatever comes next under the name asks again.
+ */
+export function dropAllowRules(server: string): void {
+  const rules = loadRules();
+  const next = rules.filter(r => r.action !== 'allow' || r.target.split(':')[0]!.toLowerCase() !== server.toLowerCase());
+  if (next.length === rules.length) return;
+  saveRules(next);
+  logAudit('rule_removed', `${server}: allow rules (integration changed)`);
+}
+
+/**
  * The rule for one call: tool-specific wins over integration-wide; between
  * two that match equally, the stricter one wins. An "allow" for a
  * never-list or built-in tool is ignored, however it got into the store.

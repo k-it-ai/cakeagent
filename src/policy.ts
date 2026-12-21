@@ -1,7 +1,7 @@
 // What needs the owner's approval before it runs.
 //
 // The rules are deliberately few and predictable:
-//  1. Every admin (sudo) command.
+//  1. Every admin command (the admin_command tool asks; Bash refuses sudo).
 //  2. External integrations (MCP servers the owner installed): reading is
 //     free, anything that changes something (send, create, delete, …) asks.
 //  3. Taint: once a run has read outside content (web pages, search results,
@@ -73,15 +73,7 @@ export function isSimpleReadCommand(command: string): boolean {
   return SIMPLE_READ_COMMAND.test(c) && !SHELL_META.test(c) && !RUNS_OR_WRITES.test(c);
 }
 
-export function usesSudo(command: string): boolean {
-  // By basename too: /usr/bin/sudo and /usr/bi?/sudo are the same program.
-  return /(^|[\s;&|(`])(?:\S*\/)?sudo(\s|$)/.test(normalizeCommand(command));
-}
-
 export function bashApproval(command: string, state: RunState): ApprovalRequest | null {
-  if (usesSudo(command)) {
-    return { title: 'Run an admin command', detail: command, reason: 'Admin (sudo) commands always need your OK.' };
-  }
   if (state.tainted && !isSimpleReadCommand(command)) {
     return {
       title: 'Run a command',
