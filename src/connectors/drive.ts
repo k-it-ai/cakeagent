@@ -24,12 +24,22 @@ export function safeRemotePath(p: string): string | null {
   return clean;
 }
 
+/** rclone's config lives in data/rclone (orchestrator only). */
+export function rcloneConfPath(dataDir: string): string {
+  return join(dataDir, 'rclone', 'rclone.conf');
+}
+
+/** A minimal environment for rclone: no orchestrator secrets. */
+export function rcloneEnv(dataDir: string): NodeJS.ProcessEnv {
+  return { PATH: process.env.PATH, HOME: process.env.HOME, RCLONE_CONFIG: rcloneConfPath(dataDir) };
+}
+
 export function rclone(dataDir: string, args: string[], timeoutMs = 120_000): Promise<string> {
   return new Promise((resolve, reject) => {
     execFile('rclone', args, {
       timeout: timeoutMs,
       maxBuffer: 4 * 1024 * 1024,
-      env: { PATH: process.env.PATH, HOME: process.env.HOME, RCLONE_CONFIG: join(dataDir, 'rclone', 'rclone.conf') },
+      env: rcloneEnv(dataDir),
     }, (err, stdout, stderr) => {
       if (err) reject(new Error((stderr || err.message).slice(0, 500)));
       else resolve(stdout);
@@ -48,6 +58,10 @@ export async function driveList(dataDir: string, path: string): Promise<Array<{ 
 }
 
 export async function driveDownload(dataDir: string, path: string, localDir: string): Promise<void> {
+  // One file: `copy` of a folder would pull in everything below it.
+  const item = JSON.parse(await rclone(dataDir, ['lsjson', '--stat', '--', remote(path)])) as { IsDir?: boolean; Size?: number };
+  if (item.IsDir) throw new Error('That is a folder: download one file at a time (drive_list shows its files).');
+  if ((item.Size ?? 0) > 50 * 1024 * 1024) throw new Error('That file is larger than 50 MB.');
   await rclone(dataDir, ['copy', '--max-size', '50M', '--', remote(path), localDir], 600_000);
 }
 

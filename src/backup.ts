@@ -1,16 +1,17 @@
 // Nightly encrypted backup with restic (repository usually on the rclone
 // remote). Runs in the orchestrator only: the agent never sees the password.
 //
-// What goes in: data/ (minus caches and the live database files) and groups/,
+// What goes in: data/ (minus caches and the live database files) and workspace/,
 // plus a consistent SQLite snapshot and the vault key, so a restore on a new
 // machine brings back saved addresses too.
 
 import { execFile } from 'node:child_process';
 import { copyFileSync, chmodSync, existsSync, mkdirSync, rmSync } from 'node:fs';
 import { join, relative } from 'node:path';
-import { getDb, getKv, setKv } from './store.js';
+import { getDb, getKv, getKvJson, setKv } from './store.js';
 import { log } from './logger.js';
 import { configValue } from './secrets.js';
+import { rcloneConfPath } from './connectors/drive.js';
 
 export interface BackupStatus { at: string; ok: boolean; snapshot?: string; error?: string; seconds?: number }
 
@@ -23,9 +24,7 @@ export function backupConfigured(env = process.env): boolean {
 }
 
 export function lastBackup(): BackupStatus | null {
-  const raw = getKv(LAST_KEY);
-  if (!raw) return null;
-  try { return JSON.parse(raw) as BackupStatus; } catch { return null; }
+  return getKvJson<BackupStatus>(LAST_KEY);
 }
 
 /** Once a night, after 03:00 local time, unless a run succeeded in the last 20h. */
@@ -53,7 +52,7 @@ function resticEnv(dataDir: string, repo?: string): NodeJS.ProcessEnv {
     RESTIC_REPOSITORY: repo ?? configValue('BACKUP_REPO') ?? undefined,
     RESTIC_PASSWORD: configValue('RESTIC_PASSWORD') ?? undefined,
     RESTIC_CACHE_DIR: join(dataDir, '.restic-cache'),
-    RCLONE_CONFIG: join(dataDir, 'rclone', 'rclone.conf'),
+    RCLONE_CONFIG: rcloneConfPath(dataDir),
   };
 }
 
@@ -82,8 +81,7 @@ export function releaseBackupLock(): void { running = false; }
 
 export async function runBackup(rootDir: string, dataDir: string): Promise<BackupStatus> {
   if (!backupConfigured()) return { at: new Date().toISOString(), ok: false, error: 'Backup is not set up yet. Ask me in the chat to set it up.' };
-  if (running) return { at: new Date().toISOString(), ok: false, error: 'A backup is already running.' };
-  running = true;
+  if (!claimBackupLock()) return { at: new Date().toISOString(), ok: false, error: 'A backup is already running.' };
   const started = Date.now();
   const staging = join(dataDir, 'backup');
   let status: BackupStatus;
@@ -105,11 +103,11 @@ export async function runBackup(rootDir: string, dataDir: string): Promise<Backu
       log.info({ context: 'backup' }, 'Initialized backup repository');
     }
 
-    const groupsDir = join(rootDir, 'groups');
+    const workspaceDir = join(rootDir, 'workspace');
     const args = ['backup', '--json', '--tag', 'cakeagent'];
     for (const ex of backupExcludes(rootDir, dataDir)) args.push('--exclude', ex);
     args.push('--', relative(rootDir, dataDir) || '.');
-    if (existsSync(groupsDir)) args.push('groups');
+    if (existsSync(workspaceDir)) args.push('workspace');
     const out = await restic(dataDir, rootDir, args);
     const summary = out.split('\n').reverse().find(l => l.includes('"message_type":"summary"'));
     const snapshot = summary ? (JSON.parse(summary) as { snapshot_id?: string }).snapshot_id?.slice(0, 8) : undefined;
@@ -129,7 +127,7 @@ export async function runBackup(rootDir: string, dataDir: string): Promise<Backu
     // The staged copies are in the snapshot now; do not leave a second
     // plaintext copy of the key lying around.
     rmSync(join(staging, 'vault.key'), { force: true });
-    running = false;
+    releaseBackupLock();
   }
   setKv(LAST_KEY, JSON.stringify(status));
   return status;
@@ -144,9 +142,7 @@ export interface CheckStatus { at: string; ok: boolean; subset: string; error?: 
 const CHECK_KEY = 'backup:last_check';
 
 export function lastCheck(): CheckStatus | null {
-  const raw = getKv(CHECK_KEY);
-  if (!raw) return null;
-  try { return JSON.parse(raw) as CheckStatus; } catch { return null; }
+  return getKvJson<CheckStatus>(CHECK_KEY);
 }
 
 /** Month 1..12 → "1/12".."12/12". */

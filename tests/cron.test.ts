@@ -127,3 +127,16 @@ test('cronToHuman: every minute / every hour', () => {
   assert.equal(cronToHuman('*/5 * * * *'), 'Every 5 minutes');
   assert.equal(cronToHuman('0 * * * *'), 'Every hour');
 });
+
+test('cron: the next run is after now in the hour repeated at the DST change', () => {
+  const tz = process.env.TZ;
+  process.env.TZ = 'Europe/Berlin';
+  try {
+    // 2026-10-25: 03:00 CEST becomes 02:00 CET; 01:30Z is the second 02:30.
+    const from = new Date('2026-10-25T01:30:20Z');
+    assert.equal(computeNextCronRun(parseCronExpression('* * * * *')!, from)!.toISOString(), '2026-10-25T01:31:00.000Z');
+    assert.ok(computeNextCronRun(parseCronExpression('31 2 * * *')!, from)!.getTime() > from.getTime());
+  } finally {
+    if (tz === undefined) delete process.env.TZ; else process.env.TZ = tz;
+  }
+});

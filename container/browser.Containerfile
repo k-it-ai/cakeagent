@@ -11,7 +11,7 @@ RUN npm install -g agent-browser@0.45.0 && npm cache clean --force
 RUN useradd -m -u 1001 browser
 COPY egress-proxy.mjs /opt/egress/proxy.mjs
 # Bump with every change here; browser.ts refuses older images.
-LABEL cakeagent.browser.version="2"
+LABEL cakeagent.browser.version="3"
 USER browser
 WORKDIR /home/browser
 ENV AGENT_BROWSER_EXECUTABLE_PATH=/usr/bin/chromium \

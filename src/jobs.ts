@@ -1,4 +1,8 @@
-// Admin jobs that need root and must outlive a restart of the bot: a full
+// Everything the agent has done as root, each time after the owner's card:
+//  - admin_command: one call of the root helper (packages, services, firewall,
+//    config files, certificates). The orchestrator runs it, so with the
+//    privilege split the agent's own shell has no sudo rights at all.
+//  - server_job: admin jobs that need root and must outlive a restart of the bot: a full
 // update (code + installer + packages), setting up the browser, turning on the
 // privilege split. The bot can only start a job by name; what it does is fixed
 // in the root-owned helper (setup.sh job <name>), run by cakeagent-job@.service.
@@ -11,10 +15,12 @@ import { join } from 'node:path';
 import { tool } from '@anthropic-ai/claude-agent-sdk';
 import type { SdkMcpToolDefinition } from '@anthropic-ai/claude-agent-sdk';
 import * as z from 'zod';
-import { getKv, setKv, logAudit } from './store.js';
-import { requestApproval } from './approvals.js';
+import { getKvJson, setKv, logAudit } from './store.js';
+import { MAX_CARD_DETAIL, requestApproval } from './approvals.js';
 import { log } from './logger.js';
 import type { RunState } from './types.js';
+import { toolText as text } from './types.js';
+import { shownArg } from './security.js';
 
 export const JOBS = ['update', 'browser', 'privsep', 'cloudtools', 'voice'] as const;
 export type JobName = typeof JOBS[number];
@@ -52,22 +58,24 @@ export function summarizeLog(log: string, lines = 8): string {
 }
 
 export function startJob(name: JobName, chatId: string): Promise<string> {
+  // One job is followed at a time: a second request would replace the first
+  // one's report (and its follow-up, such as turning voice on).
+  const open = pendingJob();
+  if (open) return Promise.reject(new Error(`The ${open.name} job is still running. Wait for its report, then try again.`));
   return new Promise((resolve, reject) => {
     execFile('sudo', ['-n', 'bash', HELPER, 'run-job', name], { timeout: 30_000 }, (err, stdout, stderr) => {
       if (err) { reject(new Error((stderr || err.message).trim().slice(0, 300))); return; }
-      setKv(PENDING_KEY, JSON.stringify({ name, chatId, requestedAt: Math.floor(Date.now() / 1000) } satisfies PendingJob));
+      // Already running (started before we followed it): its own start time counts.
+      const requestedAt = /already running/.test(stdout) ? 0 : Math.floor(Date.now() / 1000);
+      setKv(PENDING_KEY, JSON.stringify({ name, chatId, requestedAt } satisfies PendingJob));
       resolve(stdout.trim());
     });
   });
 }
 
 export function pendingJob(): PendingJob | null {
-  try {
-    const raw = getKv(PENDING_KEY);
-    if (!raw) return null;
-    const p = JSON.parse(raw) as PendingJob;
-    return isJobName(p.name) ? p : null;
-  } catch { return null; }
+  const p = getKvJson<PendingJob>(PENDING_KEY);
+  return p && isJobName(p.name) ? p : null;
 }
 
 const DONE_TEXT: Record<JobName, [ok: string, failed: string]> = {
@@ -117,7 +125,69 @@ export function watchPendingJob(send: (chatId: string, text: string) => Promise<
   return stop;
 }
 
-// --- Agent tool ----------------------------------------------------------------
+// --- Admin commands ------------------------------------------------------------
+
+/** Helper subcommands the agent may ask for. The helper checks their arguments. */
+const ADMIN_COMMANDS = ['apt-get', 'apt', 'systemctl', 'nft', 'iptables', 'ip6tables', 'ufw', 'firewall-cmd', 'fail2ban-client',
+  'netfilter-persistent', 'install-config', 'remove-config', 'certbot', 'harden-sshd'] as const;
+
+// With the card's 10 minutes this stays below Claude Code's 15-minute tool limit.
+const ADMIN_WAIT_MS = 4 * 60_000;
+
+/** One helper call; resolves with what the agent should see, whatever happened. */
+function runHelper(args: string[], input: string, waitMs = ADMIN_WAIT_MS): Promise<string> {
+  return new Promise(done => {
+    // The process belongs to root, so it can not be stopped from here: a slow
+    // one (a big package) goes on after the wait.
+    const timer = setTimeout(() => done('Still running after 4 minutes; it goes on in the background. Check the result later.'), waitMs);
+    const child = execFile('sudo', ['-n', 'bash', HELPER, ...args], {
+      maxBuffer: 32 * 1024 * 1024, env: { ...process.env, DEBIAN_FRONTEND: 'noninteractive' },
+    }, (err, stdout, stderr) => {
+      clearTimeout(timer);
+      const out = `${stdout}${stderr}`.trim().slice(-6000);
+      done(`${err ? `Failed${typeof err.code === 'number' ? ` (exit code ${err.code})` : ''}` : 'Done'}.${out ? `\n${out}` : err ? ` ${err.message.slice(0, 300)}` : ''}`);
+    });
+    child.stdin?.on('error', () => { /* refused before it read the content */ });
+    child.stdin?.end(input);
+  });
+}
+
+export function adminTools(state: RunState, run = runHelper): Array<SdkMcpToolDefinition<any>> { // eslint-disable-line @typescript-eslint/no-explicit-any
+  return [
+    tool(
+      'admin_command',
+      'Run one admin command as root; the owner confirms it on a card. One argument per list entry, no shell syntax. Examples: ' +
+      'apt-get ["install","-y","jq"]; systemctl ["restart","nginx"]; ufw ["allow","443/tcp"]; certbot ["certonly","--webroot",…]; ' +
+      'harden-sshd []. install-config [target] with content writes a file under /etc (nginx, systemd units, sysctl.d, …), remove-config [target] deletes one.',
+      {
+        command: z.enum(ADMIN_COMMANDS),
+        args: z.array(z.string().min(1).max(500)).max(60).default([]),
+        content: z.string().min(1).max(100_000).optional().describe('install-config only: the whole file'),
+      },
+      async (a) => {
+        // Nothing the card could not show: control and invisible characters.
+        if (a.args.some(x => /[\p{C}\p{Zl}\p{Zp}]/u.test(x))) return text('Arguments must be plain text.');
+        if ((a.command === 'install-config') !== (a.content !== undefined) || (a.content !== undefined && a.args.length !== 1)) {
+          return text('install-config takes one target in args and the file in content; other commands take no content.');
+        }
+        const line = [a.command, ...a.args.map(shownArg)].join(' ');
+        const detail = a.content === undefined ? line : `${line}\n\n${a.content}`;
+        if (detail.length > MAX_CARD_DETAIL) {
+          return text(`Too long to show the owner in full (${detail.length} of at most ${MAX_CARD_DETAIL} characters): split it, for example into several files.`);
+        }
+        const d = await requestApproval({ title: 'Run an admin command', detail, reason: 'Runs as root on the server.' }, state);
+        if (d !== 'approved') {
+          return text(d === 'timeout' ? 'The owner did not answer in time. Do not retry; tell them what you wanted to do.'
+            : 'The owner rejected this. Do not retry it or work around it.');
+        }
+        logAudit('admin_command', line.slice(0, 500));
+        return text(await run([a.command, ...a.args], a.content ?? ''));
+      },
+    ),
+  ];
+}
+
+// --- Job tool ------------------------------------------------------------------
 
 const JOB_CARD: Record<JobName, { title: string; detail: string }> = {
   update: { title: '⬆️ Update CakeAgent', detail: 'Installs the newest release (verified), runs the tests, restarts. Rolls back if anything fails.' },
@@ -128,7 +198,6 @@ const JOB_CARD: Record<JobName, { title: string; detail: string }> = {
 };
 
 export function jobTools(state: RunState, chatId: string, send: (chatId: string, text: string) => Promise<void>): Array<SdkMcpToolDefinition<any>> { // eslint-disable-line @typescript-eslint/no-explicit-any
-  const text = (t: string) => ({ content: [{ type: 'text' as const, text: t }] });
   return [
     tool(
       'server_job',
@@ -139,8 +208,9 @@ export function jobTools(state: RunState, chatId: string, send: (chatId: string,
       'The result is reported in the chat automatically, also after a restart.',
       { job: z.enum(JOBS) },
       async (a) => {
-        if (state.currentGroupFolder !== 'main') return text('Only available in the main chat.');
-        if (!jobsAvailable()) return text('This server needs one update over SSH first: sudo bash /opt/cakeagent/setup.sh update');
+        if (!jobsAvailable()) return text('This server needs one update over SSH first: sudo bash /usr/local/lib/cakeagent/setup.sh update');
+        const open = pendingJob();
+        if (open) return text(`The ${open.name} job is still running; its result comes in the chat. Start this one after that.`);
         const card = JOB_CARD[a.job];
         const ok = await requestApproval({ title: card.title, detail: card.detail, reason: 'Runs as root on the server.' }, state);
         if (ok !== 'approved') return text('Not approved. Nothing started.');

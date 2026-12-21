@@ -1,11 +1,11 @@
-// Mail over IMAP (read, search, draft, move) and SMTP (send). Credentials come
-// from the orchestrator's environment and never reach the agent process.
+// Mail over IMAP (read, search, draft, move) and SMTP (send). Credentials stay
+// in the orchestrator (.env or vault) and never reach the agent process.
 
 import { ImapFlow } from 'imapflow';
 import type { MessageStructureObject } from 'imapflow';
 import nodemailer from 'nodemailer';
 import MailComposer from 'nodemailer/lib/mail-composer/index.js';
-import { htmlToText } from '../tools.js';
+import { htmlToText } from '../security.js';
 import { configValue } from '../secrets.js';
 import { log } from '../logger.js';
 
@@ -163,48 +163,71 @@ function attachmentNames(node: MessageStructureObject | undefined, out: string[]
   return out;
 }
 
-async function readPart(client: ImapFlow, uid: number, part: string, maxBytes: number): Promise<string> {
-  const dl = await client.download(String(uid), part, { uid: true, maxBytes });
-  if (!('content' in dl) || !dl.content) return '';
+/** Read a downloaded part; past maxBytes either cut (body text) or throw (attachments). */
+async function collect(content: AsyncIterable<unknown>, maxBytes: number, cut: boolean): Promise<Buffer> {
   const chunks: Buffer[] = [];
   let total = 0;
-  for await (const chunk of dl.content) {
+  for await (const chunk of content) {
     total += (chunk as Buffer).length;
+    if (total > maxBytes && !cut) throw new Error('Attachment too large');
     chunks.push(chunk as Buffer);
     if (total > maxBytes) break;
   }
-  return Buffer.concat(chunks).toString('utf-8');
+  return Buffer.concat(chunks);
+}
+
+async function readPart(client: ImapFlow, uid: number, part: string, maxBytes: number): Promise<string> {
+  const dl = await client.download(String(uid), part, { uid: true, maxBytes });
+  if (!('content' in dl) || !dl.content) return '';
+  return (await collect(dl.content, maxBytes, true)).toString('utf-8');
+}
+
+async function readOne(client: ImapFlow, uid: number, maxChars: number): Promise<MailMessage | null> {
+  const m = await client.fetchOne(String(uid), { envelope: true, flags: true, bodyStructure: true, uid: true, headers: ['references'] }, { uid: true });
+  if (!m) return null;
+  let text = '';
+  const plain = findPart(m.bodyStructure, 'text/plain');
+  if (plain) text = await readPart(client, uid, plain, 256 * 1024);
+  else {
+    const html = findPart(m.bodyStructure, 'text/html');
+    if (html) text = htmlToText(await readPart(client, uid, html, 512 * 1024));
+  }
+  const refs = m.headers?.toString('utf-8').replace(/^references:\s*/i, '').replace(/\s+/g, ' ').trim();
+  return {
+    uid: m.uid,
+    from: addr(m.envelope?.from),
+    to: addr(m.envelope?.to),
+    subject: m.envelope?.subject ?? '(no subject)',
+    date: m.envelope?.date ? new Date(m.envelope.date).toISOString() : '',
+    unread: !m.flags?.has('\\Seen'),
+    flagged: !!m.flags?.has('\\Flagged'),
+    messageId: m.envelope?.messageId,
+    references: refs || undefined,
+    text: text.slice(0, maxChars),
+    attachments: attachmentNames(m.bodyStructure),
+  };
 }
 
 export async function readMail(uid: number, folder = 'INBOX', maxChars = 20_000): Promise<MailMessage | null> {
   return withImap(async client => {
     const lock = await client.getMailboxLock(folder);
+    try { return await readOne(client, uid, maxChars); } finally { lock.release(); }
+  });
+}
+
+/** Several mails over one connection; a mail that cannot be read is left out. */
+export async function readMails(uids: number[], folder = 'INBOX', maxChars = 20_000): Promise<Map<number, MailMessage>> {
+  const out = new Map<number, MailMessage>();
+  if (!uids.length) return out;
+  await withImap(async client => {
+    const lock = await client.getMailboxLock(folder);
     try {
-      const m = await client.fetchOne(String(uid), { envelope: true, flags: true, bodyStructure: true, uid: true, headers: ['references'] }, { uid: true });
-      if (!m) return null;
-      let text = '';
-      const plain = findPart(m.bodyStructure, 'text/plain');
-      if (plain) text = await readPart(client, uid, plain, 256 * 1024);
-      else {
-        const html = findPart(m.bodyStructure, 'text/html');
-        if (html) text = htmlToText(await readPart(client, uid, html, 512 * 1024));
+      for (const uid of uids) {
+        try { const m = await readOne(client, uid, maxChars); if (m) out.set(uid, m); } catch { /* headers only */ }
       }
-      const refs = m.headers?.toString('utf-8').replace(/^references:\s*/i, '').trim();
-      return {
-        uid: m.uid,
-        from: addr(m.envelope?.from),
-        to: addr(m.envelope?.to),
-        subject: m.envelope?.subject ?? '(no subject)',
-        date: m.envelope?.date ? new Date(m.envelope.date).toISOString() : '',
-        unread: !m.flags?.has('\\Seen'),
-        flagged: !!m.flags?.has('\\Flagged'),
-        messageId: m.envelope?.messageId,
-        references: refs || undefined,
-        text: text.slice(0, maxChars),
-        attachments: attachmentNames(m.bodyStructure),
-      };
     } finally { lock.release(); }
   });
+  return out;
 }
 
 /** Download one attachment part (for receipts). */
@@ -212,16 +235,11 @@ export async function downloadAttachment(uid: number, part: string, folder = 'IN
   return withImap(async client => {
     const lock = await client.getMailboxLock(folder);
     try {
-      const dl = await client.download(String(uid), part, { uid: true, maxBytes });
+      // One byte more than allowed: imapflow cuts at maxBytes, so a file of
+      // exactly the limit and a larger (cut, broken) one would look the same.
+      const dl = await client.download(String(uid), part, { uid: true, maxBytes: maxBytes + 1 });
       if (!('content' in dl) || !dl.content) return null;
-      const chunks: Buffer[] = [];
-      let total = 0;
-      for await (const chunk of dl.content) {
-        total += (chunk as Buffer).length;
-        if (total > maxBytes) throw new Error('Attachment too large');
-        chunks.push(chunk as Buffer);
-      }
-      return { data: Buffer.concat(chunks), filename: dl.meta?.filename ?? 'attachment', contentType: dl.meta?.contentType ?? 'application/octet-stream' };
+      return { data: await collect(dl.content, maxBytes, false), filename: dl.meta?.filename ?? 'attachment', contentType: dl.meta?.contentType ?? 'application/octet-stream' };
     } finally { lock.release(); }
   });
 }
@@ -257,6 +275,11 @@ export interface OutgoingMail {
   references?: string;
   /** iCalendar text with METHOD:REQUEST: sent as a real invitation (iMIP). */
   icalEvent?: string;
+}
+
+/** "Anna Example <anna@example.com>" → "Anna Example". */
+export function displayName(from: string): string {
+  return from.replace(/\s*<.*>$/, '');
 }
 
 export const EMAIL_RE = /^[^\s@<>(),;:"]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$/;
@@ -297,12 +320,12 @@ function smtpTransport(c: MailConfig) {
   });
 }
 
-/** Log in to IMAP and SMTP once with the given settings (chat setup). */
 /** A failed login test; `rejected` when the server refused the user name or password. */
 export class MailLoginError extends Error {
   constructor(message: string, readonly rejected: boolean) { super(message); }
 }
 
+/** Log in to IMAP and SMTP once with the given settings (chat setup). */
 export async function testMailLogin(c: MailConfig): Promise<void> {
   const client = newImapClient(c);
   try {

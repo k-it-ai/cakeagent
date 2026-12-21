@@ -1,14 +1,14 @@
 // Secrets and logins the agent can use without ever seeing them.
 //
 // Capture: the agent calls ask_secret("vapi_api_key", …). The orchestrator
-// then takes the owner's next message in the main chat out of the normal
+// then takes the owner's next message out of the normal
 // flow: it is never saved to the message log, never sent to the model, and
 // deleted from the Telegram chat right away. The value goes straight into
 // the encrypted vault; the agent only learns that it is there.
 //
 // Telegram bot chats are encrypted between your phone and Telegram, not end
 // to end, so Telegram's servers see the message briefly. For the cautious,
-// `sudo bash setup.sh secret <name>` stores the same thing from a terminal.
+// `sudo bash /usr/local/lib/cakeagent/setup.sh secret <name>` stores the same thing from a terminal.
 //
 // Logins: create_login generates a strong password for one website. The
 // browser can type it (fill_secret) only into a page on that website's
@@ -21,7 +21,9 @@ import * as z from 'zod';
 import { vaultDelete, vaultGet, vaultList, vaultSet } from './vault.js';
 import { getKv, logAudit, setKv } from './store.js';
 import type { RunState } from './types.js';
+import { waitForOwner } from './types.js';
 import { ownerOkIfTainted } from './approvals.js';
+import { toolText as text } from './types.js';
 
 export const SECRET_NAME_RE = /^[a-z][a-z0-9_]{1,40}$/;
 const SECRET_PREFIX = 'secret.';
@@ -62,7 +64,7 @@ export function setConfig(envName: string, value: string): void {
   setKv(CONFIG_PREFIX + envName, value);
 }
 
-export function listSecretNames(): string[] {
+function listSecretNames(): string[] {
   try {
     return vaultList().filter(e => e.name.startsWith(SECRET_PREFIX)).map(e => e.name.slice(SECRET_PREFIX.length));
   } catch { return []; }
@@ -104,20 +106,19 @@ export async function requestSecret(chatId: string, name: string, label: string,
   timeoutMs = CAPTURE_TIMEOUT_MS): Promise<'saved' | 'cancelled' | 'timeout'> {
   if (!notifier) return 'cancelled';
   supersede(chatId);
-  const started = Date.now();
   await notifier.send(chatId,
     `🔑 *Send me your ${label}* as the next message.\n${hint ? hint + '\n' : ''}` +
     `I store it encrypted and delete your message right away. It never goes into the chat history or to the AI model.\n` +
-    // The terminal route writes .env (read via configValue); a one-time
-    // pasted address has no business there.
-    (name === 'oauth_reply' ? '/cancel to stop.'
-      : `/cancel to stop. Prefer a terminal? Run \`sudo bash /opt/cakeagent/setup.sh secret ${name}\`, then tell me here.`));
+    // The terminal route writes .env (read via configValue): not for a
+    // one-time pasted address, nor for integration keys (vault only).
+    (name === 'oauth_reply' || name.startsWith('mcp_') ? '/cancel to stop.'
+      : `/cancel to stop. Prefer a terminal? Run \`sudo bash /usr/local/lib/cakeagent/setup.sh secret ${name}\`, then tell me here.`));
   let timedOut = false;
-  const saved = await new Promise<boolean>(resolve => {
+  let entry: PendingCapture | undefined;
+  const saved = await waitForOwner(state, new Promise<boolean>(resolve => {
     const timer = setTimeout(() => { timedOut = true; release(chatId, timer); resolve(false); }, timeoutMs);
-    captures.set(chatId, { name, label, resolve, timer });
-  });
-  if (state) state.approvalWaitMs += Date.now() - started;
+    captures.set(chatId, entry = { name, label, resolve, timer });
+  }), () => endOwn(chatId, entry));
   logAudit('secret_capture', `${name}: ${saved ? 'saved' : timedOut ? 'timeout' : 'cancelled'}`);
   return saved ? 'saved' : timedOut ? 'timeout' : 'cancelled';
 }
@@ -131,16 +132,15 @@ export async function requestAnswer(chatId: string, prompt: string, photo: strin
   timeoutMs = CAPTURE_TIMEOUT_MS): Promise<string | null> {
   if (!notifier) return null;
   supersede(chatId);
-  const started = Date.now();
   const caption = `🙋 ${prompt}\nSend it as your next message — I delete it right away and it never goes to the AI. /cancel to stop.`;
   if (photo && notifier.sendFile) await notifier.sendFile(chatId, photo, caption);
   else await notifier.send(chatId, caption);
   let value: string | null = null;
-  await new Promise<boolean>(resolve => {
+  let entry: PendingCapture | undefined;
+  await waitForOwner(state, new Promise<boolean>(resolve => {
     const timer = setTimeout(() => { release(chatId, timer); resolve(false); }, timeoutMs);
-    captures.set(chatId, { name: 'handoff', label: 'answer', resolve, timer, answer: v => { value = v; } });
-  });
-  if (state) state.approvalWaitMs += Date.now() - started;
+    captures.set(chatId, entry = { name: 'handoff', label: 'answer', resolve, timer, answer: v => { value = v; } });
+  }), () => endOwn(chatId, entry));
   logAudit('browser_handoff', value === null ? 'no answer' : 'answered');
   return value;
 }
@@ -171,13 +171,15 @@ export async function interceptSecret(chatId: string, text: string | undefined, 
     await notifier?.send(chatId, '✅ Got it — continuing. I deleted your message.');
     return true;
   }
-  const problem = value ? plausibleSecret(value) : 'Please send it as a text message.';
+  // A sign-in reply may be shared from the browser with the page title: keep only the address.
+  const stored = p.name === 'oauth_reply' ? (/https?:\/\/(?:127\.0\.0\.1|localhost):\d+\/\S*/.exec(value)?.[0] ?? value) : value;
+  const problem = stored ? plausibleSecret(stored) : 'Please send it as a text message.';
   if (problem) {
     await notifier?.send(chatId, `${problem} Try again, or /cancel.`);
     return true;
   }
   try {
-    setSecret(p.name, value);
+    setSecret(p.name, stored);
   } catch (err) {
     finish(chatId, p, false);
     await notifier?.send(chatId, `Could not store it: ${(err as Error).message}`);
@@ -196,6 +198,11 @@ function supersede(chatId: string): void {
 /** A timeout removes only its own capture, never a newer one. */
 function release(chatId: string, timer: NodeJS.Timeout): void {
   if (captures.get(chatId)?.timer === timer) captures.delete(chatId);
+}
+
+/** The run that armed a capture is over: end it, unless a newer one took its place. */
+function endOwn(chatId: string, p: PendingCapture | undefined): void {
+  if (p && captures.get(chatId) === p) finish(chatId, p, false);
 }
 
 function finish(chatId: string, p: PendingCapture, saved: boolean): void {
@@ -286,17 +293,22 @@ export function allSecretValues(): string[] {
   return out;
 }
 
+/** The value as it can show up in a URL, a submitted form or HTML. */
+function encodings(v: string): string[] {
+  const url = encodeURIComponent(v);
+  const html = v.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+  return [...new Set([v, url, url.replace(/%20/g, '+'), url.toLowerCase(), html])];
+}
+
 export function scrubSecrets(text: string, values = allSecretValues()): string {
   let out = text;
-  for (const v of values) if (v) out = out.split(v).join('[secret]');
+  for (const v of values) if (v) for (const e of encodings(v)) out = out.split(e).join('[secret]');
   return out;
 }
 
 // --- Agent tools -------------------------------------------------------------
 
 export function secretTools(state: RunState, chatId: string): Array<SdkMcpToolDefinition<any>> { // eslint-disable-line @typescript-eslint/no-explicit-any
-  const text = (t: string) => ({ content: [{ type: 'text' as const, text: t }] });
-  const mainOnly = () => state.currentGroupFolder === 'main' ? null : text('Keys and logins are only available in the main chat.');
   return [
     tool(
       'ask_secret',
@@ -308,7 +320,10 @@ export function secretTools(state: RunState, chatId: string): Array<SdkMcpToolDe
         hint: z.string().max(300).optional().describe('Where to find it, e.g. "Vapi dashboard → API Keys → Private"'),
       },
       async (a) => {
-        const blocked = mainOnly(); if (blocked) return blocked;
+        // A background run would take the owner's next message, whatever it is about.
+        if (state.scheduleId !== undefined || state.allowedTools) {
+          return text('Not in a background task. Say in your result which key is missing; they can give it to you in the chat.');
+        }
         const r = await requestSecret(chatId, a.name, a.label, a.hint ?? '', state);
         if (r === 'saved') return text(`Stored as "${a.name}"; you will never see the value. Continue right away with the step that needed it (do not ask for it again).`);
         return text(r === 'timeout' ? 'The owner did not send it within 10 minutes.' : 'The owner cancelled.');
@@ -323,7 +338,6 @@ export function secretTools(state: RunState, chatId: string): Array<SdkMcpToolDe
         username: z.string().min(1).max(200).describe('Usually the owner\'s email address'),
       },
       async (a) => {
-        const blocked = mainOnly(); if (blocked) return blocked;
         const site = siteOf(a.site);
         if (!site) return text('That does not look like a website domain.');
         if (getLogin(site)) return text(`A login for ${site} already exists (${getLogin(site)!.username}). Use it, or forget_secret "login:${site}" first.`);
@@ -337,7 +351,6 @@ export function secretTools(state: RunState, chatId: string): Array<SdkMcpToolDe
       'List the logins and secrets stored for the owner (names and usernames only, never values).',
       {},
       async () => {
-        const blocked = mainOnly(); if (blocked) return blocked;
         const logins = listLogins();
         const secrets = listSecretNames();
         return text([
@@ -351,7 +364,6 @@ export function secretTools(state: RunState, chatId: string): Array<SdkMcpToolDe
       'Delete a stored key (by name) or a login (site).',
       { name: z.string().max(200).describe('Key name, or "login:<site>"') },
       async (a) => {
-        const blocked = mainOnly(); if (blocked) return blocked;
         if (!await ownerOkIfTainted(state, `Delete stored ${a.name.startsWith('login:') ? 'login' : 'key'} "${a.name}"`, '')) return text('Not done: the owner did not approve.');
         let ok = false;
         if (a.name.startsWith('login:')) {

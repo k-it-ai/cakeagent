@@ -139,7 +139,7 @@ export async function safeUpdate(run: Run, opts: { signersFile?: string; upstrea
   // Files root installs (helper, unit) only change with `setup.sh update`.
   const installerChanged = await git(['diff', '--quiet', before, target.ref, '--', 'setup.sh', 'cakeagent.service'])
     .then(() => false, () => true);
-  const note = installerChanged ? ' This release also changes the installer: run `sudo bash /opt/cakeagent/setup.sh update` on the server once to apply it.' : '';
+  const note = installerChanged ? ' This release also changes the installer: run `sudo bash /usr/local/lib/cakeagent/setup.sh update` on the server once to apply it.' : '';
   return { status: 'updated', message: `Updated to ${target.label} (${target.ref.slice(0, 7)}).${note}`, before, after: target.ref };
 }
 

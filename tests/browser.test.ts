@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { looksLikeCard, readRegularFile, runArgs, untrustedPage } from '../src/browser.js';
+import { browserTools, looksLikeCard, readRegularFile, runArgs, stopBrowser, untrustedPage } from '../src/browser.js';
 import { mkdtempSync, writeFileSync, symlinkSync, rmSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
@@ -54,4 +54,37 @@ test('browser: a copied screenshot is read only if it is a small regular file (n
   } finally {
     rmSync(d, { recursive: true, force: true });
   }
+});
+
+test('browser: no screenshot of a page where a stored password was typed', async (t) => {
+  const { initDb, closeDb } = await import('../src/store.js');
+  const { initVault } = await import('../src/vault.js');
+  const { createLogin } = await import('../src/secrets.js');
+  const { createRunState } = await import('../src/types.js');
+  const dir = mkdtempSync(join(tmpdir(), 'cakeagent-browser-'));
+  const savedPath = process.env.PATH;
+  t.after(async () => { await stopBrowser(); process.env.PATH = savedPath; closeDb(); rmSync(dir, { recursive: true, force: true }); });
+  // A stand-in podman: the page address comes from a file, screenshots are a few bytes.
+  const url = join(dir, 'url');
+  writeFileSync(join(dir, 'podman'), `#!/bin/sh
+case "$*" in
+  *"image inspect"*) echo 99 ;;
+  *"get url"*) cat "${url}" ;;
+  *"get attr"*) echo password ;;
+  cp*) for last; do :; done; printf '\\211PNG\\r\\n\\032\\n' > "$last" ;;
+esac
+`, { mode: 0o755 });
+  process.env.PATH = `${dir}:${savedPath}`;
+  initDb(dir); initVault(dir);
+  createLogin('shop.example', 'sam');
+  const browse = browserTools(createRunState(), dir)[0]!;
+  const call = async (args: object) => ((await browse.handler(args as never, {})) as { content: Array<{ text: string }> }).content[0]!.text;
+  writeFileSync(url, 'https://shop.example/login?x=1');
+  assert.match(await call({ action: 'screenshot' }), /Screenshot saved/);
+  assert.equal(await call({ action: 'fill_secret', ref: '@e1', text: 'login:shop.example' }), 'Filled.');
+  assert.match(await call({ action: 'screenshot' }), /No screenshot/);
+  writeFileSync(url, 'https://shop.example/account');
+  assert.match(await call({ action: 'screenshot' }), /Screenshot saved/);
+  writeFileSync(url, 'https://shop.example/login#again');
+  assert.match(await call({ action: 'screenshot' }), /No screenshot/, 'going back does not help');
 });

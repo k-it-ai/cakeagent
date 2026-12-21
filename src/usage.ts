@@ -9,7 +9,7 @@
 // background work (scheduled tasks, watchers) pauses until the window resets,
 // the day ends, or the owner resumes it. Chat always keeps working.
 
-import { getDb, getKv, setKv } from './store.js';
+import { getDb, getKv, getKvJson, setKv } from './store.js';
 import type { CakeSettings } from './types.js';
 import type { Provider } from './provider.js';
 
@@ -63,6 +63,9 @@ export function recordRun(opts: {
   outputTokens: number;
 }): number {
   ensureTable();
+  // A run that failed before the model answered reports zeros: no cost, and
+  // no new baseline (the next run would count the whole session again).
+  if (opts.totalCostUsd <= 0 && opts.inputTokens <= 0 && opts.outputTokens <= 0) return 0;
   const key = `usage:session:${opts.sessionId}`;
   let prev: SessionTotals = { cost: 0, input: 0, output: 0 };
   try { prev = { ...prev, ...JSON.parse(getKv(key) ?? '{}') }; } catch { /* first run */ }
@@ -96,7 +99,7 @@ export function spendSince(sinceMs: number): { cost: number; runs: number; input
   return row;
 }
 
-export function topLabelsSince(sinceMs: number, limit = 3): Array<{ label: string; cost: number; runs: number }> {
+function topLabelsSince(sinceMs: number, limit = 3): Array<{ label: string; cost: number; runs: number }> {
   ensureTable();
   return getDb().prepare(
     `SELECT COALESCE(NULLIF(label,''), lane) AS label, SUM(cost_usd) AS cost, COUNT(*) AS runs
@@ -105,7 +108,7 @@ export function topLabelsSince(sinceMs: number, limit = 3): Array<{ label: strin
 }
 
 // Claude Code has reported utilization both as a fraction and as a percent.
-export function toPercent(utilization: number | undefined): number | undefined {
+function toPercent(utilization: number | undefined): number | undefined {
   if (utilization === undefined || !Number.isFinite(utilization)) return undefined;
   return utilization <= 1 ? Math.round(utilization * 100) : Math.round(utilization);
 }
@@ -154,13 +157,9 @@ export function checkBudget(settings: CakeSettings, now = new Date()): UsageAler
 export interface PauseState { reason: string; until?: number; since: number }
 
 export function getPause(now = Date.now()): PauseState | null {
-  const raw = getKv('background:pause');
-  if (!raw) return null;
-  try {
-    const p = JSON.parse(raw) as PauseState;
-    if (p.until && p.until <= now) { setKv('background:pause', ''); return null; }
-    return p;
-  } catch { return null; }
+  const p = getKvJson<PauseState>('background:pause');
+  if (p?.until && p.until <= now) { setKv('background:pause', ''); return null; }
+  return p;
 }
 
 export function setPause(reason: string, untilMs?: number, now = Date.now()): void {
@@ -198,15 +197,11 @@ export function usageReport(provider: Provider, settings: CakeSettings, now = ne
     lines.push('Plan: Claude subscription');
     let any = false;
     for (const type of Object.keys(WINDOW_LABEL)) {
-      const raw = getKv(`ratelimit:${type}`);
-      if (!raw) continue;
-      try {
-        const r = JSON.parse(raw) as RateLimitInfo & { percent?: number };
-        if (r.percent === undefined) continue;
-        any = true;
-        const reset = fmtReset(r.resetsAt);
-        lines.push(`${WINDOW_LABEL[type]}: ${r.percent}%${reset ? ` (resets ${reset})` : ''}`);
-      } catch { /* skip */ }
+      const r = getKvJson<RateLimitInfo & { percent?: number }>(`ratelimit:${type}`);
+      if (r?.percent === undefined) continue;
+      any = true;
+      const reset = fmtReset(r.resetsAt);
+      lines.push(`${WINDOW_LABEL[type]}: ${r.percent}%${reset ? ` (resets ${reset})` : ''}`);
     }
     if (!any) lines.push('Limits: no warning from Claude yet (you are well within your plan).');
     lines.push(`Today: ${today.runs} runs · ~$${today.cost.toFixed(2)} at API prices (not billed)`);

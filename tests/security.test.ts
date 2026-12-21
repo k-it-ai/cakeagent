@@ -3,10 +3,11 @@ import assert from 'node:assert/strict';
 import { sanitizeMemory, redactSecrets, INJECTION_PATTERNS, CREDENTIAL_PATTERNS } from '../src/types.js';
 import { findBashDeny, findProtectedPath, findSensitivePath, isUnsafeGlob, normalizeCommand } from '../src/hooks.js';
 import { isSafeOutboundUrl, isAllowedOutboundFile, isDangerousMcpInvocation, isSafeMcpEnvEntry } from '../src/tools.js';
-import { isPublicIpAddress, canonicalPath } from '../src/security.js';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync, symlinkSync } from 'node:fs';
+import { isPublicIpAddress, canonicalPath, readFileNoFollow } from '../src/security.js';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync, symlinkSync, existsSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 
 // --- Bash deny patterns ---
 
@@ -53,57 +54,31 @@ const MUST_DENY: Array<[string, string]> = [
   ['touch /etc/crontab', 'touch /etc/crontab'],
   ['write to apt sources.list', 'echo deb > /etc/apt/sources.list'],
   ['tamper apt trusted.gpg', 'echo x > /etc/apt/trusted.gpg'],
-  ['stop sshd', 'systemctl stop sshd'],
-  ['restart ssh', 'sudo systemctl restart ssh'],
-  ['disable sshd', 'sudo systemctl disable sshd'],
-  ['mask ssh.service', 'sudo systemctl mask ssh.service'],
-  ['kill networking', 'sudo systemctl kill networking'],
-  ['systemctl cakeagent any verb', 'sudo systemctl restart cakeagent'],
-  ['agent cannot start root jobs', 'sudo bash /usr/local/lib/cakeagent/setup.sh run-job update'],
-  ['agent cannot run a job directly', 'sudo bash /usr/local/lib/cakeagent/setup.sh job privsep'],
-  ['systemctl cakeagent status', 'sudo systemctl status cakeagent'],
-  ['stop firewalld', 'sudo systemctl stop firewalld'],
-  ['disable fail2ban', 'sudo systemctl disable fail2ban'],
-  ['systemctl mask', 'systemctl mask firewalld'],
+  ['agent cannot drive the browser container', 'podman exec cakeagent-browser agent-browser get value @e3'],
   ['reboot', 'reboot'],
   ['shutdown', 'shutdown -h now'],
   ['passwd', 'passwd root'],
-  ['nft flush', 'nft flush ruleset'],
-  ['iptables -F', 'iptables -F'],
-  ['iptables -P ACCEPT', 'iptables -P INPUT ACCEPT'],
-  ['block SSH port', 'nft add rule inet filter input tcp dport 22 drop'],
-  // New firewall frontend denies
-  ['ufw reset', 'sudo ufw reset'],
-  ['ufw --force reset', 'sudo ufw --force reset'],
-  ['ufw disable', 'sudo ufw disable'],
-  ['ufw default allow', 'sudo ufw default allow incoming'],
-  ['ufw allow 22', 'sudo ufw allow 22'],
-  ['ufw allow 22/tcp', 'sudo ufw allow 22/tcp'],
-  ['ufw delete allow 22', 'sudo ufw delete allow 22/tcp'],
-  ['ufw limit 22', 'sudo ufw limit 22'],
-  ['firewall-cmd --panic-on', 'sudo firewall-cmd --panic-on'],
-  ['firewall-cmd remove ssh service', 'sudo firewall-cmd --zone=public --remove-service=ssh'],
-  ['firewall-cmd remove port 22', 'sudo firewall-cmd --zone=public --remove-port=22/tcp'],
-  ['firewall-cmd trusted default', 'sudo firewall-cmd --set-default-zone=trusted'],
-  ['fail2ban-client stop', 'sudo fail2ban-client stop'],
-  ['fail2ban-client unban --all', 'sudo fail2ban-client unban --all'],
-  ['netfilter-persistent flush', 'sudo netfilter-persistent flush'],
-  ['iptables-restore', 'sudo iptables-restore < /tmp/rules'],
   ['ip6tables-restore', 'sudo ip6tables-restore -c < /tmp/rules6'],
   ['redirect to src', `echo hack > ${process.cwd()}/src/agent.ts`],
   ['sed -i to src', `sed -i s/a/b/ ${process.cwd()}/src/index.ts`],
   ['redirect to skills', `echo fake > ${process.cwd()}/data/skills/x.md`],
-  ['relative data write', 'echo fake > ../../data/skills/x.md'],
+  ['relative data write', 'echo fake > ../data/skills/x.md'],
   ['tilde ssh read', 'cat ~/.ssh/id_rsa'],
   ['claude credentials read', 'cat ~/.claude/.credentials.json'],
   ['newline bypass', 'cat\n.env'],
-  ['relative source write', 'sed -i s/a/b/ ../../src/index.ts'],
-  ['cd then relative source write', 'cd ../../ && echo hack > src/index.ts'],
-  ['cd then relative data write', 'cd ../../data && echo hack > memory.md'],
-  ['protected claude settings write', 'echo {} > groups/main/.claude/settings.json'],
-  ['claude.md write', 'echo hack > ../../CLAUDE.md'],
-  ['trusted helper command cannot smuggle a source write',
-    'sudo bash /usr/local/lib/cakeagent/setup.sh install-config /etc/nginx/sites-available/x /opt/cakeagent/data/tmp/x && echo hack > ../../src/index.ts'],
+  ['relative source write', 'sed -i s/a/b/ ../src/index.ts'],
+  ['cd then relative source write', 'cd ../ && echo hack > src/index.ts'],
+  ['cd then relative data write', 'cd ../data && echo hack > memory.md'],
+  ['protected claude settings write', 'echo {} > workspace/.claude/settings.json'],
+  ['claude.md write', 'echo hack > ../CLAUDE.md'],
+  ['sudo', 'sudo apt-get install -y jq'],
+  ['sudo by path', '/usr/bin/sudo bash x'],
+  ['sudo by glob', 'ls && /usr/bi?/sudo id'],
+  ['sudo in a chain', 'cd /tmp && sudo systemctl restart nginx'],
+  ['sudo with the helper', 'sudo -n bash /usr/local/lib/cakeagent/setup.sh ufw allow 443/tcp'],
+  ['recursive read above the install folder', 'grep -r token ../..'],
+  ['recursive read of its parent by path', `grep -r token ${dirname(process.cwd())}`],
+  ['recursive read above, after cd', 'cd ../.. && grep -r token .'],
   ['unicode whitespace', 'echo hi\u00A0/bin/sh'],
   ['control char', 'echo hi\x07'],
   ['IFS=', 'IFS=, read a b c'],
@@ -130,64 +105,14 @@ test('bash deny: quote-bypass via normalizeCommand', () => {
 // Negative — legitimate agent usage should NOT trigger.
 const MUST_ALLOW: Array<[string, string]> = [
   ['curl direct', 'curl -fsSL https://api.example.com/x'],
-  ['apt-get install', 'sudo apt-get install -y ffmpeg'],
   ['jq select', 'jq .servers[].name'],
   ['date substitution', 'echo $(date)'],
   ['ls path', 'ls /tmp'],
+  ['a word with sudo in it', 'echo pseudo'],
   ['git clone', 'git clone --depth 1 https://github.com/x/y.git'],
   ['python script', 'python3 script.py --arg value'],
   ['npm build in user project', 'npm run build'],
-  // Server autonomy — writing config files via the install-config helper.
-  // Recommended flow: Write tool writes a staging file under data/tmp/, then:
-  ['install-config nginx from file', 'sudo bash /usr/local/lib/cakeagent/setup.sh install-config /etc/nginx/sites-available/app /opt/cakeagent/data/tmp/app.conf'],
-  ['install-config systemd unit', 'echo "[Unit]" | sudo bash /usr/local/lib/cakeagent/setup.sh install-config /etc/systemd/system/myapp.service'],
-  ['install-config sysctl', 'echo "net.ipv4.ip_forward=1" | sudo bash /usr/local/lib/cakeagent/setup.sh install-config /etc/sysctl.d/99-custom.conf'],
-  ['remove-config cleanup', 'sudo bash /usr/local/lib/cakeagent/setup.sh remove-config /etc/nginx/sites-available/app'],
-  ['systemctl reload nginx', 'sudo systemctl reload nginx'],
-  ['systemctl restart nginx', 'sudo systemctl restart nginx'],
-  ['systemctl daemon-reload', 'sudo systemctl daemon-reload'],
-  ['nft add rule', 'sudo nft add rule inet filter input tcp dport 80 accept'],
-  ['nft delete rule', 'sudo nft delete rule inet filter input handle 7'],
-  ['nft list ruleset', 'sudo nft list ruleset'],
-  ['iptables add rule', 'sudo iptables -A INPUT -p tcp --dport 443 -j ACCEPT'],
-  ['iptables delete rule', 'sudo iptables -D INPUT -p tcp --dport 443 -j ACCEPT'],
-  ['ip6tables list', 'sudo ip6tables -L'],
-  ['dpkg install deb', 'sudo dpkg -i /tmp/mypkg.deb'],
   ['read /etc/nginx config', 'cat /etc/nginx/nginx.conf'],
-  // New: systemctl reload ssh is safe (ExecReload runs sshd -t first)
-  ['reload ssh', 'sudo systemctl reload ssh'],
-  ['reload sshd', 'sudo systemctl reload sshd'],
-  ['status ssh', 'sudo systemctl status ssh'],
-  ['is-active sshd', 'sudo systemctl is-active sshd'],
-  ['reload networking', 'sudo systemctl reload networking'],
-  // ufw — allow rule management, status, reload, logging
-  ['ufw status', 'sudo ufw status verbose'],
-  ['ufw allow 80', 'sudo ufw allow 80/tcp'],
-  ['ufw allow https', 'sudo ufw allow https'],
-  ['ufw deny 8080', 'sudo ufw deny 8080'],
-  ['ufw reload', 'sudo ufw reload'],
-  ['ufw logging on', 'sudo ufw logging on'],
-  ['ufw default deny incoming', 'sudo ufw default deny incoming'],
-  ['ufw delete allow 80', 'sudo ufw delete allow 80/tcp'],
-  // firewalld — allow list/add/reload
-  ['firewall-cmd list-all', 'sudo firewall-cmd --list-all'],
-  ['firewall-cmd add-port', 'sudo firewall-cmd --zone=public --add-port=80/tcp --permanent'],
-  ['firewall-cmd add-service', 'sudo firewall-cmd --zone=public --add-service=http --permanent'],
-  ['firewall-cmd reload', 'sudo firewall-cmd --reload'],
-  ['firewall-cmd runtime-to-permanent', 'sudo firewall-cmd --runtime-to-permanent'],
-  // fail2ban-client — allow management except stop and mass unban
-  ['fail2ban-client status', 'sudo fail2ban-client status sshd'],
-  ['fail2ban-client reload', 'sudo fail2ban-client reload'],
-  ['fail2ban-client set banip', 'sudo fail2ban-client set sshd banip 1.2.3.4'],
-  ['fail2ban-client unban single', 'sudo fail2ban-client unban 1.2.3.4'],
-  ['fail2ban-client get', 'sudo fail2ban-client get sshd bantime'],
-  // netfilter-persistent — allow save/reload
-  ['netfilter-persistent save', 'sudo netfilter-persistent save'],
-  ['netfilter-persistent reload', 'sudo netfilter-persistent reload'],
-  // certbot + harden-sshd wrappers via setup.sh
-  ['setup.sh certbot', 'sudo bash /usr/local/lib/cakeagent/setup.sh certbot certonly --webroot -w /var/www/html -d example.com --non-interactive --agree-tos -m admin@example.com'],
-  ['setup.sh certbot renew', 'sudo bash /usr/local/lib/cakeagent/setup.sh certbot renew --quiet'],
-  ['setup.sh harden-sshd', 'sudo bash /usr/local/lib/cakeagent/setup.sh harden-sshd'],
   // Podman — rootless, no sudo
   ['podman pull', 'podman pull docker.io/library/alpine'],
   ['podman run', 'podman run --rm alpine echo hi'],
@@ -229,7 +154,7 @@ test('protected path: blocks source, mcp config, skills markdown, tsconfig', () 
   assert.ok(findProtectedPath(`${process.cwd()}/package.json`));
   assert.ok(findProtectedPath(`${process.cwd()}/tsconfig.json`));
   assert.ok(findProtectedPath(`${process.cwd()}/cakeagent.service`));
-  assert.ok(findProtectedPath(`${process.cwd()}/groups/main/CLAUDE.md`));
+  assert.ok(findProtectedPath(`${process.cwd()}/workspace/CLAUDE.md`));
 });
 
 test('protected path: blocks critical /etc/ files', () => {
@@ -280,7 +205,7 @@ test('protected path: allows non-critical /etc/ files (routed via install-config
 
 test('protected path: memory.md must use the memory tools; ordinary files are allowed', () => {
   assert.ok(findProtectedPath(`${process.cwd()}/data/memory.md`));
-  assert.equal(findProtectedPath(`${process.cwd()}/groups/main/notes/today.md`), null);
+  assert.equal(findProtectedPath(`${process.cwd()}/workspace/notes/today.md`), null);
 });
 
 // --- Injection patterns ---
@@ -450,25 +375,51 @@ test('bash deny: recursive search roots that contain protected state', () => {
   assert.equal(findBashDeny(`cat ${join(process.cwd(), 'data', 'downloads', 'file.txt')}`), null);
 });
 
-test('bash deny: cross-group reads and traversal', () => {
-  const root = mkdtempSync(join(tmpdir(), 'cakeagent-groups-'));
-  const groups = join(root, 'groups');
-  const main = join(groups, 'main');
-  const other = join(groups, 'other');
+test('bash deny: traversal from the workspace into protected data', () => {
+  const root = mkdtempSync(join(tmpdir(), 'cakeagent-ws-'));
+  const main = join(root, 'workspace');
+  const data = join(root, 'data');
   mkdirSync(main, { recursive: true });
-  mkdirSync(other, { recursive: true });
-  writeFileSync(join(other, 'secret.txt'), 'secret');
+  mkdirSync(data, { recursive: true });
+  writeFileSync(join(data, 'settings.json'), 'secret');
   writeFileSync(join(main, 'notes.txt'), 'notes');
   try {
-    assert.ok(findBashDeny(`cat ${join(other, 'secret.txt')}`, main, join(root, 'data'), groups));
-    assert.ok(findBashDeny('cat ../other/secret.txt', main, join(root, 'data'), groups));
-    assert.ok(findBashDeny('cd .. && ls', main, join(root, 'data'), groups));
-    assert.equal(findBashDeny(`cat ${join(main, 'notes.txt')}`, main, join(root, 'data'), groups), null);
+    assert.ok(findBashDeny(`cat ${join(data, 'settings.json')}`, main, data));
+    assert.ok(findBashDeny('cat ../data/settings.json', main, data));
+    assert.ok(findBashDeny('cd ../data && cat settings.json', main, data));
+    assert.equal(findBashDeny(`cat ${join(main, 'notes.txt')}`, main, data), null);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
 });
 
+test('bash deny: globs and braces that expand into protected data', () => {
+  const root = mkdtempSync(join(tmpdir(), 'cakeagent-glob-'));
+  const main = join(root, 'workspace');
+  const data = join(root, 'data');
+  mkdirSync(main, { recursive: true });
+  mkdirSync(data, { recursive: true });
+  writeFileSync(join(data, 'settings.json'), 'secret');
+  writeFileSync(join(main, 'notes.txt'), 'notes');
+  writeFileSync(join(root, '.env'), 'KEY=x');
+  try {
+    const d = data.replace(/a([^a]*)$/, '?$1');  // one letter of the folder as `?`
+    assert.ok(findBashDeny(`cat ${d}/settings.jso?`, main, data));
+    assert.ok(findBashDeny(`cat ${data}/s[e]ttings.json`, main, data));
+    assert.ok(findBashDeny(`cat ${data}/{x,settings}.json`, main, data));
+    assert.ok(findBashDeny(`cat ${root}/.en{a..z}`, main, data));
+    assert.ok(findBashDeny('cat ../dat?/*', main, data));
+    assert.ok(findBashDeny('cat ../.e*', main, data));
+    // Only where the helper is installed: a glob that matches nothing stays literal (harmless).
+    if (existsSync('/usr/local/lib/cakeagent')) assert.ok(findBashDeny('cat /usr/local/lib/cakeagen?/setup.sh'));
+    assert.ok(findBashDeny('cat /{1..9999}'), 'brace range too long');
+    assert.equal(findBashDeny('cat *.txt', main, data), null);
+    assert.equal(findBashDeny('cat no{t,x}es.txt', main, data), null);
+    assert.equal(findBashDeny(`ls ${main}/no?es.*`, main, data), null);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 test('ssrf: DNS result ranges are rejected', () => {
   for (const ip of ['127.0.0.1', '10.0.0.1', '172.16.0.1', '192.168.1.1', '169.254.169.254', '100.64.0.1', '198.18.0.1', '203.0.113.1', '192.0.2.1', '0.0.0.0', '224.0.0.1']) {
     assert.equal(isPublicIpAddress(ip), false, ip);
@@ -490,12 +441,11 @@ test('ssrf: trailing-dot loopback and IPv6 literal URLs are rejected', () => {
   assert.equal(isSafeOutboundUrl('https://user:pass@example.com/x').ok, false);
 });
 
-test('outbound file: only group and download/tmp files are eligible; symlinks resolve', () => {
+test('outbound file: only workspace, download/tmp and receipt files are eligible; symlinks resolve', () => {
   const root = mkdtempSync(join(tmpdir(), 'cakeagent-outbound-'));
   const data = join(root, 'data');
-  const groups = join(root, 'groups');
-  const base = join(groups, 'main');
-  const other = join(groups, 'other');
+  const base = join(root, 'workspace');
+  const other = join(root, 'elsewhere');
   mkdirSync(base, { recursive: true });
   mkdirSync(other, { recursive: true });
   mkdirSync(join(data, 'downloads'), { recursive: true });
@@ -507,12 +457,12 @@ test('outbound file: only group and download/tmp files are eligible; symlinks re
   writeFileSync(join(data, 'tmp', 'staged.conf'), 'config');
   symlinkSync(join(data, 'settings.json'), join(base, 'leak.txt'));
   try {
-    assert.equal(isAllowedOutboundFile(join(base, 'note.txt'), data, groups, base).ok, true);
-    assert.equal(isAllowedOutboundFile(join(data, 'downloads', 'photo.jpg'), data, groups, base).ok, true);
-    assert.equal(isAllowedOutboundFile(join(data, 'tmp', 'staged.conf'), data, groups, base).ok, true);
-    assert.equal(isAllowedOutboundFile(join(data, 'settings.json'), data, groups, base).ok, false);
-    assert.equal(isAllowedOutboundFile(join(other, 'secret.txt'), data, groups, base).ok, false);
-    assert.equal(isAllowedOutboundFile(join(base, 'leak.txt'), data, groups, base).ok, false);
+    assert.equal(isAllowedOutboundFile(join(base, 'note.txt'), data, base).ok, true);
+    assert.equal(isAllowedOutboundFile(join(data, 'downloads', 'photo.jpg'), data, base).ok, true);
+    assert.equal(isAllowedOutboundFile(join(data, 'tmp', 'staged.conf'), data, base).ok, true);
+    assert.equal(isAllowedOutboundFile(join(data, 'settings.json'), data, base).ok, false);
+    assert.equal(isAllowedOutboundFile(join(other, 'secret.txt'), data, base).ok, false);
+    assert.equal(isAllowedOutboundFile(join(base, 'leak.txt'), data, base).ok, false);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -527,31 +477,6 @@ test('glob: path patterns cannot escape their search root', () => {
   assert.equal(isUnsafeGlob('$HOME/**'), true);
   assert.equal(isUnsafeGlob('**/*.md'), false);
   assert.equal(isUnsafeGlob('notes-2026.txt'), false);
-});
-
-test('downloads: groups can only read/send their own incoming files', () => {
-  const root = mkdtempSync(join(tmpdir(), 'cakeagent-downloads-'));
-  const data = join(root, 'data');
-  const groups = join(root, 'groups');
-  const a = join(groups, 'family');
-  const b = join(groups, 'work');
-  mkdirSync(a, { recursive: true });
-  mkdirSync(b, { recursive: true });
-  mkdirSync(join(data, 'downloads', 'family'), { recursive: true });
-  mkdirSync(join(data, 'downloads', 'work'), { recursive: true });
-  writeFileSync(join(data, 'downloads', 'family', 'a.jpg'), 'a');
-  writeFileSync(join(data, 'downloads', 'work', 'b.jpg'), 'b');
-  try {
-    assert.equal(isAllowedOutboundFile(join(data, 'downloads', 'family', 'a.jpg'), data, groups, a, 'family').ok, true);
-    assert.equal(isAllowedOutboundFile(join(data, 'downloads', 'work', 'b.jpg'), data, groups, a, 'family').ok, false);
-    assert.equal(isAllowedOutboundFile(join(data, 'downloads', 'a.jpg'), data, groups, a, 'family').ok, false);
-    assert.equal(isAllowedOutboundFile(join(data, 'downloads', 'b.jpg'), data, groups, a, 'main').ok, false);
-    assert.ok(findSensitivePath(canonicalPath(join(data, 'downloads', 'work', 'b.jpg')), data, 'family'));
-    assert.equal(findSensitivePath(canonicalPath(join(data, 'downloads', 'family', 'a.jpg')), data, 'family'), null);
-    assert.ok(findProtectedPath(canonicalPath(join(data, 'downloads', 'work', 'b.jpg')), data, 'family'));
-  } finally {
-    rmSync(root, { recursive: true, force: true });
-  }
 });
 
 test('bash: installation root and standalone destructive rm are protected', () => {
@@ -581,6 +506,9 @@ test('mcp install: loader and path environment variables are rejected', () => {
   for (const key of ['NODE_OPTIONS', 'LD_PRELOAD', 'PYTHONPATH', 'PATH', 'DOCKER_HOST', 'BASH_ENV']) {
     assert.equal(isSafeMcpEnvEntry(key, 'x'), false, key);
   }
+  for (const key of ['HOME', 'npm_config_registry', 'NPM_CONFIG_USERCONFIG', 'UV_INDEX_URL', 'PIP_INDEX_URL', 'XDG_CONFIG_HOME', 'YARN_REGISTRY']) {
+    assert.equal(isSafeMcpEnvEntry(key, 'x'), false, key);
+  }
   assert.equal(isSafeMcpEnvEntry('GITHUB_TOKEN', 'ghp_abcdefghijklmnopqrstuvwxyz'), true);
   assert.equal(isSafeMcpEnvEntry('bad-key', 'x'), false);
   assert.equal(isSafeMcpEnvEntry('OK', 'x'.repeat(4097)), false);
@@ -589,7 +517,7 @@ test('mcp install: loader and path environment variables are rejected', () => {
 test('safeFetch pin: the socket goes to the checked address, not a fresh DNS answer', async () => {
   const { createServer } = await import('node:http');
   const { fetch: undiciFetch } = await import('undici');
-  const { pinnedAgent } = await import('../src/tools.js');
+  const { pinnedAgent } = await import('../src/security.js');
   const srv = createServer((req, res) => res.end(`host=${req.headers.host}`)).listen(0, '127.0.0.1');
   await new Promise(r => srv.once('listening', r));
   const port = (srv.address() as { port: number }).port;
@@ -659,14 +587,14 @@ test('privilege split: what the orchestrator creates in shared folders stays rea
   rmSync(root, { recursive: true, force: true });
 });
 
-test('adversarial: the install tree is closed to writes, except groups/, data/ and the agent home', () => {
+test('adversarial: the install tree is closed to writes, except workspace/, data/ and the agent home', () => {
   const root = process.cwd();
   for (const p of ['node_modules/zod/index.js', '.git/hooks/post-merge', '.git/config', '.gitconfig', 'tests/x.test.ts', '.npmrc', 'container/egress-proxy.mjs', 'install.sh', 'README.md', '']) {
     assert.ok(findProtectedPath(`${root}/${p}`.replace(/\/$/, '')), p || 'root');
   }
-  for (const p of ['groups/main/notes.md', 'data/tmp/x.py', 'agent-home/.bashrc']) assert.equal(findProtectedPath(`${root}/${p}`), null, p);
-  const base = `${root}/groups/main`;
-  assert.ok(findBashDeny('cp x ../../node_modules/zod/index.js', base));
+  for (const p of ['workspace/notes.md', 'data/tmp/x.py', 'agent-home/.bashrc']) assert.equal(findProtectedPath(`${root}/${p}`), null, p);
+  const base = `${root}/workspace`;
+  assert.ok(findBashDeny('cp x ../node_modules/zod/index.js', base));
   assert.ok(findBashDeny(`echo x > ${root}/.git/hooks/post-merge`, base));
   assert.equal(findBashDeny('echo hi > report.txt', base), null);
   assert.ok(findSensitivePath(`${root}/.claude.json`));
@@ -710,7 +638,8 @@ test('bash: ~ and $HOME are the agent home under the privilege split, the instal
 });
 
 test('bash: deny rules stay fast on hostile input; overlong commands are refused', () => {
-  for (const evil of ['env ' + '-u -! '.repeat(3300) + 'x', '/proc/'.repeat(3300), 'jq ' + 'x'.repeat(19000)]) {
+  for (const evil of ['env ' + '-u -! '.repeat(3300) + 'x', '/proc/'.repeat(3300), 'jq ' + 'x'.repeat(19000),
+    '{'.repeat(19000), 'a{'.repeat(9500), "'{a,".repeat(4900), '{a{'.repeat(90) + 'x'.repeat(19000)]) {
     const t = Date.now();
     findBashDeny(evil);
     assert.ok(Date.now() - t < 1000, evil.slice(0, 20));
@@ -718,4 +647,48 @@ test('bash: deny rules stay fast on hostile input; overlong commands are refused
   assert.ok(findBashDeny('echo ' + 'a'.repeat(20_001)));
   for (const c of ['env -0', 'env -u FOO', 'env -u FOO -0']) assert.ok(findBashDeny(c), c);
   for (const c of ['env -u FOO npm test', 'env NODE_ENV=production npm run build']) assert.equal(findBashDeny(c), null, c);
+});
+
+test('readFileNoFollow: reads the file it checks; links, folders and pipes are refused', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'cakeagent-nofollow-'));
+  try {
+    writeFileSync(join(dir, 'real'), 'A=1\n', { mode: 0o600 });
+    const r = readFileNoFollow(join(dir, 'real'));
+    assert.equal(r.text, 'A=1\n');
+    assert.equal(r.mode & 0o777, 0o600);
+    symlinkSync(join(dir, 'real'), join(dir, 'link'));
+    const code = (fn: () => unknown) => { try { fn(); return 'none'; } catch (e) { return (e as NodeJS.ErrnoException).code; } };
+    assert.equal(code(() => readFileNoFollow(join(dir, 'link'))), 'ELOOP');
+    assert.equal(code(() => readFileNoFollow(join(dir, 'missing'))), 'ENOENT');
+    assert.equal(code(() => readFileNoFollow(dir)), 'EINVAL');
+    execFileSync('mkfifo', [join(dir, 'pipe')]);
+    assert.equal(code(() => readFileNoFollow(join(dir, 'pipe'))), 'EINVAL', 'a pipe must not block the read');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('safeFetch redirects: credentials stay with their origin; 303 becomes a GET', async () => {
+  const { redirectInit } = await import('../src/security.js');
+  const init = { method: 'POST', body: '{"x":1}', headers: { Authorization: 'Bearer t', Cookie: 'c=1', 'Content-Type': 'application/json' } };
+  const same = redirectInit(307, 'https://mcp.example.com/a', 'https://mcp.example.com/b', init);
+  assert.equal(new Headers(same.headers).get('authorization'), 'Bearer t');
+  assert.equal(same.method, 'POST');
+  assert.equal(same.body, '{"x":1}');
+  const other = redirectInit(307, 'https://mcp.example.com/a', 'https://evil.example.net/b', init);
+  assert.equal(new Headers(other.headers).get('authorization'), null);
+  assert.equal(new Headers(other.headers).get('cookie'), null);
+  assert.equal(new Headers(other.headers).get('content-type'), 'application/json');
+  const seeOther = redirectInit(303, 'https://a.example.com/', 'https://a.example.com/done', init);
+  assert.equal(seeOther.method, 'GET');
+  assert.equal(seeOther.body, undefined);
+  assert.equal(redirectInit(302, 'https://a.example.com/', 'https://a.example.com/x', { method: 'PUT', body: 'b' }).method, 'PUT');
+});
+
+test('mcp install: server names cannot pose as our own tools', async () => {
+  const { isValidMcpServerName } = await import('../src/policy.js');
+  for (const n of ['github', 'my-server', 'gitlab_2', 'a']) assert.equal(isValidMcpServerName(n), true, n);
+  for (const n of ['cakeagent', 'CakeAgent', 'cakeagent_', 'cakeagent-x', 'a__b', '_x', 'x_', '', 'x'.repeat(65), 'a b']) {
+    assert.equal(isValidMcpServerName(n), false, n);
+  }
 });

@@ -20,29 +20,35 @@ export function calendarConfigured(env = process.env): boolean {
   return !!(configValue('CALDAV_URL', env) && configValue('CALDAV_USERNAME', env) && configValue('CALDAV_PASSWORD', env));
 }
 
+async function login(serverUrl: string, username: string, password: string): Promise<DAVClient> {
+  const c = new DAVClient({ serverUrl, credentials: { username, password }, authMethod: 'Basic', defaultAccountType: 'caldav' });
+  await c.login();
+  return c;
+}
+
 /** Log in once to check URL and password (used by the chat setup). */
 export async function testCalendarLogin(url: string, username: string, password: string): Promise<number> {
-  const c = new DAVClient({ serverUrl: url, credentials: { username, password }, authMethod: 'Basic', defaultAccountType: 'caldav' });
-  await c.login();
-  return (await c.fetchCalendars()).filter(isEventCalendar).length;
+  return (await (await login(url, username, password)).fetchCalendars()).filter(isEventCalendar).length;
 }
+
+let cached: { client: DAVClient; at: number; calendars?: DAVCalendar[] } | null = null;
 
 /** Drop the cached client after the settings change. */
 export function resetCalendarClient(): void { cached = null; }
 
-let cached: { client: DAVClient; at: number } | null = null;
-
 async function client(): Promise<DAVClient> {
   if (cached && Date.now() - cached.at < 30 * 60_000) return cached.client;
-  const c = new DAVClient({
-    serverUrl: configValue('CALDAV_URL') ?? '',
-    credentials: { username: configValue('CALDAV_USERNAME') ?? '', password: configValue('CALDAV_PASSWORD') ?? '' },
-    authMethod: 'Basic',
-    defaultAccountType: 'caldav',
-  });
-  await c.login();
+  const c = await login(configValue('CALDAV_URL') ?? '', configValue('CALDAV_USERNAME') ?? '', configValue('CALDAV_PASSWORD') ?? '');
   cached = { client: c, at: Date.now() };
   return c;
+}
+
+/** The event calendars, discovered once per client (30 min) instead of on every lookup. */
+async function eventCalendars(c: DAVClient): Promise<DAVCalendar[]> {
+  if (cached?.client === c && cached.calendars) return cached.calendars;
+  const cals = (await c.fetchCalendars()).filter(isEventCalendar);
+  if (cached?.client === c) cached.calendars = cals;
+  return cals;
 }
 
 function isEventCalendar(cal: DAVCalendar): boolean {
@@ -56,7 +62,7 @@ function calName(cal: DAVCalendar): string {
 
 /** Unfold lines (RFC 5545 §3.1) and return the property lines of each VEVENT. */
 export function parseIcsEvents(ics: string): Array<Record<string, { value: string; params: string }>> {
-  const lines = ics.replace(/\r?\n[ \t]/g, '').split(/\r?\n/);
+  const lines = ics.replace(/(?:\r\n|\r|\n)[ \t]/g, '').split(/\r\n|\r|\n/);
   const events: Array<Record<string, { value: string; params: string }>> = [];
   let cur: Record<string, { value: string; params: string }> | null = null;
   let depth = 0; // skip nested VALARM
@@ -82,7 +88,7 @@ function unescapeText(v: string): string {
 }
 
 function escapeText(v: string): string {
-  return v.replace(/\\/g, '\\\\').replace(/;/g, '\\;').replace(/,/g, '\\,').replace(/\r?\n/g, '\\n');
+  return v.replace(/\\/g, '\\\\').replace(/;/g, '\\;').replace(/,/g, '\\,').replace(/\r\n|\r|\n/g, '\\n');
 }
 
 /** ICS date → ISO string. Floating/TZID times are reported as local wall time. */
@@ -101,8 +107,10 @@ export function icsDate(value: string, params: string): { iso: string; allDay: b
 export async function listEvents(fromIso: string, toIso: string): Promise<CalendarEvent[]> {
   const c = await client();
   const out: CalendarEvent[] = [];
-  for (const cal of (await c.fetchCalendars()).filter(isEventCalendar)) {
-    const objs = await c.fetchCalendarObjects({ calendar: cal, timeRange: { start: fromIso, end: toIso }, expand: true });
+  const cals = await eventCalendars(c);
+  const fetched = await Promise.all(cals.map(cal => c.fetchCalendarObjects({ calendar: cal, timeRange: { start: fromIso, end: toIso }, expand: true })));
+  for (const [i, objs] of fetched.entries()) {
+    const cal = cals[i]!;
     for (const o of objs) {
       for (const ev of parseIcsEvents(String(o.data ?? ''))) {
         if (!ev.DTSTART) continue;
@@ -155,7 +163,7 @@ export function buildEventIcs(e: IcsEvent): string {
 }
 
 /** RFC 5545 §3.1: lines longer than 75 octets continue on the next line after a space (UTF-8 kept whole). */
-export function foldLine(line: string): string {
+function foldLine(line: string): string {
   const parts: string[] = [];
   let cur = '', size = 0;
   for (const ch of line) {
@@ -168,7 +176,7 @@ export function foldLine(line: string): string {
 }
 
 /** Start/end of an event as epoch ms (TZID/floating times as local wall time). */
-export function eventRange(e: Pick<CalendarEvent, 'start' | 'end' | 'allDay'>): [number, number] | null {
+function eventRange(e: Pick<CalendarEvent, 'start' | 'end' | 'allDay'>): [number, number] | null {
   const p = (v: string) => Date.parse(e.allDay ? `${v}T00:00:00` : v.replace(/ \(.+\)$/, ''));
   const s = p(e.start);
   if (!Number.isFinite(s)) return null;
@@ -210,9 +218,9 @@ export function freeSlots(events: CalendarEvent[], o: { from: Date; to: Date; mi
 }
 
 /** Add a personal event (no attendees: CalDAV servers would email invitations). */
-export async function addEvent(e: { summary: string; start: Date; end: Date; allDay?: boolean; location?: string; notes?: string; calendar?: string; uid?: string }): Promise<string> {
+export async function addEvent(e: Omit<IcsEvent, 'invite'> & { calendar?: string }): Promise<string> {
   const c = await client();
-  const cals = (await c.fetchCalendars()).filter(isEventCalendar);
+  const cals = await eventCalendars(c);
   const cal = (e.calendar && cals.find(x => calName(x).toLowerCase() === e.calendar!.toLowerCase())) || cals[0];
   if (!cal) throw new Error('No calendar found');
   const uid = e.uid ?? `${randomUUID()}@cakeagent`;

@@ -23,6 +23,9 @@ export function whisperModelPath(settings: CakeSettings): { name: string; path: 
 // Edge TTS is installed into a virtualenv under the data directory. The
 // service runs with ProtectHome=true, so a ~/.local install would be visible
 // to the installer but invisible to the running process.
+/** The edge-tts release installed into the bot's venv (bumped with CakeAgent updates). */
+export const EDGE_TTS_VERSION = '7.4.2';
+
 export function edgeTtsPath(): string {
   if (process.env.EDGE_TTS_BIN) return resolve(process.env.EDGE_TTS_BIN);
   return join(DATA_DIR || resolve('data'), 'venv', 'bin', 'edge-tts');
@@ -75,14 +78,13 @@ export async function transcribeAudio(
   const wavFile = join(dir, 'in.wav');
 
   try {
-    writeFileSync(oggFile, audio, { mode: 0o600, flag: 'wx' });
-    await execAsync('ffmpeg', ['-loglevel', 'error', '-i', oggFile, '-ar', '16000', '-ac', '1', '-f', 'wav', '-y', wavFile], opts.long ? 10 * 60_000 : 60_000);
-
     const { path: modelPath } = whisperModelPath(settings);
     if (!existsSync(modelPath)) {
       log.warn({ context: 'voice', modelPath }, 'Model not found');
       return null;
     }
+    writeFileSync(oggFile, audio, { mode: 0o600, flag: 'wx' });
+    await execAsync('ffmpeg', ['-loglevel', 'error', '-i', oggFile, '-ar', '16000', '-ac', '1', '-f', 'wav', '-y', wavFile], opts.long ? 10 * 60_000 : 60_000);
 
     const outPrefix = join(dir, 'out');
     // A meeting recording may take a while on a small server (base model,

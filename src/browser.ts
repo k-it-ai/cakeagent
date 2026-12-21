@@ -3,26 +3,27 @@
 // Why a container: pages run arbitrary JavaScript and can push downloads.
 // The browser runs rootless, read-only, without capabilities, volumes or host
 // loopback, and an egress filter in the container keeps it off the home
-// network (container/egress-proxy.mjs); files it downloads never leave its tmpfs. Only screenshots are
-// copied out, after checking they are PNGs. The container stops after 10
-// idle minutes, taking cookies and downloads with it.
+// network (container/egress-proxy.mjs). Files it downloads never leave its
+// tmpfs; only screenshots are copied out, after checking they are PNGs. The
+// container stops after 10 idle minutes, taking cookies and downloads with it.
 //
 // Everything read from pages is untrusted and taints the run (see policy.ts).
 // Typing card numbers is refused; anything that submits a booking, order or
 // message must first be approved by the owner (ask_owner tool).
 
+import { networkInterfaces } from 'node:os';
 import { tool } from '@anthropic-ai/claude-agent-sdk';
-import { untrustedBlock } from './security.js';
 import type { SdkMcpToolDefinition } from '@anthropic-ai/claude-agent-sdk';
 import * as z from 'zod';
 import { execFile } from 'node:child_process';
 import { closeSync, constants, fstatSync, mkdirSync, openSync, readSync, rmSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
-import { ensureSharedDir, isSafeOutboundUrl, sharedMode, writeNewFile } from './security.js';
+import { ensureSharedDir, isSafeOutboundUrl, oneLine, sharedMode, untrustedBlock, writeNewFile } from './security.js';
 import { getKv, logAudit, setKv } from './store.js';
 import { requestApproval } from './approvals.js';
 import type { RunState } from './types.js';
 import { SECRET_NAME_RE, allSecretValues, requestAnswer, resolveSecretRef, scrubSecrets, setSecret, urlMatchesSite } from './secrets.js';
+import { toolText as text } from './types.js';
 
 export const CONTAINER = 'cakeagent-browser';
 export const IMAGE = 'localhost/cakeagent-browser:latest';
@@ -41,7 +42,7 @@ function podman(args: string[], timeoutMs = 60_000): Promise<string> {
 }
 
 /** Image version this code needs (LABEL cakeagent.browser.version). */
-export const IMAGE_VERSION = 2;
+export const IMAGE_VERSION = 3;
 let outdated = false;
 
 export async function browserAvailable(): Promise<boolean> {
@@ -64,9 +65,17 @@ export const CHROME_ARGS = [
   '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
 ].join(',');
 
+/** The server's own addresses (all interfaces, loopback aside), for the egress filter. */
+function hostAddresses(): string[] {
+  return Object.values(networkInterfaces()).flat()
+    .filter((i): i is NonNullable<typeof i> => !!i && !i.internal)
+    .map(i => i.address.replace(/%.*$/, ''));
+}
+
 export function runArgs(): string[] {
   return [
     'run', '-d', '--rm', '--name', CONTAINER,
+    '-e', `EGRESS_BLOCK=${hostAddresses().join(',')}`,
     '--read-only', '--tmpfs', '/tmp:rw,size=512m', '--tmpfs', '/home/browser:rw,size=512m,mode=0700,U',
     '--cap-drop=ALL', '--security-opt=no-new-privileges', '--userns=keep-id:uid=1001,gid=1001',
     '--pids-limit=512', '--memory=1536m', '--shm-size=256m',
@@ -82,7 +91,9 @@ const REFRESH_MS = 7 * 24 * 3600_000;
 let rebuilding = false;
 
 /** Whether a rebuild is due now: outdated image, or a week old in the night hours. */
-export function refreshDue(now: Date, builtAt: number | null, isOutdated: boolean): boolean {
+export function refreshDue(now: Date, builtAt: number | null, isOutdated: boolean, retryAfter: number | null = null): boolean {
+  // After a failed build, wait (once a day) instead of rebuilding every heartbeat.
+  if (retryAfter !== null && now.getTime() < retryAfter) return false;
   if (isOutdated) return true;
   if (builtAt !== null && now.getTime() - builtAt < REFRESH_MS) return false;
   const h = now.getHours();
@@ -98,7 +109,7 @@ export async function maybeRefreshBrowser(rootDir: string, now = new Date()): Pr
   await browserAvailable();
   if (!available && !outdated) return null;           // not set up
   const builtAt = Number(getKv('browser:built_at')) || null;
-  if (!refreshDue(now, builtAt, outdated)) return null;
+  if (!refreshDue(now, builtAt, outdated, Number(getKv('browser:retry_after')) || null)) return null;
   try { await podman(['container', 'exists', CONTAINER], 10_000); return null; } catch { /* idle: go on */ }
   rebuilding = true;
   const wasOutdated = outdated;
@@ -110,8 +121,8 @@ export async function maybeRefreshBrowser(rootDir: string, now = new Date()): Pr
     logAudit('browser_rebuild', wasOutdated ? 'outdated image' : 'weekly');
     return wasOutdated && await browserAvailable() ? 'The browser got its security update and is ready again.' : null;
   } catch (err) {
-    // Retry tomorrow, not every 5 minutes.
-    setKv('browser:built_at', String(now.getTime() - REFRESH_MS + 24 * 3600_000));
+    // Retry tomorrow, not every 5 minutes (an outdated image too).
+    setKv('browser:retry_after', String(now.getTime() + 24 * 3600_000));
     logAudit('browser_rebuild_failed', (err as Error).message.slice(0, 300));
     return null;
   } finally {
@@ -130,14 +141,23 @@ async function ensureContainer(): Promise<void> {
 }
 
 export async function stopBrowser(): Promise<void> {
+  secretPages.clear();
   if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; }
   await podman(['rm', '-f', '-t', '2', CONTAINER], 30_000).catch(() => {});
+}
+
+// Pages where a stored password or the owner's code was typed. A picture is
+// not scrubbed, and "show password" makes it readable.
+const secretPages = new Set<string>();
+function pageOf(url: string): string {
+  try { const u = new URL(url); return u.origin + u.pathname; } catch { return ''; }
 }
 
 async function ab(args: string[], timeoutMs = 60_000): Promise<string> {
   await ensureContainer();
   // Chromium's own sandbox needs privileges the container does not have; the
-  // container is the sandbox.
+  // container is the sandbox. Callers put free text after '--': agent-browser
+  // reads global flags (--proxy, --executable-path, …) anywhere on the line.
   return podman(['exec', CONTAINER, 'agent-browser', '--args', CHROME_ARGS, ...args], timeoutMs);
 }
 
@@ -219,9 +239,9 @@ async function screenshot(dataDir: string): Promise<string> {
   }
 }
 
+let browserOwner: string | null = null;
+
 export function browserTools(state: RunState, dataDir: string, ownerChatId = ''): Array<SdkMcpToolDefinition<any>> { // eslint-disable-line @typescript-eslint/no-explicit-any
-  const text = (t: string) => ({ content: [{ type: 'text' as const, text: t }] });
-  const mainOnly = () => state.currentGroupFolder === 'main' ? null : text('The browser is only available in the main chat.');
   // Stored passwords and keys never reach the model, even if a page shows
   // them back (an API-key page, an echoed form value, an error message).
   const run = async (args: string[], wrap = true) => {
@@ -251,13 +271,25 @@ export function browserTools(state: RunState, dataDir: string, ownerChatId = '')
         text: z.string().max(500).optional().describe('fill/type: text; fill_secret: "login:<site>" or "login-user:<site>"; capture_secret: name to store under; handoff: what the owner should send or do; select: option; press: key name; scroll: up|down'),
       },
       async (a) => {
-        const deny = mainOnly(); if (deny) return deny;
         if (!(await browserAvailable())) {
           if (outdated) {
             maybeRefreshBrowser(process.cwd()).catch(() => {});
             return text('The browser is getting a security update right now (a few minutes). Tell the owner and try again later.');
           }
           return text('The browser is not set up yet. Offer to set it up: server_job "browser" (the owner confirms; takes a few minutes).');
+        }
+        // The chat and each background task get their own browser: a task
+        // never acts inside a page or sign-in the chat left open (or the
+        // other way round). Chat runs share one, so browsing goes on across messages.
+        const owner = state.scheduleId !== undefined ? `task:${state.scheduleId}` : state.allowedTools ? 'constrained' : 'chat';
+        // Scheduled and constrained runs work unattended: nothing that waits
+        // for the owner's next message or types their stored passwords.
+        if (owner !== 'chat' && ['handoff', 'fill_secret', 'capture_secret'].includes(a.action)) {
+          return text('Not in a background task: the owner is not watching. Say in your result what they need to do, and they can continue in the chat.');
+        }
+        if (browserOwner !== owner) {
+          if (browserOwner) await stopBrowser().catch(() => {});
+          browserOwner = owner;
         }
         const ref = a.ref ? (a.ref.startsWith('@') ? a.ref : `@${a.ref}`) : '';
         switch (a.action) {
@@ -279,7 +311,7 @@ export function browserTools(state: RunState, dataDir: string, ownerChatId = '')
           case 'fill': case 'type':
             if (!ref || a.text === undefined) return text(`${a.action} needs ref and text.`);
             if (looksLikeCard(a.text)) { logAudit('browse_card_refused', ''); return text('Refused: that looks like a payment card number. Payments are not automated.'); }
-            return run([a.action, ref, a.text], false);
+            return run([a.action, ref, '--', a.text], false);
           case 'fill_secret': {
             if (!ref || !a.text) return text('fill_secret needs ref and text ("login:<site>").');
             const secret = resolveSecretRef(a.text);
@@ -291,8 +323,15 @@ export function browserTools(state: RunState, dataDir: string, ownerChatId = '')
               logAudit('secret_fill_refused', `${secret.site} on ${here.slice(0, 200)}`);
               return text(`Refused: this page is not on ${secret.site} over https.`);
             }
+            // A password goes only into a password field: typed into a search
+            // box it would come back in the page address.
+            if (!a.text.startsWith('login-user:')) {
+              const type = (await ab(['get', 'attr', ref, 'type']).catch(() => '')).trim().toLowerCase();
+              if (type !== 'password') return text('Refused: that element is not a password field. Snapshot again and pick the password input.');
+            }
             logAudit('secret_filled', secret.site);
-            try { await ab(['fill', ref, secret.value]); } catch (err) {
+            secretPages.add(pageOf(here));
+            try { await ab(['fill', ref, '--', secret.value]); } catch (err) {
               return text(`Browser error: ${scrubSecrets((err as Error).message, [secret.value])}`);
             }
             return text('Filled.');
@@ -316,12 +355,12 @@ export function browserTools(state: RunState, dataDir: string, ownerChatId = '')
             }, state);
             if (ok !== 'approved') return text('The owner did not confirm. Nothing stored.');
             setSecret(a.text, value);
-            logAudit('secret_captured', `${a.text} from ${new URL(here).hostname}`);
+            logAudit('secret_captured', `${a.text} from ${host}`);
             return text(`Stored as "${a.text}" (${value.length} characters). You will not see the value.`);
           }
           case 'select':
             if (!ref || !a.text) return text('select needs ref and text.');
-            return run(['select', ref, a.text], false);
+            return run(['select', ref, '--', a.text], false);
           case 'press':
             if (!a.text || !KEYS.test(a.text)) return text('press needs a key such as Enter, Tab, Escape, ArrowDown.');
             return run(['press', a.text], false);
@@ -329,6 +368,9 @@ export function browserTools(state: RunState, dataDir: string, ownerChatId = '')
             return run(['scroll', a.text === 'up' ? 'up' : 'down'], false);
           case 'screenshot': {
             try {
+              if (secretPages.has(pageOf((await ab(['get', 'url'])).trim()))) {
+                return text('No screenshot of a page where a password or code was typed: it could show it. Use snapshot, or go on to the next page.');
+              }
               const out = await screenshot(dataDir);
               return text(`Screenshot saved to ${out} — Read it to look, or send_file it to the owner.`);
             } catch (err) { return text(`Screenshot failed: ${(err as Error).message}`); }
@@ -344,7 +386,7 @@ export function browserTools(state: RunState, dataDir: string, ownerChatId = '')
             try { shot = await screenshot(dataDir); } catch { /* text only */ }
             // The real host comes from the browser, not from the model, so a
             // page cannot pose as the owner's bank in the request.
-            const ask = a.text.replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, 200);
+            const ask = oneLine(a.text, 200);
             const answer = await requestAnswer(ownerChatId,
               `I need your help on *${host}*: ${ask}${ref ? '' : '\nReply "done" when you have finished.'}\nOnly answer if you expected this.`,
               shot, state);
@@ -357,7 +399,8 @@ export function browserTools(state: RunState, dataDir: string, ownerChatId = '')
               if (u.protocol !== 'https:' || u.hostname !== host) return text(`Not typed: the page moved away from https://${host} meanwhile.`);
             } catch { return text('Not typed: the page is gone.'); }
             rememberHandoff(answer);
-            try { await ab(['fill', ref, answer]); } catch (err) {
+            secretPages.add(pageOf(now));
+            try { await ab(['fill', ref, '--', answer]); } catch (err) {
               return text(`Browser error: ${scrubSecrets((err as Error).message, [answer])}`);
             }
             logAudit('browser_handoff_typed', host);

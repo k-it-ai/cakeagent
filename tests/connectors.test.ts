@@ -1,4 +1,4 @@
-import { test, before, after } from 'node:test';
+import { test, before, after, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -57,6 +57,9 @@ test('calendar: built events escape text and cannot inject properties', () => {
   assert.doesNotMatch(ics, /\r\nATTENDEE/);
   assert.match(ics, /SUMMARY:Lunch\\nATTENDEE:mailto:x@evil\.example/);
   assert.match(ics, /DTSTART:20261214T120000Z/);
+  const cr = buildEventIcs({ summary: 'Lunch\rATTENDEE:mailto:x@evil.example', start: new Date('2026-12-14T12:00:00Z'), end: new Date('2026-12-14T13:00:00Z') });
+  assert.doesNotMatch(cr, /\rATTENDEE/, 'a lone CR is escaped too (some clients end lines on it)');
+  assert.equal(parseIcsEvents('BEGIN:VEVENT\rSUMMARY:Old Mac\rDTSTART:20261214T120000Z\rEND:VEVENT\r')[0]?.SUMMARY?.value, 'Old Mac');
   const semi = buildEventIcs({ summary: 'Dentist; bring card, 10€', start: new Date('2026-12-14T12:00:00Z'), end: new Date('2026-12-14T13:00:00Z') });
   assert.match(semi, /SUMMARY:Dentist\\; bring card\\, 10€/);
   const back = parseIcsEvents(semi)[0];
@@ -84,4 +87,30 @@ test('mail: address check', () => {
   assert.ok(EMAIL_RE.test('anna@example.com'));
   assert.ok(!EMAIL_RE.test('anna@example.com, bob@x.com'));
   assert.ok(!EMAIL_RE.test('"x"@y.com'));
+});
+
+test('calendar: lookups ask for the event calendars once per login', async () => {
+  const { DAVClient } = await import('tsdav');
+  const { listEvents, resetCalendarClient } = await import('../src/connectors/calendar.js');
+  const proto = DAVClient.prototype;
+  mock.method(proto, 'login', async () => {});
+  const discover = mock.method(proto, 'fetchCalendars', async () => [
+    { url: 'https://dav.example/tasks/', displayName: 'Tasks', components: ['VTODO'] },
+    { url: 'https://dav.example/home/', displayName: 'Home', components: ['VEVENT'] },
+  ] as never);
+  const objects = mock.method(proto, 'fetchCalendarObjects', async () => [
+    { url: 'x', data: 'BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:1\r\nDTSTART:20270104T090000Z\r\nSUMMARY:Dentist\r\nEND:VEVENT\r\nEND:VCALENDAR' },
+  ] as never);
+  resetCalendarClient();
+  try {
+    for (let i = 0; i < 2; i++) {
+      const events = await listEvents('2027-01-04T00:00:00Z', '2027-01-05T00:00:00Z');
+      assert.deepEqual(events.map(e => [e.calendar, e.summary]), [['Home', 'Dentist']]);
+    }
+    assert.equal(discover.mock.callCount(), 1);
+    assert.equal(objects.mock.callCount(), 2, 'the task list is not searched');
+  } finally {
+    mock.restoreAll();
+    resetCalendarClient();
+  }
 });

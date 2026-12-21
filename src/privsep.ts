@@ -1,5 +1,5 @@
-// Optional privilege split: run Claude Code (and so every Bash command and
-// external MCP server) as a second, weaker user.
+// Privilege split (on by default): run Claude Code, and so every Bash command,
+// as a second, weaker user.
 //
 // Why: the orchestrator holds the Telegram token, mail/CalDAV passwords, the
 // backup password, the Vapi key, the vault key and the database. As the same
@@ -7,8 +7,8 @@
 // data/. As another user under ProtectProc=invisible it cannot see the
 // orchestrator's process, and data/ is closed to it except tmp/ and downloads/.
 //
-// Turned on by `sudo bash setup.sh privsep`, which creates the user, sets the
-// file permissions and writes CAKEAGENT_AGENT_USER to .env.
+// Turned on by `setup.sh privsep` (run by the installer), which creates the
+// user, sets the file permissions and writes CAKEAGENT_AGENT_USER to .env.
 
 import { spawn } from 'node:child_process';
 import { isAbsolute } from 'node:path';

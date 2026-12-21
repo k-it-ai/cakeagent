@@ -20,29 +20,32 @@ export interface IncomingMessage {
   senderName: string;
   chatId: string;
   timestamp: number;
-  isGroup: boolean;
   replyTo?: {
     text?: string;
     senderName?: string;
+    /** The quoted message holds other people's words (a forward, a mail alert). */
+    outside?: boolean;
   };
+  /** Set when the owner forwarded this: whose words these are. */
+  forwardedFrom?: string;
 }
 
-export interface OutgoingMessage {
-  chatId: string;
-  text: string;
-}
+/** First character of a mail alert (watchers.ts); the rest is the sender's text. */
+export const MAIL_ALERT_ICON = { urgent: '❗', important: '📬' } as const;
+
+/** Longest text of a message with buttons. */
+export const MAX_CARD_TEXT = 3800;
 
 // === Channels ===
 
 export interface Channel {
-  name: string;
   poll(signal: AbortSignal): AsyncGenerator<TelegramUpdate>;
   send(chatId: string, text: string, opts?: SendOptions): Promise<void>;
   sendButtons(chatId: string, text: string, buttons: Button[][], opts?: SendOptions): Promise<number>;
   editMessage(chatId: string, messageId: number, text: string, buttons?: Button[][]): Promise<void>;
   setProfilePhoto(pngPath: string): Promise<void>;
   setName(name: string): Promise<void>;
-  setDescription(description: string, short: string): Promise<void>;
+  setDescription(description: string | undefined, short: string | undefined): Promise<void>;
   deleteMessage(chatId: string, messageId: number): Promise<boolean>;
   sendFile(chatId: string, filePath: string, caption?: string): Promise<void>;
   sendVoice(chatId: string, audio: Buffer): Promise<void>;
@@ -85,25 +88,16 @@ export interface CallbackQuery {
   senderId: string;
 }
 
-// === Groups ===
-
-export interface RegisteredGroup {
-  name: string;
-  folder: string;
-  trigger: string;
-  chatId: string;
-}
 
 // === Tasks ===
 
 export interface ScheduledTask {
   id: number;
-  groupFolder: string;
   chatId: string;
   task: string;
   scheduleType: 'interval' | 'once' | 'cron';
   scheduleValue: string;
-  contextMode: 'group' | 'isolated';
+  contextMode: 'chat' | 'isolated';
   nextRun: string;
   status: 'active' | 'paused' | 'completed';
   recurring: boolean;
@@ -118,8 +112,6 @@ export interface ScheduledTask {
 
 export interface AgentRunParams {
   prompt: string;
-  groupFolder: string;
-  chatId: string;
   sessionId?: string;
 }
 
@@ -127,14 +119,12 @@ export interface AgentRunParams {
 
 export interface CakeSettings {
   assistantName: string;
-  triggerPattern: string;
   model: string;
   thinkingLevel: string;
   voiceReceive: boolean;
   voiceSend: boolean;
   voiceSttModel: string;
   voiceTtsVoice: string;
-  allowedSenders: string[];
   rateLimitMax: number;
   rateLimitWindow: number;
   agentTimeoutMs: number;
@@ -144,8 +134,8 @@ export interface CakeSettings {
   memoryExtractionInterval: number;
   // Usage guard: warn at usageWarnPercent of a subscription window or of the
   // daily budget, pause background work at usagePausePercent. A daily budget
-  // of 0 means no budget (API key / OpenRouter only; subscriptions use the
-  // plan's own windows).
+  // of 0 means no budget (meant for an API key or OpenRouter; with a
+  // subscription it counts what the usage would have cost).
   usageWarnPercent: number;
   usagePausePercent: number;
   dailyBudgetUsd: number;
@@ -168,14 +158,12 @@ export interface CakeSettings {
 
 export const DEFAULT_SETTINGS: CakeSettings = {
   assistantName: 'CakeAgent',
-  triggerPattern: '@CakeAgent',
   model: DEFAULT_MODEL,
   thinkingLevel: 'low',
   voiceReceive: false,
   voiceSend: false,
   voiceSttModel: 'base',
   voiceTtsVoice: 'en-US-AriaNeural',
-  allowedSenders: [],
   rateLimitMax: 10,
   rateLimitWindow: 60_000,
   agentTimeoutMs: 300_000,
@@ -234,6 +222,9 @@ export const VALID_THINKING_LEVELS = new Set(['off', 'low', 'medium', 'high']);
 export const VALID_TTS_VOICE_RE = /^[a-z]{2,3}-[A-Z]{2,4}-\w+Neural$/;
 // Speech models the voice job can download (setup.sh pins a sha256 for each).
 export const STT_MODELS = new Set(['tiny', 'base', 'small', 'medium', 'large-v3-turbo', 'large-v3']);
+/** Vapi's active voices (docs.vapi.ai/providers/voice/vapi-voices); retired ones fail every call. */
+export const CALL_VOICES = ['Clara', 'Dan', 'Elliot', 'Emma', 'Godfrey', 'Gustavo', 'Jess', 'Kai', 'Layla', 'Leah', 'Leo',
+  'Mia', 'Naina', 'Neil', 'Nico', 'Rohan', 'Sagar', 'Savannah', 'Sid', 'Tara', 'Zac', 'Zoe'] as const;
 export const MAX_SKILL_BYTES = 50 * 1024;
 export const MAX_SCHEDULE_INTERVAL_MS = 365 * 24 * 60 * 60_000;
 
@@ -242,14 +233,12 @@ export const MAX_SCHEDULE_INTERVAL_MS = 365 * 24 * 60 * 60_000;
 // entire configuration to defaults.
 export const CakeSettingsSchema = z.object({
   assistantName: z.string().trim().min(1).max(100).regex(/^[^\r\n]+$/, 'must be a single line'),
-  triggerPattern: z.string().max(100).regex(/^[^\r\n]*$/, 'must be a single line'),
   model: z.string().refine(isValidModel, 'unsupported model'),
   thinkingLevel: z.string().refine(v => VALID_THINKING_LEVELS.has(v), 'unsupported thinking level'),
   voiceReceive: z.boolean(),
   voiceSend: z.boolean(),
   voiceSttModel: z.string().refine(v => STT_MODELS.has(v), 'unsupported STT model'),
   voiceTtsVoice: z.string().regex(VALID_TTS_VOICE_RE, 'invalid TTS voice'),
-  allowedSenders: z.array(z.string().trim().min(1).max(64).regex(/^[^\r\n]+$/, 'must be a single line')).max(1000),
   rateLimitMax: z.number().int().min(1).max(10_000),
   rateLimitWindow: z.number().int().min(1_000).max(86_400_000),
   agentTimeoutMs: z.number().int().min(10_000).max(3_600_000),
@@ -266,7 +255,7 @@ export const CakeSettingsSchema = z.object({
   watchMail: z.boolean(),
   autoFileInvoices: z.enum(['ask', 'on', 'off']),
   quietHours: z.string().regex(/^(|\d{1,2}-\d{1,2})$/, 'use "22-7" or "" for none'),
-  callVoice: z.string().regex(/^[A-Za-z0-9_-]{1,40}$/, 'invalid voice id'),
+  callVoice: z.enum(CALL_VOICES),
   callMaxMinutes: z.number().int().min(1).max(30),
 });
 
@@ -276,7 +265,7 @@ export function normalizeSettings(raw: unknown): { settings: CakeSettings; issue
     ? { ...(raw as Record<string, unknown>) }
     : {};
 
-  const settings = { ...DEFAULT_SETTINGS, allowedSenders: [...DEFAULT_SETTINGS.allowedSenders] } as CakeSettings;
+  const settings = { ...DEFAULT_SETTINGS } as CakeSettings;
   const shape = CakeSettingsSchema.shape as unknown as Record<string, z.ZodTypeAny>;
   for (const key of Object.keys(DEFAULT_SETTINGS) as Array<keyof CakeSettings>) {
     const value = source[key];
@@ -293,22 +282,11 @@ export function normalizeSettings(raw: unknown): { settings: CakeSettings; issue
 
 // === Run State ===
 
-export interface ScheduleOp {
-  action: 'create';
-  task: Omit<ScheduledTask, 'id' | 'lastRun' | 'lastError' | 'createdAt'>;
-}
-
-export interface PendingFile {
-  chatId: string;
-  filePath: string;
-  caption?: string;
-}
-
+/** Side effects a run queues; the orchestrator applies them (to the owner's chat) when the run ends. */
 export interface RunState {
-  pendingMessages: OutgoingMessage[];
-  pendingFiles: PendingFile[];
-  pendingSchedules: ScheduleOp[];
-  currentGroupFolder?: string;
+  pendingMessages: string[];
+  pendingFiles: Array<{ filePath: string; caption?: string }>;
+  pendingSchedules: Array<Omit<ScheduledTask, 'id' | 'lastRun' | 'lastError' | 'createdAt' | 'chatId'>>;
   currentChatId?: string;
   // Optional hard allowlist for background runs (e.g. memory extraction).
   // Enforced by the PreToolUse hook so an injected message cannot make a
@@ -316,22 +294,68 @@ export interface RunState {
   allowedTools?: string[];
   // Signalled by the PreCompact hook so the main loop can extract facts from
   // messages about to be lost. Processed once and cleared.
-  pendingMemoryExtraction?: { groupFolder: string; chatId: string };
-  // Total time this run spent waiting for the owner's approval; excluded
-  // from the run's timeout.
+  pendingMemoryExtraction?: boolean;
+  // Total time this run spent waiting for the owner (cards, secrets,
+  // hand-offs); excluded from the run's timeout. See waitForOwner.
   approvalWaitMs: number;
+  // Start of the current stretch with at least one wait open.
+  waitStart?: number;
+  // Ends each open wait (as a rejection) when the run is over.
+  cancelWaits?: Set<() => void>;
   // Set once the run has read content from outside (web pages, mail,
   // downloaded files, browser). After that, shell commands and outbound
   // actions need approval: injected text must not be able to act alone.
   tainted?: string;
   // Lane the run belongs to, for approval cards ("background task wants…").
   label?: string;
+  // A document scan may read this one file and nothing else.
+  readOnlyPath?: string;
   // The scheduled task this run executes, if any.
   scheduleId?: number;
 }
 
+/** An MCP tool result with one text part. */
+export type ToolText = { content: Array<{ type: 'text'; text: string }> };
+export const toolText = (t: string): ToolText => ({ content: [{ type: 'text', text: t }] });
+
+/** Drop what a failed or stopped run queued. */
+export function discardPending(state: RunState): void {
+  state.pendingMessages.length = 0;
+  state.pendingFiles.length = 0;
+  state.pendingSchedules.length = 0;
+}
+
 export function createRunState(): RunState {
   return { pendingMessages: [], pendingFiles: [], pendingSchedules: [], approvalWaitMs: 0 };
+}
+
+/** Time the run has spent waiting for the owner, a wait still open included. */
+export function heldMs(state: RunState): number {
+  return state.approvalWaitMs + (state.cancelWaits?.size ? Date.now() - (state.waitStart ?? Date.now()) : 0);
+}
+
+/**
+ * Wait for the owner on behalf of a run: the time does not count against its
+ * deadline, and `cancel` ends the wait when the run stops or times out (so a
+ * late tap cannot act for a run that is gone).
+ */
+export async function waitForOwner<T>(state: RunState | undefined, wait: Promise<T>, cancel: () => void): Promise<T> {
+  if (!state) return wait;
+  const open = (state.cancelWaits ??= new Set());
+  if (!open.size) state.waitStart = Date.now();
+  const entry = () => cancel();   // own identity: the same cancel passed twice still counts twice
+  open.add(entry);
+  try {
+    return await wait;
+  } finally {
+    open.delete(entry);
+    if (!open.size) state.approvalWaitMs += Date.now() - (state.waitStart ?? Date.now());
+  }
+}
+
+/** The run is over: end its open waits for the owner. */
+export function endOwnerWaits(state: RunState): void {
+  for (const cancel of [...(state.cancelWaits ?? [])]) cancel();
 }
 
 // === Config ===
@@ -340,5 +364,5 @@ export interface Config {
   telegramBotToken: string;
   telegramChatId: string;
   dataDir: string;
-  groupsDir: string;
+  workspaceDir: string;
 }

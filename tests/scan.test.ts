@@ -115,7 +115,7 @@ test('scan: digital PDFs are read from their text layer, without giving the mode
   if (haveTool) {
     assert.equal(calls[0].readPath, null);
     assert.match(calls[0].prompt, /Gesamtbetrag 54,20 EUR/);
-    assert.match(calls[0].prompt, /<<<DOCUMENT[\s\S]*DOCUMENT>>>/);
+    assert.match(calls[0].prompt, /\[UNTRUSTED DOCUMENT TEXT[\s\S]*\[\/UNTRUSTED/);
   } else {
     assert.equal(calls[0].readPath, pdf);
   }

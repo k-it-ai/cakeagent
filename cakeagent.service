@@ -12,12 +12,18 @@ ExecStart=/usr/bin/node dist/src/index.js
 Restart=always
 RestartSec=10
 TimeoutStopSec=30
+# Out of memory in the browser must not take the bot down with it.
+OOMPolicy=continue
 # Hangs: an in-process watchdog (src/watchdog.ts) kills the process when its
 # main loop stalls for 60s; Restart=always brings it back.
 
 EnvironmentFile=/opt/cakeagent/.env
-# Rootless Podman (browser container) needs the service user's runtime dir.
-Environment=XDG_RUNTIME_DIR=/run/user/%U
+# Rootless Podman (browser container) needs a runtime dir. Not /run/user/<uid>:
+# ProtectHome hides it. Kept across restarts, as Podman remembers it.
+RuntimeDirectory=cakeagent
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+Environment=XDG_RUNTIME_DIR=/run/cakeagent
 
 # Filesystem: strict read-only baseline. The agent is explicitly an
 # administrative assistant, so package/service/config management needs write
@@ -26,17 +32,21 @@ Environment=XDG_RUNTIME_DIR=/run/user/%U
 # /etc/sudoers or /etc/shadow in InaccessiblePaths: sudo must be able to read
 # its policy, and hiding those paths breaks the scoped sudoers model.
 ProtectSystem=strict
-ReadWritePaths=/opt/cakeagent /usr /var /etc -/run/user/%U
+ReadWritePaths=/opt/cakeagent /usr /var /etc
 
 # Isolation
 ProtectHome=true
 PrivateTmp=true
 PrivateDevices=true
-ProtectKernelTunables=true
+# Podman's network (slirp4netns) needs this one device.
+BindPaths=-/dev/net/tun
+DeviceAllow=/dev/net/tun rw
 ProtectKernelModules=true
 ProtectControlGroups=true
 ProtectClock=true
-ProtectHostname=true
+# No ProtectHostname and no ProtectKernelTunables: with them containers cannot
+# set their own name and network settings, so none starts. The service user is
+# not root and cannot change the host's either way.
 ProtectProc=invisible
 LockPersonality=true
 RestrictRealtime=true

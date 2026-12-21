@@ -16,7 +16,7 @@ concurrency:
 jobs:
   build:
     name: Typecheck, test, shellcheck, audit
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04 # tests/real-mail.test.ts has a Dovecot 2.3 config; 26.04 ships 2.4
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
@@ -28,6 +28,17 @@ jobs:
           cache: npm
       - run: npm ci --ignore-scripts
       - run: npm run typecheck
+      # The tests against real tools skip themselves when a tool is missing.
+      - name: Install the tools for tests/real-*.test.ts
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq --no-install-recommends restic rclone poppler-utils ffmpeg librsvg2-bin dovecot-imapd
+          python3 -m venv "$RUNNER_TEMP/py"
+          "$RUNNER_TEMP/py/bin/pip" install -q --only-binary :all: radicale==3.9.3 aiosmtpd==1.4.6 \
+            python-docx==1.2.0 openpyxl==3.1.5 pypdf==7.4.0 reportlab==5.1.3 python-pptx==1.0.2
+          for t in RADICALE SMTP DOCS; do echo "${t}_PYTHON_TEST=$RUNNER_TEMP/py/bin/python" >> "$GITHUB_ENV"; done
       - run: npm test
+      # dovecot needs root.
+      - run: sudo env PATH="$PATH" SMTP_PYTHON_TEST="$SMTP_PYTHON_TEST" npx tsx --test tests/real-mail.test.ts
       - run: shellcheck setup.sh install.sh
       - run: npm audit --omit=dev --audit-level=high

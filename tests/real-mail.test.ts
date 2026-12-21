@@ -162,6 +162,8 @@ test('mail: login test, read, search, attachments, move, drafts, watcher, routin
   assert.deepEqual((await mail.searchMail('Friday')).map(m => m.subject), ['Dinner on Friday?']);
   const inv = list[0]!;
   const full = await mail.readMail(inv.uid);
+  const many = await mail.readMails([inv.uid, 999_999]);
+  assert.deepEqual([...many.keys()], [inv.uid], 'a batch read skips a missing mail');
   assert.match(full!.text, /Your invoice is attached\. Grüße/);
   assert.equal(full!.from, 'Bank <billing@bank.test>');
   assert.match(full!.attachments.join(), /invoice\.pdf \(part 2, application\/pdf\)/);

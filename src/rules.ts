@@ -19,6 +19,7 @@ import * as z from 'zod';
 import { getKv, logAudit, setKv } from './store.js';
 import { requestApproval } from './approvals.js';
 import type { RunState } from './types.js';
+import { toolText as text } from './types.js';
 
 export type RuleAction = 'allow' | 'ask' | 'block';
 export interface Rule { target: string; action: RuleAction }
@@ -85,6 +86,18 @@ export function removeRule(target: string): boolean {
 }
 
 /**
+ * An "always allow" was given to the integration behind this name: once that
+ * is removed or replaced, whatever comes next under the name asks again.
+ */
+export function dropAllowRules(server: string): void {
+  const rules = loadRules();
+  const next = rules.filter(r => r.action !== 'allow' || r.target.split(':')[0]!.toLowerCase() !== server.toLowerCase());
+  if (next.length === rules.length) return;
+  saveRules(next);
+  logAudit('rule_removed', `${server}: allow rules (integration changed)`);
+}
+
+/**
  * The rule for one call: tool-specific wins over integration-wide; between
  * two that match equally, the stricter one wins. An "allow" for a
  * never-list or built-in tool is ignored, however it got into the store.
@@ -110,7 +123,6 @@ export function rulesText(rules = loadRules()): string {
 // --- Agent tool -------------------------------------------------------------------
 
 export function ruleTools(state: RunState): Array<SdkMcpToolDefinition<any>> { // eslint-disable-line @typescript-eslint/no-explicit-any
-  const text = (t: string) => ({ content: [{ type: 'text' as const, text: t }] });
   return [
     tool(
       'set_rule',
@@ -123,7 +135,6 @@ export function ruleTools(state: RunState): Array<SdkMcpToolDefinition<any>> { /
         action: z.enum(['allow', 'ask', 'block', 'remove']),
       },
       async (a) => {
-        if (state.currentGroupFolder !== 'main') return text('Rules can only be changed in the main chat.');
         if (a.action === 'remove') {
           // Removing an allow tightens; removing a block/ask loosens, so it needs the owner.
           const cur = loadRules().find(r => r.target === a.target);
@@ -143,6 +154,10 @@ export function ruleTools(state: RunState): Array<SdkMcpToolDefinition<any>> { /
             reason: 'From now on this tool runs without an approval card. /rules lists and removes rules.',
           }, state);
           if (d !== 'approved') return text('Not saved: the owner did not confirm.');
+        } else if (a.action === 'ask' && loadRules().find(r => r.target === a.target)?.action === 'block') {
+          // Replacing a block with ask loosens it, like removing it.
+          const d = await requestApproval({ title: `Change rule: block → ask for ${a.target}`, reason: 'Loosens an approval rule.' }, state);
+          if (d !== 'approved') return text('Not changed: the owner did not confirm.');
         }
         const err = setRule(a.target, a.action);
         return text(err ?? `Saved: ${a.action} ${a.target}.`);

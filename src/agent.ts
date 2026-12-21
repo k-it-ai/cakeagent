@@ -2,16 +2,33 @@ import { query } from '@anthropic-ai/claude-agent-sdk';
 import { agentUser, makeSpawner } from './privsep.js';
 import { mcpUser, relayServers } from './mcpproxy.js';
 import type { HookCallbackMatcher } from '@anthropic-ai/claude-agent-sdk';
-import { readFileSync, existsSync, lstatSync } from 'node:fs';
-import { resolve } from 'node:path';
-import { isPathInside } from './security.js';
+import { join, resolve } from 'node:path';
+import { readFileNoFollow } from './security.js';
 import type { AgentRunParams, CakeSettings } from './types.js';
 import { log } from './logger.js';
+import { isValidMcpServerName } from './policy.js';
 import { leaseRelay, type RelayLease } from './keyrelay.js';
 import { detectProvider, providerEnv, providerModelId } from './provider.js';
 import type { RateLimitInfo } from './usage.js';
 
 const MCP_JSON_PATH = resolve('.mcp.json');
+
+// Claude Code's own tools in a normal run. Named in full: by default it also
+// offers session-only reminders (CronCreate), skills, workflows and more, and
+// most of those run without asking canUseTool.
+const BUILTIN_TOOLS = ['Read', 'Write', 'Edit', 'Bash', 'Glob', 'Grep', 'WebSearch', 'Agent'];
+
+/**
+ * The agent's instructions, read here instead of through Claude Code's
+ * project settings: those would also run hooks from workspace/.claude (a
+ * folder scripts can write) and add this repo's own CLAUDE.md to every request.
+ */
+function instructions(workspace: string): string {
+  try { return readFileNoFollow(join(workspace, 'CLAUDE.md')).text; } catch (err) {
+    log.warn({ context: 'agent', err: (err as Error).message }, 'Could not read workspace/CLAUDE.md');
+    return '';
+  }
+}
 
 // The Claude subprocess and any MCP servers it spawns do not need the bot
 // token or other application secrets. Passing a filtered environment keeps
@@ -38,11 +55,11 @@ export function childEnv(): Record<string, string | undefined> {
   // can take up to 10 minutes; give MCP calls 15.
   out.MCP_TOOL_TIMEOUT = '900000';
   // Claude Code otherwise preserves `cd` inside the project between Bash
-  // calls. Our hooks resolve relative paths against the group directory, so a
+  // calls. Our hooks resolve relative paths against the workspace, so a
   // persisted subdirectory cwd would let relative writes bypass that policy.
   out.CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR = '1';
-  // groups/ sits inside the install checkout: without a ceiling, `git commit`
-  // in a group folder would commit to it and block the next /update.
+  // workspace/ sits inside the install checkout: without a ceiling, `git commit`
+  // in the workspace would commit to it and block the next /update.
   out.GIT_CEILING_DIRECTORIES = resolve(process.cwd());
   return out;
 }
@@ -51,7 +68,7 @@ interface AgentDeps {
   picoServer: ReturnType<typeof import('@anthropic-ai/claude-agent-sdk').createSdkMcpServer>;
   hooks: Record<string, HookCallbackMatcher[]>;
   settings: CakeSettings;
-  groupsDir: string;
+  workspaceDir: string;
   // Optional allowlist for constrained maintenance runs. The hook layer also
   // enforces this via RunState.allowedTools.
   allowedTools?: string[];
@@ -118,7 +135,7 @@ export function apiErrorText(kind: string, provider = detectProvider()): string 
     case 'account_on_hold':
     case 'verification_required':
     case 'cloud_credential_error':
-      return `${where} refused the key or token. Renew it on the server: sudo bash /opt/cakeagent/setup.sh secret ${
+      return `${where} refused the key or token. Renew it on the server: sudo bash /usr/local/lib/cakeagent/setup.sh secret ${
         provider === 'openrouter' ? 'anthropic_auth_token' : provider === 'api' ? 'anthropic_api_key' : 'claude_code_oauth_token'}`;
     case 'model_not_found':
       return 'The chosen model is not available. Pick another one in /settings.';
@@ -141,7 +158,7 @@ export async function runAgent(
     // a restore; a cleaned ~/.claude): start a fresh one instead of failing
     // every message. Memory is not in the session, so nothing is lost.
     if (!params.sessionId || !/No conversation found with session ID/.test((err as Error).message)) throw err;
-    log.warn({ context: 'agent', group: params.groupFolder }, 'Stored session not found; starting a new one');
+    log.warn({ context: 'agent' }, 'Stored session not found; starting a new one');
     return runOnce({ ...params, sessionId: undefined }, deps, onText);
   }
 }
@@ -151,24 +168,25 @@ async function runOnce(
   deps: AgentDeps,
   onText?: (text: string) => Promise<void>,
 ): Promise<{ sessionId: string; result: string }> {
-  if (!/^[a-zA-Z0-9_-]{1,50}$/.test(params.groupFolder)) {
-    throw new Error('Invalid group folder');
-  }
-  const groupPath = resolve(deps.groupsDir, params.groupFolder);
-  if (!isPathInside(resolve(deps.groupsDir), groupPath)) throw new Error('Group folder escapes groups directory');
+  const workspace = resolve(deps.workspaceDir);
+  const rules = instructions(workspace);
 
   let externalMcp: Record<string, unknown> = {};
-  if (existsSync(MCP_JSON_PATH)) {
-    try {
-      if (lstatSync(MCP_JSON_PATH).isSymbolicLink()) {
-        throw new Error('.mcp.json is a symlink');
-      }
-      const raw = JSON.parse(readFileSync(MCP_JSON_PATH, 'utf-8'));
-      if (raw?.mcpServers && typeof raw.mcpServers === 'object' && !Array.isArray(raw.mcpServers)) {
-        externalMcp = raw.mcpServers;
-      }
-    } catch (err) {
-      log.error({ context: 'agent', err: (err as Error).message }, '.mcp.json is corrupt — starting without external MCP servers');
+  try {
+    const raw = JSON.parse(readFileNoFollow(MCP_JSON_PATH).text);
+    if (raw?.mcpServers && typeof raw.mcpServers === 'object' && !Array.isArray(raw.mcpServers)) {
+      // A hand-edited name that could pose as our own tools is skipped.
+      externalMcp = Object.fromEntries(Object.entries(raw.mcpServers).filter(([name]) => {
+        if (isValidMcpServerName(name)) return true;
+        log.warn({ context: 'agent', name: name.slice(0, 80) }, 'Skipping MCP server with an invalid name');
+        return false;
+      }));
+    }
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code !== 'ENOENT') {
+      const why = code === 'ELOOP' ? '.mcp.json is a symlink' : (err as Error).message;
+      log.error({ context: 'agent', err: why }, '.mcp.json is corrupt — starting without external MCP servers');
     }
   }
   // Constrained maintenance runs do not need third-party MCP servers and must
@@ -177,10 +195,13 @@ async function runOnce(
   if (deps.allowedTools) externalMcp = {};
   // The in-process server must win if a config tries to shadow it.
   delete externalMcp.cakeagent;
-  // Privilege split: the agent user must not hold the servers' tokens. The
-  // orchestrator starts them as their own user and relays their tools.
+  // Hosted servers are always relayed by the orchestrator (their keys and
+  // sign-ins stay here). Under the privilege split local servers are too:
+  // they run as their own user, so the agent user never holds their tokens.
+  // Every full run reconciles the pool, also with no servers left, so a
+  // removed server's process (and its sign-in) does not stay up.
   const mcp = mcpUser();
-  if (agentUser() && mcp && Object.keys(externalMcp).length) externalMcp = relayServers(externalMcp, mcp);
+  if (!deps.allowedTools) externalMcp = relayServers(externalMcp, agentUser() && mcp ? mcp : null);
 
   let sessionId = params.sessionId ?? '';
   let result = '';
@@ -188,6 +209,7 @@ async function runOnce(
   let timedOut = false;
   let apiError: string | undefined;
 
+  if (deps.signal?.aborted) throw new StoppedError();
   const controller = new AbortController();
   const started = Date.now();
   // Check the deadline periodically instead of a single timer, so time spent
@@ -197,7 +219,6 @@ async function runOnce(
     if (Date.now() - started - held > deps.settings.agentTimeoutMs) { timedOut = true; controller.abort(); }
   }, 1000);
   const onStop = () => controller.abort();
-  if (deps.signal?.aborted) throw new StoppedError();
   deps.signal?.addEventListener('abort', onStop, { once: true });
 
   let lease: RelayLease | null = null;
@@ -206,7 +227,7 @@ async function runOnce(
     for await (const message of query({
       prompt: `${nowLine()}\n${params.prompt}`,
       options: {
-        cwd: groupPath,
+        cwd: workspace,
         resume: params.sessionId || undefined,
         model: deps.settings.model ? providerModelId(deps.settings.model, detectProvider()) : undefined,
         thinking: deps.settings.thinkingLevel === 'off'
@@ -216,34 +237,30 @@ async function runOnce(
           : (deps.settings.thinkingLevel as 'low' | 'medium' | 'high'),
         permissionMode: 'acceptEdits',
         // Only reached for tools that are not pre-allowed: integrations the
-        // owner installed (.mcp.json). Main chat only; the PreToolUse hook has
-        // already asked for approval where needed. Everything else is denied.
+        // owner installed (.mcp.json). The PreToolUse hook has already asked
+        // for approval where needed. Everything else is denied.
         canUseTool: async (toolName) => {
           const external = toolName.startsWith('mcp__') && !toolName.startsWith('mcp__cakeagent__');
-          if (external && params.groupFolder === 'main' && !deps.allowedTools) return { behavior: 'allow' as const };
+          if (external && !deps.allowedTools) return { behavior: 'allow' as const };
           return { behavior: 'deny' as const, message: 'This tool is not available here.' };
         },
-        allowedTools: deps.allowedTools ?? (params.groupFolder === 'main'
-          ? [
-            'Read', 'Write', 'Edit', 'Bash', 'Glob', 'Grep',
-            'WebSearch',
-            'Agent',
-            'mcp__cakeagent__*',
-          ]
-          : [
-            // Group chats do not get a shell or subagents (which could inherit
-            // one). They can still read/write their own files and use MCP tools.
-            'Read', 'Write', 'Edit', 'Glob', 'Grep',
-            'WebSearch',
-            'mcp__cakeagent__*',
-          ]),
-        agents: {
-          worker: {
-            description: 'General-purpose worker for complex subtasks. Use when a task benefits from isolated context — research, multi-step file operations, or any work that would clutter the main conversation.',
-            prompt: 'You are a worker agent for a personal AI assistant. Complete the assigned task thoroughly and return concise results. You have the same tools as the main agent.',
+        allowedTools: deps.allowedTools ?? [...BUILTIN_TOOLS, 'mcp__cakeagent__*'],
+        // A constrained run sees only its built-in tools ([] = none) and no worker.
+        ...(deps.allowedTools ? { tools: deps.allowedTools.filter(t => !t.startsWith('mcp__')) } : {
+          // ToolSearch: our ~70 tools are looked up when needed, not all sent each time.
+          tools: [...BUILTIN_TOOLS, 'ToolSearch'],
+          agents: {
+            worker: {
+              description: 'General-purpose worker for complex subtasks. Use when a task benefits from isolated context — research, multi-step file operations, or any work that would clutter the main conversation.',
+              prompt: 'You are a worker agent for a personal AI assistant. Complete the assigned task thoroughly and return concise results. You have the same tools as the main agent.\n\n' + rules,
+            },
           },
-        },
-        settingSources: ['project'],
+        }),
+        settingSources: [],
+        // Read fresh each run (no snapshot): an update's new rules apply at once.
+        systemPrompt: { type: 'custom', prompt: rules, snapshot: false },
+        // Without a title Claude Code pays for a model call to name each new session.
+        title: 'CakeAgent',
         maxTurns: 25,
         mcpServers: {
           ...externalMcp,

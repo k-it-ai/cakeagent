@@ -160,7 +160,7 @@ test('drive: iCloud Photos is read-only', () => {
 
 test('mail setup: a password stored over SSH (.env) counts like one from the chat', async () => {
   const { connectionTools } = await import('../src/connectors/setup.js');
-  const state = { currentGroupFolder: 'main' } as import('../src/types.js').RunState;
+  const state = {} as import('../src/types.js').RunState;
   const connect = connectionTools(state, () => {}).find(t => t.name === 'connect_mail')!;
   const call = async () => ((await connect.handler({ address: 'a@gmx.net', confirm: true }, {})) as { content: Array<{ text: string }> }).content[0]!.text;
   const vaultFree = process.env.MAIL_PASSWORD;

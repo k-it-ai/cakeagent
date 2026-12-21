@@ -20,8 +20,8 @@ function server(name: string) {
   const data = join(root, 'data');
   mkdirSync(join(data, 'rclone'), { recursive: true });
   writeFileSync(join(data, 'rclone', 'rclone.conf'), '[local]\ntype = local\n', { mode: 0o600 });
-  mkdirSync(join(root, 'groups', 'main'), { recursive: true });
-  writeFileSync(join(root, 'groups', 'main', 'CLAUDE.md'), `identity of ${name}\n`);
+  mkdirSync(join(root, 'workspace'), { recursive: true });
+  writeFileSync(join(root, 'workspace', 'CLAUDE.md'), `identity of ${name}\n`);
   const key = randomBytes(32);
   writeFileSync(join(data, 'vault.key'), key, { mode: 0o600 });
   return { root, data, key };
@@ -47,7 +47,7 @@ test('backup on server A, restore on server B (new vault key), drive copy', { sk
   store.setKv('note', 'kept from A');
   mkdirSync(join(a.data, 'memory'), { recursive: true });
   writeFileSync(join(a.data, 'memory', 'profile.md'), '> Who the owner is\n- Likes tea (2026-12-01)\n');
-  writeFileSync(join(a.root, 'groups', 'main', 'notes.txt'), 'group file from A\n');
+  writeFileSync(join(a.root, 'workspace', 'notes.txt'), 'workspace file from A\n');
   mkdirSync(join(a.data, 'tmp'), { recursive: true });
   writeFileSync(join(a.data, 'tmp', 'scratch.txt'), 'not backed up');
 
@@ -91,8 +91,8 @@ test('backup on server A, restore on server B (new vault key), drive copy', { sk
   assert.equal(store.getKv('note'), 'kept from A');
   assert.equal(store.getKv('tg_offset'), 'B-offset', 'this server\'s Telegram offset is kept');
   assert.match(readFileSync(join(b.data, 'memory', 'profile.md'), 'utf-8'), /Likes tea/);
-  assert.equal(readFileSync(join(b.root, 'groups', 'main', 'notes.txt'), 'utf-8'), 'group file from A\n');
-  assert.equal(readFileSync(join(b.root, 'groups', 'main', 'CLAUDE.md'), 'utf-8'), 'identity of b\n', 'group identity file is not replaced');
+  assert.equal(readFileSync(join(b.root, 'workspace', 'notes.txt'), 'utf-8'), 'workspace file from A\n');
+  assert.equal(readFileSync(join(b.root, 'workspace', 'CLAUDE.md'), 'utf-8'), 'identity of b\n', 'identity file is not replaced');
   assert.equal(existsSync(join(b.data, 'tmp', 'scratch.txt')), false, 'tmp is not part of the backup');
   assert.equal(readFileSync(join(b.data, 'vault.key')).equals(b.key), true, 'B keeps its own key');
   assert.ok(existsSync(join(b.data, '.pre-restore')));

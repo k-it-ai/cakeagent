@@ -29,7 +29,6 @@ function msg(overrides: Partial<IncomingMessage> = {}): IncomingMessage {
     senderName: 'Alice',
     chatId: 'chat1',
     timestamp: Date.now(),
-    isGroup: false,
     ...overrides,
   };
 }
@@ -101,88 +100,22 @@ test('store: skill index loads and saves', () => {
   assert.equal(idx.outlook?.summary, 'Email integration');
 });
 
-// --- Group registration ---
+// --- Session ---
 
-test('store: registerGroup + getGroupByChatId roundtrip', () => {
-  store.registerGroup({ chatId: 'g1', name: 'Test', folder: 'test-group', trigger: 'hey bot' });
-  const g = store.getGroupByChatId('g1');
-  assert.ok(g);
-  assert.equal(g!.folder, 'test-group');
-  assert.equal(g!.trigger, 'hey bot');
-  assert.equal(g!.name, 'Test');
-});
-
-test('store: registerGroup with empty trigger (main group pattern)', () => {
-  store.registerGroup({ chatId: 'main1', name: 'Main', folder: 'main', trigger: '' });
-  const g = store.getGroupByChatId('main1');
-  assert.ok(g);
-  assert.equal(g!.trigger, '');
-  assert.equal(g!.folder, 'main');
-});
-
-test('store: registerGroup is idempotent (same chatId overwrites)', () => {
-  store.registerGroup({ chatId: 'idem1', name: 'V1', folder: 'idem-folder', trigger: 'v1' });
-  store.registerGroup({ chatId: 'idem1', name: 'V2', folder: 'idem-folder', trigger: 'v2' });
-  const g = store.getGroupByChatId('idem1');
-  assert.equal(g!.name, 'V2');
-  assert.equal(g!.trigger, 'v2');
-});
-
-test('store: registerGroup handles chatId change for same folder', () => {
-  store.registerGroup({ chatId: 'old-chat', name: 'Main', folder: 'main-switch', trigger: '' });
-  assert.ok(store.getGroupByChatId('old-chat'));
-  assert.throws(() => {
-    store.registerGroup({ chatId: 'new-chat', name: 'Main', folder: 'main-switch', trigger: '' });
-  }, /already registered/);
-  store.registerGroup(
-    { chatId: 'new-chat', name: 'Main', folder: 'main-switch', trigger: '' },
-    { allowFolderTakeover: true },
-  );
-  assert.equal(store.getGroupByChatId('old-chat'), undefined);
-  assert.ok(store.getGroupByChatId('new-chat'));
-  assert.equal(store.getGroupByChatId('new-chat')!.folder, 'main-switch');
-});
-
-test('store: getGroupByChatId returns undefined for unknown chat', () => {
-  assert.equal(store.getGroupByChatId('nonexistent-chat-999'), undefined);
-});
-
-test('store: getGroups returns all registered groups', () => {
-  store.registerGroup({ chatId: 'list1', name: 'A', folder: 'list-a', trigger: '' });
-  store.registerGroup({ chatId: 'list2', name: 'B', folder: 'list-b', trigger: 'hey' });
-  const all = store.getGroups();
-  assert.ok(all.some(g => g.chatId === 'list1'));
-  assert.ok(all.some(g => g.chatId === 'list2'));
-});
-
-// --- Sessions ---
-
-test('store: getSession returns null when no session exists', () => {
-  assert.equal(store.getSession('no-such-group'), null);
-});
-
-test('store: setSession + getSession roundtrip', () => {
-  store.setSession('sess-group', 'session-abc-123');
-  assert.equal(store.getSession('sess-group'), 'session-abc-123');
-});
-
-test('store: setSession overwrites previous session', () => {
-  store.setSession('overwrite-group', 'old-session');
-  store.setSession('overwrite-group', 'new-session');
-  assert.equal(store.getSession('overwrite-group'), 'new-session');
-});
-
-test('store: setSession with empty string clears session', () => {
-  store.setSession('clear-group', 'some-session');
-  store.setSession('clear-group', '');
-  assert.equal(store.getSession('clear-group'), '');
+test('store: the chat session is stored, replaced and cleared', () => {
+  assert.equal(store.getSession(), null);
+  store.setSession('old-session');
+  store.setSession('session-abc-123');
+  assert.equal(store.getSession(), 'session-abc-123');
+  store.setSession('');
+  assert.equal(store.getSession(), '');
 });
 
 // --- Schedule management ---
 
 test('store: addSchedule + lookup roundtrip', () => {
   store.addSchedule({
-    groupFolder: 'main', chatId: 'sched1', task: 'unique-test-task-abc',
+    chatId: 'sched1', task: 'unique-test-task-abc',
     scheduleType: 'cron', scheduleValue: '0 9 * * *', contextMode: 'isolated',
     nextRun: new Date(Date.now() + 60_000).toISOString(), status: 'active',
     recurring: true, system: false,
@@ -197,7 +130,7 @@ test('store: addSchedule + lookup roundtrip', () => {
 
 test('store: getScheduleById returns active and completed rows', () => {
   const id = store.addSchedule({
-    groupFolder: 'main', chatId: '1', task: 'by id', scheduleType: 'once',
+    chatId: '1', task: 'by id', scheduleType: 'once',
     scheduleValue: new Date().toISOString(), contextMode: 'isolated',
     nextRun: new Date().toISOString(), status: 'active', recurring: false, system: false,
   });
@@ -207,7 +140,7 @@ test('store: getScheduleById returns active and completed rows', () => {
 });
 test('store: updateSchedule changes status', () => {
   const id = store.addSchedule({
-    groupFolder: 'main', chatId: 'sched2', task: 'pause-me-task',
+    chatId: 'sched2', task: 'pause-me-task',
     scheduleType: 'cron', scheduleValue: '0 8 * * *', contextMode: 'isolated',
     nextRun: new Date(Date.now() + 60_000).toISOString(), status: 'active',
     recurring: true, system: true,
@@ -219,7 +152,7 @@ test('store: updateSchedule changes status', () => {
 
 test('store: updateSchedule changes cron value and nextRun', () => {
   const id = store.addSchedule({
-    groupFolder: 'main', chatId: 'sched3', task: 'update-cron-task',
+    chatId: 'sched3', task: 'update-cron-task',
     scheduleType: 'cron', scheduleValue: '0 8 * * *', contextMode: 'isolated',
     nextRun: '2026-04-17T08:00:00Z', status: 'active',
     recurring: true, system: true,
@@ -235,12 +168,12 @@ test('store: getDueSchedules returns tasks with nextRun <= now', () => {
   const past = new Date(Date.now() - 60_000).toISOString();
   const future = new Date(Date.now() + 3600_000).toISOString();
   store.addSchedule({
-    groupFolder: 'main', chatId: 'due1', task: 'due-past-task',
+    chatId: 'due1', task: 'due-past-task',
     scheduleType: 'once', scheduleValue: '0', contextMode: 'isolated',
     nextRun: past, status: 'active', recurring: false, system: false,
   });
   store.addSchedule({
-    groupFolder: 'main', chatId: 'due2', task: 'due-future-task',
+    chatId: 'due2', task: 'due-future-task',
     scheduleType: 'once', scheduleValue: '0', contextMode: 'isolated',
     nextRun: future, status: 'active', recurring: false, system: false,
   });
@@ -252,7 +185,7 @@ test('store: getDueSchedules returns tasks with nextRun <= now', () => {
 test('store: getMissedSchedules returns overdue active tasks', () => {
   const past = new Date(Date.now() - 120_000).toISOString();
   store.addSchedule({
-    groupFolder: 'main', chatId: 'miss1', task: 'missed-task-xyz',
+    chatId: 'miss1', task: 'missed-task-xyz',
     scheduleType: 'once', scheduleValue: '0', contextMode: 'isolated',
     nextRun: past, status: 'active', recurring: false, system: false,
   });
@@ -262,7 +195,7 @@ test('store: getMissedSchedules returns overdue active tasks', () => {
 
 test('store: deleteSchedule removes a task', () => {
   const id = store.addSchedule({
-    groupFolder: 'main', chatId: 'del1', task: 'delete-me-task',
+    chatId: 'del1', task: 'delete-me-task',
     scheduleType: 'once', scheduleValue: '0', contextMode: 'isolated',
     nextRun: new Date(Date.now() + 60_000).toISOString(), status: 'active',
     recurring: false, system: false,
@@ -274,7 +207,7 @@ test('store: deleteSchedule removes a task', () => {
 test('store: countActiveSchedules counts only active tasks', () => {
   const before = store.countActiveSchedules();
   const id = store.addSchedule({
-    groupFolder: 'main', chatId: 'cnt1', task: 'count-test-task',
+    chatId: 'cnt1', task: 'count-test-task',
     scheduleType: 'cron', scheduleValue: '0 0 * * *', contextMode: 'isolated',
     nextRun: new Date(Date.now() + 60_000).toISOString(), status: 'active',
     recurring: true, system: false,
@@ -286,7 +219,7 @@ test('store: countActiveSchedules counts only active tasks', () => {
 
 test('store: getAllSchedules excludes completed tasks', () => {
   const id = store.addSchedule({
-    groupFolder: 'main', chatId: 'all1', task: 'all-sched-test',
+    chatId: 'all1', task: 'all-sched-test',
     scheduleType: 'once', scheduleValue: '0', contextMode: 'isolated',
     nextRun: new Date().toISOString(), status: 'active',
     recurring: false, system: false,
@@ -341,7 +274,7 @@ test('store: getMessagesAfterRow is oldest-first and sequence survives pruning',
 });
 
 test('store: loadSettings repairs invalid fields and preserves valid ones', () => {
-  store.saveSettings({ ...DEFAULT_SETTINGS, assistantName: 'Keeper', allowedSenders: ['1'] });
+  store.saveSettings({ ...DEFAULT_SETTINGS, assistantName: 'Keeper' });
   const path = join(tmp, 'settings.json');
   writeFileSync(path, JSON.stringify({ assistantName: 'Keeper', model: 'bogus', rateLimitMax: 0 }));
   const loaded = store.loadSettings();
@@ -378,13 +311,13 @@ test('store: prune drops answered invoice prompts and old routine counters only'
   const today = new Date().toISOString().slice(0, 10);
   store.setKv('inv:1', ''); store.setKv('inv:2', '{"uid":2}');
   store.setKv('routine:3:2020-01-01', '4'); store.setKv(`routine:3:${today}`, '2');
-  store.setKv('chat_cursor:x', '5');
+  store.setKv('chat_cursor', '5');
   store.pruneOldData(30);
   assert.equal(store.getKv('inv:1'), null);
   assert.equal(store.getKv('inv:2'), '{"uid":2}');
   assert.equal(store.getKv('routine:3:2020-01-01'), null);
   assert.equal(store.getKv(`routine:3:${today}`), '2');
-  assert.equal(store.getKv('chat_cursor:x'), '5');
+  assert.equal(store.getKv('chat_cursor'), '5');
 });
 
 test('store: prune drops old usage totals and notification markers', () => {

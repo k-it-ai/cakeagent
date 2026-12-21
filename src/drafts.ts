@@ -14,6 +14,8 @@ import { randomUUID } from 'node:crypto';
 import { getDb, logAudit, checkRateLimit } from './store.js';
 import { log } from './logger.js';
 import type { Button } from './types.js';
+import { MAX_CARD_TEXT } from './types.js';
+import { literal, visible } from './security.js';
 import type { OutgoingMail } from './connectors/mail.js';
 
 export interface DraftDeps {
@@ -57,10 +59,14 @@ const setStatus = (id: number, status: string) => db().prepare('UPDATE cards SET
 
 // The mail is shown as a literal block (Telegram <pre>), character for
 // character: no Markdown, so `*bold*` keeps its stars and a [link](url) shows
-// its real address. What the owner approves is exactly what is sent.
+// its real address. What the owner approves is exactly what is sent; a
+// character they could not see is written out.
 export const CARD_PART = 3300;
-/** Text for a ``` block: a fence inside the mail would end the block early. */
-export const literal = (t: string) => '```\n' + t.replace(/```/g, 'ʼʼʼ') + '\n```';
+
+/** A card is shown whole or not at all. */
+function fitsCard(text: string): void {
+  if (text.length > MAX_CARD_TEXT) throw new Error('too long for a card (recipients, subject or note): shorten or split it');
+}
 
 export function mailHeader(m: OutgoingMail): string {
   return `To: ${m.to.join(', ')}${m.cc?.length ? `\nCc: ${m.cc.join(', ')}` : ''}\nSubject: ${m.subject}`;
@@ -68,12 +74,13 @@ export function mailHeader(m: OutgoingMail): string {
 
 /** Long bodies: the full text in parts, sent before the card. */
 export function bodyParts(m: OutgoingMail): string[] {
-  if (mailHeader(m).length + m.body.length + 2 <= CARD_PART) return [];
+  const body = visible(m.body);
+  if (visible(mailHeader(m)).length + body.length + 2 <= CARD_PART) return [];
   const parts: string[] = [];
-  for (let i = 0; i < m.body.length;) {
-    let j = Math.min(i + CARD_PART, m.body.length);
-    if (j < m.body.length && /[\uD800-\uDBFF]/.test(m.body[j - 1]!)) j--; // keep emoji whole
-    parts.push(m.body.slice(i, j));
+  for (let i = 0; i < body.length;) {
+    let j = Math.min(i + CARD_PART, body.length);
+    if (j < body.length && /[\uD800-\uDBFF]/.test(body[j - 1]!)) j--; // keep emoji whole
+    parts.push(body.slice(i, j));
     i = j;
   }
   return parts;
@@ -92,6 +99,9 @@ const mailButtons = (id: number): Button[][] => [[
 /** Show a draft card. Returns its id, or null when no chat is wired up. */
 export async function proposeMail(m: OutgoingMail): Promise<number | null> {
   if (!deps) return null;
+  fitsCard(mailCardText(m));
+  const parts = bodyParts(m);
+  for (const part of parts) fitsCard(literal(part));
   // A newer draft to the same people about the same thing replaces the old card.
   const key = (x: OutgoingMail) => `${[...x.to].sort().join(',')}|${x.subject.replace(/^(re|aw|fwd?|wg):\s*/i, '').toLowerCase()}`;
   const open = db().prepare("SELECT id FROM cards WHERE status IN ('open', 'editing') AND created_at > ?").all(Date.now() - 7 * 86_400_000) as Array<{ id: number }>;
@@ -104,7 +114,6 @@ export async function proposeMail(m: OutgoingMail): Promise<number | null> {
   }
   const info = db().prepare('INSERT INTO cards (payload, created_at) VALUES (?, ?)').run(JSON.stringify({ kind: 'mail', mail: m } satisfies MailPayload), Date.now());
   const id = Number(info.lastInsertRowid);
-  const parts = bodyParts(m);
   for (const [i, part] of parts.entries()) await deps.send(`✉️ *Draft #${id}* — part ${i + 1}/${parts.length}\n${literal(part)}`);
   const messageId = await deps.sendButtons(mailCardText(m), mailButtons(id));
   db().prepare('UPDATE cards SET message_id = ? WHERE id = ?').run(messageId, id);
@@ -130,6 +139,7 @@ const inviteButtons = (id: number, slots: string[]): Button[][] => [
 
 export async function proposeInvite(p: Omit<InvitePayload, 'kind'>): Promise<number | null> {
   if (!deps) return null;
+  fitsCard(inviteCardText(p));
   const info = db().prepare('INSERT INTO cards (payload, created_at) VALUES (?, ?)').run(JSON.stringify({ kind: 'invite', ...p } satisfies InvitePayload), Date.now());
   const id = Number(info.lastInsertRowid);
   const messageId = await deps.sendButtons(inviteCardText(p), inviteButtons(id, p.slots));
@@ -148,10 +158,14 @@ const MAIL_DONE: Record<string, string> = {
 };
 
 /** A tap on a draft or invite card. Returns the new card text (buttons gone). */
-export async function handleCardButton(data: string): Promise<{ text: string; toast: string; buttons?: Button[][] }> {
+export async function handleCardButton(data: string, messageId?: number): Promise<{ text: string; toast: string; buttons?: Button[][] }> {
   const m = /^(dr|iv):(\d{1,9}):([sedx0-2])$/.exec(data);
   const c = m ? getCard(Number(m[2])) : null;
-  if (!m || !c || !deps) return { text: 'This card is no longer open.', toast: 'No longer open' };
+  // The button must sit on this card's own message: after a restore the
+  // database hands out ids again, and an older message's button would
+  // otherwise act on a newer card. (Telegram never reuses message ids.)
+  const foreign = !!c && c.messageId !== null && messageId !== undefined && c.messageId !== messageId;
+  if (!m || !c || !deps || foreign) return { text: 'This card is no longer open.', toast: 'No longer open' };
   if (c.status !== 'open' && c.status !== 'editing') {
     const label = MAIL_DONE[c.status] ?? `✉️ *${c.status[0]!.toUpperCase()}${c.status.slice(1)}*`;
     return { text: c.payload.kind === 'mail' ? mailCardText(c.payload.mail, label) : `${inviteCardText(c.payload)}\n\n_(${c.status})_`, toast: `Already ${c.status}` };
@@ -182,6 +196,8 @@ export async function handleCardButton(data: string): Promise<{ text: string; to
     const slot = p.slots[Number(m[3])];
     const buttons = inviteButtons(c.id, p.slots);
     if (!slot) return { text: inviteCardText(p), toast: 'Unknown slot', buttons };
+    // A slot that has begun (the card was tapped late) is no invitation any more.
+    if (Date.parse(slot) <= Date.now()) return { text: inviteCardText(p), toast: 'That time has passed — ask me for new slots', buttons };
     if (!checkRateLimit('tool:send_mail', 20, 60 * 60_000)) return { text: inviteCardText(p), toast: 'Limit: 20 mails per hour — try later', buttons };
     setStatus(c.id, 'sending');
     const start = new Date(slot), end = new Date(start.getTime() + p.minutes * 60_000);

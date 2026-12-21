@@ -16,11 +16,12 @@ import { ensureSharedDir, sharedMode, writeNewFile } from './security.js';
 import { ownerOkIfTainted } from './approvals.js';
 import { extname, join } from 'node:path';
 import { getDb, getKv, setKv, logAudit, loadSettings } from './store.js';
-import type { RunState } from './types.js';
-import { addTask } from './tasks.js';
+import type { Button, RunState } from './types.js';
+import { addTask, realDate } from './tasks.js';
 import { driveWritable, driveUpload, safeRemotePath } from './connectors/drive.js';
 import { log } from './logger.js';
 import type { ScanOutcome } from './scan.js';
+import { toolText as text } from './types.js';
 
 export const CATEGORIES = [
   'groceries', 'dining', 'transport', 'travel', 'housing', 'utilities', 'health', 'shopping',
@@ -75,7 +76,7 @@ const ROW = `id, kind, vendor, date, total, currency, tax, category, payment_met
   remind, paid_at AS paidAt, warranty_until AS warrantyUntil`;
 
 export function slug(s: string, max = 30): string {
-  return s.normalize('NFKD').replace(/[̀-ͯ]/g, '').replace(/[^A-Za-z0-9]+/g, '-')
+  return s.normalize('NFKD').replace(/[\u0300-\u036f]/g, '').replace(/[^A-Za-z0-9]+/g, '-')
     .replace(/^-+|-+$/g, '').slice(0, max) || 'unknown';
 }
 
@@ -163,7 +164,8 @@ export function totals(rows: Receipt[]): string {
 function csvCell(v: unknown): string {
   let s = v === null || v === undefined ? '' : String(v);
   // Spreadsheet formula injection: a vendor name like "=HYPERLINK(...)".
-  if (/^[=+\-@\t\r]/.test(s)) s = `'${s}`;
+  // Numbers stay numbers (a refund of -12.5 must not become text).
+  if (typeof v !== 'number' && /^[=+\-@\t\r]/.test(s)) s = `'${s}`;
   return /[",\n;]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
 }
 
@@ -185,14 +187,6 @@ export function deleteReceipt(id: number): Receipt | null {
   return r;
 }
 
-const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/;
-
-function validDate(d: string): boolean {
-  if (!ISO_DATE.test(d)) return false;
-  const t = new Date(`${d}T12:00:00Z`);
-  return !Number.isNaN(t.getTime()) && t.toISOString().slice(0, 10) === d;
-}
-
 /** One line for the owner: "🧾 REWE · 23.45 EUR · groceries · 12 Dec 2026". */
 export function confirmationLine(r: Receipt): string {
   const d = new Date(`${r.date}T12:00:00Z`).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC' });
@@ -207,7 +201,7 @@ export function confirmationLine(r: Receipt): string {
 // before the due date · 💶 paid · 🛡 2-year warranty · ↩️ undo. Reminders and
 // warranty notes come from the heartbeat (receiptReminders).
 
-type CardSender = (text: string, buttons: Array<Array<{ text: string; data: string }>>) => Promise<unknown>;
+type CardSender = (text: string, buttons: Button[][]) => Promise<unknown>;
 let cardSender: CardSender | null = null;
 export function initReceiptCards(send: CardSender | null): void { cardSender = send; }
 
@@ -224,8 +218,8 @@ export function addMonths(date: string, months: number): string {
   return d.toISOString().slice(0, 10);
 }
 
-export function cardButtons(r: Receipt): Array<Array<{ text: string; data: string }>> {
-  const row: Array<{ text: string; data: string }> = [];
+export function cardButtons(r: Receipt): Button[][] {
+  const row: Button[] = [];
   if (r.dueDate && !r.paidAt) row.push({ text: r.remind ? '📅 Reminder on' : '📅 Remind me', data: `rc:${r.id}:r` });
   if (r.kind === 'invoice' && !r.paidAt) row.push({ text: '💶 Paid', data: `rc:${r.id}:p` });
   if (r.kind === 'invoice' && !r.paidAt) row.push({ text: '✅ Task', data: `rc:${r.id}:t` });
@@ -245,7 +239,7 @@ export function cardText(r: Receipt): string {
 }
 
 /** Send the card; false when no chat is wired up (tests, CLI). */
-export function sendCard(r: Receipt, note = ''): boolean {
+function sendCard(r: Receipt, note = ''): boolean {
   if (!cardSender) return false;
   cardSender(cardText(r) + (note ? `\n${note}` : ''), cardButtons(r))
     .catch(err => log.warn({ context: 'receipts', err: (err as Error).message }, 'Receipt card failed'));
@@ -253,7 +247,7 @@ export function sendCard(r: Receipt, note = ''): boolean {
 }
 
 /** A card button. Returns the new card (text + buttons) or a short answer. */
-export function handleReceiptButton(data: string): { text: string; buttons?: Array<Array<{ text: string; data: string }>> } {
+export function handleReceiptButton(data: string): { text: string; buttons?: Button[][] } {
   const m = /^rc:(\d{1,9}):([rpwut])$/.exec(data);
   const r = m ? getReceipt(Number(m[1])) : null;
   if (!m || !r) return { text: 'This receipt is no longer in the archive.' };
@@ -281,14 +275,14 @@ export function handleReceiptButton(data: string): { text: string; buttons?: Arr
  * Due reminders (the day before, from 9:00) and warranty notes (30 days
  * before the end). Each fires once. Returns cards to send.
  */
-export function receiptReminders(now = new Date()): Array<{ text: string; buttons: Array<Array<{ text: string; data: string }>> }> {
+export function receiptReminders(now = new Date()): Array<{ text: string; buttons: Button[][] }> {
   if (now.getHours() < 9 || now.getHours() >= 21) return [];
   const iso = (t: Date) => `${t.getFullYear()}-${String(t.getMonth() + 1).padStart(2, '0')}-${String(t.getDate()).padStart(2, '0')}`;
   const today = iso(now);
   const tomorrow = iso(new Date(now.getTime() + 86400_000));
   const in30 = iso(new Date(now.getTime() + 30 * 86400_000));
   const d = db();
-  const out: Array<{ text: string; buttons: Array<Array<{ text: string; data: string }>> }> = [];
+  const out: Array<{ text: string; buttons: Button[][] }> = [];
   const due = d.prepare(`SELECT ${ROW} FROM receipts WHERE remind = 1 AND paid_at IS NULL AND reminded_at IS NULL
     AND due_date IS NOT NULL AND due_date <= ? LIMIT 10`).all(tomorrow) as Receipt[];
   for (const r of due) {
@@ -310,9 +304,9 @@ export type FileResult = { ok: true; receipt: Receipt; message: string; carded: 
 
 /** Validate, check for duplicates, archive, and copy to the cloud folder. */
 export function fileChecked(dataDir: string, a: FileReceiptInput, allowDuplicate: boolean): FileResult {
-  if (!validDate(a.date)) return { ok: false, message: 'date must be a real date as YYYY-MM-DD. If it is unreadable, ask the owner.' };
-  if (a.dueDate && !validDate(a.dueDate)) return { ok: false, message: 'dueDate must be YYYY-MM-DD.' };
-  if (a.warrantyUntil && !validDate(a.warrantyUntil)) return { ok: false, message: 'warrantyUntil must be YYYY-MM-DD.' };
+  if (!realDate(a.date)) return { ok: false, message: 'date must be a real date as YYYY-MM-DD. If it is unreadable, ask the owner.' };
+  if (a.dueDate && !realDate(a.dueDate)) return { ok: false, message: 'dueDate must be YYYY-MM-DD.' };
+  if (a.warrantyUntil && !realDate(a.warrantyUntil)) return { ok: false, message: 'warrantyUntil must be YYYY-MM-DD.' };
   if (a.kind !== 'document' && (a.total === undefined || !a.currency)) {
     return { ok: false, message: 'Receipts and invoices need total and currency. If they are unreadable, ask the owner.' };
   }
@@ -355,8 +349,6 @@ export function receiptTools(ctx: {
   scan?: (path: string, opts: { allowDuplicate?: boolean }) => Promise<ScanOutcome>;
 }): Array<SdkMcpToolDefinition<any>> { // eslint-disable-line @typescript-eslint/no-explicit-any
   const { state, dataDir } = ctx;
-  const text = (t: string) => ({ content: [{ type: 'text' as const, text: t }] });
-  const mainOnly = () => state.currentGroupFolder === 'main' ? null : text('Receipts are only available in the main chat.');
 
   return [
     tool(
@@ -382,7 +374,6 @@ export function receiptTools(ctx: {
         allowDuplicate: z.boolean().optional().describe('Set true only after the owner confirmed a suspected duplicate'),
       },
       async (a) => {
-        const deny = mainOnly(); if (deny) return deny;
         const checked = ctx.isAllowedOutboundFile(a.sourcePath);
         if (!checked.ok) return text(`Cannot file: ${checked.reason}`);
         const { allowDuplicate, ...input } = a;
@@ -399,7 +390,6 @@ export function receiptTools(ctx: {
         allowDuplicate: z.boolean().optional().describe('Set true only after the owner confirmed a suspected duplicate'),
       },
       async (a) => {
-        const deny = mainOnly(); if (deny) return deny;
         const checked = ctx.isAllowedOutboundFile(a.path);
         if (!checked.ok) return text(`Cannot read: ${checked.reason}`);
         const r = await ctx.scan!(checked.path, { allowDuplicate: a.allowDuplicate });
@@ -428,8 +418,7 @@ export function receiptTools(ctx: {
         kind: z.enum(DOC_KINDS).optional(),
       },
       async (a) => {
-        const deny = mainOnly(); if (deny) return deny;
-        if ((a.from && !validDate(a.from)) || (a.to && !validDate(a.to))) return text('Dates must be YYYY-MM-DD.');
+        if ((a.from && !realDate(a.from)) || (a.to && !realDate(a.to))) return text('Dates must be YYYY-MM-DD.');
         const rows = listReceipts(a);
         if (!rows.length) return text('Nothing filed for that filter.');
         const list = rows.slice(0, 60).map(r =>
@@ -442,8 +431,7 @@ export function receiptTools(ctx: {
       'Export filed receipts as a CSV file (for taxes or an accountant). Send it with send_file afterwards.',
       { from: z.string(), to: z.string(), category: z.enum(CATEGORIES).optional() },
       async (a) => {
-        const deny = mainOnly(); if (deny) return deny;
-        if (!validDate(a.from) || !validDate(a.to)) return text('Dates must be YYYY-MM-DD.');
+        if (!realDate(a.from) || !realDate(a.to)) return text('Dates must be YYYY-MM-DD.');
         const rows = listReceipts({ ...a, limit: 100_000 });
         const dir = join(dataDir, 'tmp');
         ensureSharedDir(dir);
@@ -457,7 +445,6 @@ export function receiptTools(ctx: {
       'Remove a filed receipt (when the owner says it was wrong or a duplicate). Deletes the local copy, not the drive copy.',
       { id: z.number().int().positive() },
       async (a) => {
-        const deny = mainOnly(); if (deny) return deny;
         const found = getReceipt(a.id);
         if (!found) return text(`No receipt #${a.id}.`);
         if (!await ownerOkIfTainted(state, `Delete receipt #${a.id}`, confirmationLine(found))) return text('Not done: the owner did not approve.');

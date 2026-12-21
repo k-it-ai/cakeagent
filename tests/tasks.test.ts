@@ -4,9 +4,8 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { initDb, closeDb } from '../src/store.js';
-import { addTask, listTasks, completeTask, updateTask, snoozeTask, tasksView, handleTaskButton, taskLine, validDay, taskTools } from '../src/tasks.js';
+import { addTask, listTasks, completeTask, updateTask, snoozeTask, tasksView, handleTaskButton, taskLine, realDate, taskTools } from '../src/tasks.js';
 import { fileReceipt, handleReceiptButton, cardButtons } from '../src/receipts.js';
-import type { RunState } from '../src/types.js';
 
 let tmp: string;
 before(() => { tmp = mkdtempSync(join(tmpdir(), 'cakeagent-tasks-')); initDb(tmp); });
@@ -17,7 +16,7 @@ const day = (d: Date) => d.toISOString().slice(0, 10);
 test('tasks: add validates, cleans and de-duplicates', () => {
   assert.equal(addTask({ kind: 'todo', title: '   ' }), 'A task needs a title.');
   assert.equal(addTask({ kind: 'todo', title: 'x', due: '2026-02-30' }), 'due must be YYYY-MM-DD.');
-  assert.ok(validDay('2028-02-29') && !validDay('2027-02-29') && !validDay('29.02.2028'));
+  assert.ok(realDate('2028-02-29') && !realDate('2027-02-29') && !realDate('29.02.2028'));
   const t = addTask({ kind: 'todo', title: 'Call\nthe landlord\u0007', due: '2026-12-18' });
   assert.ok(typeof t !== 'string');
   assert.equal(t.title, 'Call the landlord');
@@ -68,12 +67,8 @@ test('tasks: /tasks view and buttons', () => {
   assert.equal(handleTaskButton('tk:abc:d'), 'Unknown action.');
 });
 
-test('tasks: tools are main-chat only', async () => {
-  const group: RunState = { currentGroupFolder: 'family' } as RunState;
-  const add = taskTools(group).find(t => t.name === 'task_add')!;
-  const r = await add.handler({ kind: 'todo', title: 'Buy milk' }, {});
-  assert.match(r.content[0].text, /only available in the main chat/);
-  const main = taskTools({ currentGroupFolder: 'main' } as RunState).find(t => t.name === 'task_add')!;
+test('tasks: task_add tracks a task', async () => {
+  const main = taskTools().find(t => t.name === 'task_add')!;
   const ok = await main.handler({ kind: 'todo', title: 'Buy milk' }, {});
   assert.match(ok.content[0].text, /^Tracked: ✅ #\d+ Buy milk/);
 });

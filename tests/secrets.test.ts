@@ -87,6 +87,28 @@ test('secrets: capture stores the next message, deletes it, never passes it on',
   assert.equal(await interceptSecret('42', 'normal message', 12), false, 'capture is over');
 });
 
+test('secrets: a capture ends with the run that asked (Stop), so the next message is normal', async () => {
+  fakeChat();
+  const { createRunState, endOwnerWaits } = await import('../src/types.js');
+  const state = createRunState();
+  const p = requestSecret('42', 'vapi_api_key', 'Vapi key', '', state);
+  await new Promise(r => setImmediate(r));
+  assert.equal(captureActive('42'), true);
+  endOwnerWaits(state);
+  assert.equal(await p, 'cancelled');
+  assert.equal(captureActive('42'), false);
+  assert.equal(await interceptSecret('42', 'remind me to call Anna', 13), false);
+});
+
+test('secrets: a sign-in page shared from the browser keeps only its address', async () => {
+  fakeChat();
+  const p = requestSecret('42', 'oauth_reply', 'the address of that page', '');
+  await new Promise(r => setImmediate(r));
+  assert.equal(await interceptSecret('42', 'Cannot connect\nhttp://127.0.0.1:53683/callback?code=c0de&state=s7', 20), true);
+  assert.equal(await p, 'saved');
+  assert.equal(getSecret('oauth_reply'), 'http://127.0.0.1:53683/callback?code=c0de&state=s7');
+});
+
 test('secrets: /cancel is swallowed; other commands end capture and still run', async () => {
   fakeChat();
   let p = requestSecret('42', 'sip_password', 'SIP password', '');
@@ -142,4 +164,22 @@ test('secrets: a new capture ends the old one; the old timeout cannot drop the n
   assert.equal(captureActive('42'), true, 'still capturing after the first timeout passed');
   assert.equal(await interceptSecret('42', 'pw_0123456789', 9), true, 'the secret is still intercepted');
   assert.equal(await second, 'saved');
+});
+
+test('scrubSecrets: also the URL-, form- and HTML-encoded value', async () => {
+  const { scrubSecrets } = await import('../src/secrets.js');
+  const pw = 'Ab3#k!x y&<';
+  const out = scrubSecrets(`q=${encodeURIComponent(pw)} f=${encodeURIComponent(pw).replace(/%20/g, '+')} h=Ab3#k!x y&amp;&lt; raw=${pw}`, [pw]);
+  assert.equal(out, 'q=[secret] f=[secret] h=[secret] raw=[secret]');
+});
+
+test('ask_secret: a background task never takes the owner\'s next message', async () => {
+  const { secretTools, captureActive } = await import('../src/secrets.js');
+  const { createRunState } = await import('../src/types.js');
+  for (const extra of [{ scheduleId: 3 }, { allowedTools: ['mcp__cakeagent__ask_secret'] }]) {
+    const ask = secretTools(Object.assign(createRunState(), extra), '7').find(t => t.name === 'ask_secret')!;
+    const r = await ask.handler({ name: 'some_key', label: 'Some key' } as never, {}) as { content: Array<{ text: string }> };
+    assert.match(r.content[0]!.text, /Not in a background task/);
+    assert.equal(captureActive('7'), false);
+  }
 });

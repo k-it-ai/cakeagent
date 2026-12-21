@@ -22,24 +22,29 @@ export interface Upstream {
   tokenPrefix: string;
 }
 
-/** Where the real key goes, or null when there is no key in the environment to keep back. */
+/** Every variable that may hold a model credential: never handed to Claude Code as is. */
+export const CREDENTIAL_ENV = ['ANTHROPIC_API_KEY', 'CLAUDE_CODE_OAUTH_TOKEN', 'ANTHROPIC_AUTH_TOKEN'] as const;
+
+/**
+ * Where the real key goes, or null when there is no key in the environment to
+ * keep back. Any credential that is set is relayed, also one that does not
+ * fit the base URL: otherwise Claude Code would get it as it is.
+ */
 export function relayUpstream(env: NodeJS.ProcessEnv = process.env): Upstream | null {
-  const provider = detectProvider(env);
   const base = (env.ANTHROPIC_BASE_URL || 'https://api.anthropic.com').replace(/\/+$/, '');
-  if (provider === 'openrouter' && env.ANTHROPIC_AUTH_TOKEN) {
-    return { envName: 'ANTHROPIC_AUTH_TOKEN', header: 'authorization', secret: env.ANTHROPIC_AUTH_TOKEN, base, tokenPrefix: '' };
-  }
-  if (provider === 'api' && env.ANTHROPIC_API_KEY) {
-    return { envName: 'ANTHROPIC_API_KEY', header: 'x-api-key', secret: env.ANTHROPIC_API_KEY, base, tokenPrefix: '' };
-  }
-  if (provider === 'subscription' && env.CLAUDE_CODE_OAUTH_TOKEN) {
-    return { envName: 'CLAUDE_CODE_OAUTH_TOKEN', header: 'authorization', secret: env.CLAUDE_CODE_OAUTH_TOKEN, base, tokenPrefix: 'sk-ant-oat01-' };
-  }
-  return null;
+  const envName = detectProvider(env) === 'openrouter' && env.ANTHROPIC_AUTH_TOKEN
+    ? 'ANTHROPIC_AUTH_TOKEN' : CREDENTIAL_ENV.find(name => env[name]);
+  if (!envName) return null;
+  return {
+    envName, base, secret: env[envName]!,
+    header: envName === 'ANTHROPIC_API_KEY' ? 'x-api-key' : 'authorization',
+    tokenPrefix: envName === 'CLAUDE_CODE_OAUTH_TOKEN' ? 'sk-ant-oat01-' : '',
+  };
 }
 
-/** Every variable that may hold a model credential: never handed to Claude Code as is. */
-export const CREDENTIAL_ENV = ['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN'] as const;
+// All a run needs. The real key can do more (files, batches, account data),
+// so nothing else is passed on.
+const MODEL_PATH = /^\/v1\/(?:messages(?:\/count_tokens)?|models(?:\/\w[\w.:-]*)*)(?:\?|$)/;
 
 const DROP = new Set(['host', 'connection', 'authorization', 'x-api-key']);
 const tokens = new Set<string>();
@@ -57,15 +62,27 @@ function handle(req: IncomingMessage, res: ServerResponse): void {
       .end('{"type":"error","error":{"type":"authentication_error","message":"invalid relay token"}}');
     return;
   }
+  if (!hello && !MODEL_PATH.test(req.url!)) {
+    log.warn({ context: 'keyrelay', method: req.method, path: req.url!.split('?')[0]!.slice(0, 100) }, 'Not a model request: refused');
+    res.writeHead(404, { 'content-type': 'application/json' })
+      .end('{"type":"error","error":{"type":"not_found_error","message":"the relay only passes on model requests"}}');
+    return;
+  }
   const headers = Object.fromEntries(Object.entries(req.headers).filter(([k]) => !DROP.has(k)));
   if (!hello) headers[up.header] = up.header === 'authorization' ? `Bearer ${up.secret}` : up.secret;
-  // Host and port come from the provider's address, never from the request:
-  // whatever the request names stays a path on the provider's server.
+  // Host and port come from the provider's address, never from the request.
   const base = new URL(up.base);
   const out = (base.protocol === 'https:' ? httpsRequest : httpRequest)({
     host: base.hostname, port: base.port || undefined, method: req.method, headers,
-    path: base.pathname.replace(/\/+$/, '') + (req.url!.startsWith('/') ? '' : '/') + req.url,
-  }, answer => { res.writeHead(answer.statusCode ?? 502, answer.headers); answer.pipe(res); });
+    path: base.pathname.replace(/\/+$/, '') + req.url,
+  }, answer => {
+    res.writeHead(answer.statusCode ?? 502, answer.headers);
+    // A provider answer cut off midway must end Claude Code's request too,
+    // or it waits for the rest of the stream until the run's deadline.
+    answer.on('aborted', () => res.destroy());
+    answer.on('error', () => res.destroy());
+    answer.pipe(res);
+  });
   out.on('error', err => {
     log.warn({ context: 'keyrelay', err: err.message }, 'Relay request failed');
     if (res.headersSent) { res.destroy(); return; }
@@ -98,7 +115,8 @@ export async function leaseRelay(env: NodeJS.ProcessEnv = process.env): Promise<
   const up = relayUpstream(env);
   if (!up) return null;
   upstream = up;
-  listening ??= start();
+  // A failed start is not kept: the next run tries again.
+  listening ??= start().catch(err => { listening = null; server = null; throw err; });
   const port = await listening;
   const token = up.tokenPrefix + randomBytes(24).toString('base64url');
   tokens.add(token);

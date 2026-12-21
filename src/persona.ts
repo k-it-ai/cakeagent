@@ -1,6 +1,6 @@
 // Persona: the assistant's name and face in Telegram.
 //
-// On first start the agent introduces itself, proposes a name and draws an
+// On first start the agent introduces itself, proposes a name and draws
 // up to three avatar drafts as SVG. Code checks each SVG (no scripts, no
 // external references) and renders it to PNG with rsvg-convert; the owner
 // picks one with a button and it becomes the bot's profile photo. The bot
@@ -14,7 +14,8 @@ import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
 import { loadSettings, saveSettings, logAudit } from './store.js';
-import type { RunState } from './types.js';
+import type { Button } from './types.js';
+import { toolText as text } from './types.js';
 
 export function checkSvg(svg: string): string | null {
   if (Buffer.byteLength(svg, 'utf-8') > 100 * 1024) return 'SVG is larger than 100 KB.';
@@ -40,8 +41,10 @@ export interface PersonaDeps {
   setName(name: string): Promise<void>;
   setPhoto(pngPath: string): Promise<void>;
   sendPhoto(pngPath: string, caption?: string): Promise<void>;
-  sendButtons(text: string, buttons: Array<Array<{ text: string; data: string }>>): Promise<number>;
-  setDescription(description: string, short: string): Promise<void>;
+  sendButtons(text: string, buttons: Button[][]): Promise<number>;
+  setDescription(description: string | undefined, short: string | undefined): Promise<void>;
+  /** After the run read outside content, the owner confirms a change (ownerOkIfTainted). */
+  confirm(title: string, detail: string): Promise<boolean>;
 }
 
 // Drafts waiting for the owner's pick (av:<id>:<n>). Kept for an hour.
@@ -70,8 +73,7 @@ export async function pickAvatar(data: string): Promise<string> {
 const SHORT_RE = /^[^\r\n<>]{1,120}$/;
 const DESC_RE = /^[^<>]{1,512}$/;
 
-export function personaTools(state: RunState, dataDir: string, deps: PersonaDeps): Array<SdkMcpToolDefinition<any>> { // eslint-disable-line @typescript-eslint/no-explicit-any
-  const text = (t: string) => ({ content: [{ type: 'text' as const, text: t }] });
+export function personaTools(dataDir: string, deps: PersonaDeps): Array<SdkMcpToolDefinition<any>> { // eslint-disable-line @typescript-eslint/no-explicit-any
   return [
     tool(
       'set_persona',
@@ -86,7 +88,12 @@ export function personaTools(state: RunState, dataDir: string, deps: PersonaDeps
         shortDescription: z.string().regex(SHORT_RE).optional(),
       },
       async (a) => {
-        if (state.currentGroupFolder !== 'main') return text('Only available in the main chat.');
+        // Name and descriptions are public and outlive the run.
+        const change = [a.name && `name: ${a.name}`, a.description && `description: ${a.description}`,
+          a.shortDescription && `short description: ${a.shortDescription}`].filter(Boolean).join('\n');
+        if (change && !await deps.confirm('Change my Telegram profile', change)) {
+          return text('The owner did not approve the profile change.');
+        }
         const done: string[] = [];
         if (a.name) {
           try {
@@ -100,7 +107,7 @@ export function personaTools(state: RunState, dataDir: string, deps: PersonaDeps
         }
         if (a.description || a.shortDescription) {
           try {
-            await deps.setDescription(a.description ?? '', a.shortDescription ?? '');
+            await deps.setDescription(a.description, a.shortDescription);
             done.push('description set');
             logAudit('persona_description', (a.shortDescription ?? '').slice(0, 120));
           } catch (err) { done.push(`description not changed: ${(err as Error).message.slice(0, 150)}`); }

@@ -8,9 +8,10 @@
 // per topic. The agent reads a topic in full with read_memory when it needs
 // it. Because code writes the index, it cannot drift or grow unbounded.
 
-import { existsSync, lstatSync, mkdirSync, readdirSync, unlinkSync, openSync, fstatSync, readFileSync, closeSync, constants } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readdirSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { writeAtomic } from './store.js';
+import { readFileNoFollow } from './security.js';
 import { sanitizeMemory } from './types.js';
 
 export const TOPIC_RE = /^[a-z0-9][a-z0-9-]{0,39}$/;
@@ -33,17 +34,25 @@ export function normalizeTopic(raw: string): string | null {
   return TOPIC_RE.test(t) ? t : null;
 }
 
+/** A topic file's text; null when it is missing or not a regular file (a symlink throws). */
 function readNoFollow(path: string): string | null {
-  let fd: number | null = null;
   try {
-    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
-    if (!fstatSync(fd).isFile()) return null;
-    return readFileSync(fd, 'utf-8');
+    return readFileNoFollow(path).text;
   } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' || code === 'EINVAL') return null;
     throw err;
-  } finally {
-    if (fd !== null) closeSync(fd);
+  }
+}
+
+/** Every topic file with its raw text, in name order. */
+function* topicFiles(dataDir: string): Generator<{ topic: string; raw: string }> {
+  const dir = memoryDir(dataDir);
+  for (const name of readdirSync(dir).sort()) {
+    const m = /^([a-z0-9][a-z0-9-]{0,39})\.md$/.exec(name);
+    if (!m) continue;
+    const raw = readNoFollow(join(dir, name));
+    if (raw !== null) yield { topic: m[1]!, raw };
   }
 }
 
@@ -65,17 +74,12 @@ export function readTopic(dataDir: string, topic: string): string | null {
 }
 
 export function listTopics(dataDir: string): TopicInfo[] {
-  const dir = memoryDir(dataDir);
   const out: TopicInfo[] = [];
-  for (const name of readdirSync(dir).sort()) {
-    const m = /^([a-z0-9][a-z0-9-]{0,39})\.md$/.exec(name);
-    if (!m) continue;
-    const raw = readNoFollow(join(dir, name));
-    if (raw === null) continue;
+  for (const { topic, raw } of topicFiles(dataDir)) {
     const { summary, body } = parse(sanitizeMemory(raw));
     const dates = body.match(/\((\d{4}-\d{2}-\d{2})\)/g) ?? [];
     out.push({
-      topic: m[1]!,
+      topic,
       summary,
       facts: body.split('\n').filter(l => l.trim().startsWith('- ')).length,
       updated: dates.length ? dates[dates.length - 1]!.slice(1, -1) : '',
@@ -94,11 +98,11 @@ export function searchMemory(dataDir: string, query: string, limit = 30): string
   const words = fold(query).split(/\s+/).filter(w => w.length > 1).slice(0, 8);
   if (!words.length) return [];
   const hits: string[] = [];
-  for (const { topic } of listTopics(dataDir)) {
-    const text = readTopic(dataDir, topic) ?? '';
-    for (const line of text.split('\n')) {
+  for (const { topic, raw } of topicFiles(dataDir)) {
+    const t = fold(topic);
+    for (const line of sanitizeMemory(raw).split('\n')) {
       const l = fold(line);
-      if (line.trim() && words.every(w => l.includes(w) || fold(topic).includes(w))) {
+      if (line.trim() && words.every(w => l.includes(w) || t.includes(w))) {
         hits.push(`${topic}: ${line.replace(/^>\s*/, '').trim()}`.slice(0, 300));
         if (hits.length >= limit) return hits;
       }
@@ -151,6 +155,9 @@ export function rewriteTopic(dataDir: string, topicRaw: string, content: string,
     return { ok: true, message: `Forgot topic "${topic}".` };
   }
   const old = readTopic(dataDir, topic);
+  if (!old && listTopics(dataDir).length >= MAX_TOPICS) {
+    return { ok: false, message: `There are already ${MAX_TOPICS} topics. Merge some first.` };
+  }
   const parsed = parse(clean);
   const s = summary?.trim() || parsed.summary || (old ? parse(old).summary : '');
   if (!s) return { ok: false, message: 'Give a one-line summary for this topic.' };

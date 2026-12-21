@@ -37,19 +37,31 @@ MCP_USER="cakeagent-mcp"
 MCP_HOME="/var/lib/cakeagent-mcp"
 BASH_BIN="$(command -v bash || echo /usr/bin/bash)"
 
-# The agent may invoke only these setup.sh subcommands through sudo. In
-# particular it may not run `update` or `uninstall`: those mutate the
-# installation and are human/root operations.
+# >>> svcfiles
+# Run as the service user. umask 022: the distro's default for sudo is often
+# 002, which would leave the code writable for the agent user (same group).
+as_svc() { sudo -u "$SERVICE_USER" sh -c 'umask 022; exec "$@"' sh "$@"; }
+
+# Under the privilege split the agent user must not be able to change what the
+# bot runs. Done as the service user, which owns the files: no root on a path
+# it could swap.
+close_code() {
+  as_svc find "$INSTALL_DIR" -xdev \( -path "$INSTALL_DIR/workspace" -o -path "$INSTALL_DIR/data" -o -path "$INSTALL_DIR/agent-home" \) -prune \
+    -o -user "$SERVICE_USER" ! -type l -perm /022 -exec chmod go-w {} +
+}
+# <<< svcfiles
+
+# The orchestrator may invoke only these setup.sh subcommands through sudo,
+# each after the owner's card. Not `update` or `uninstall`: those mutate the
+# installation and are human/root operations (or a root job).
 write_sudoers() {
-  local file="/etc/sudoers.d/$SERVICE_NAME" users="$SERVICE_USER" split=""
+  local file="/etc/sudoers.d/$SERVICE_NAME" split=""
   # With the privilege split (setup.sh privsep) the agent's shell runs as
-  # $AGENT_USER: it gets the same admin helpers, and the orchestrator may
-  # start processes as it (dropping privileges, never gaining them).
+  # $AGENT_USER, which gets no sudo rights at all. The orchestrator may start
+  # processes as it (dropping privileges, never gaining them).
   if id "$AGENT_USER" &>/dev/null; then
-    users="$SERVICE_USER, $AGENT_USER"
     split="$SERVICE_USER ALL=($AGENT_USER) NOPASSWD:SETENV: ALL
-Defaults:$AGENT_USER !requiretty
-Defaults:$AGENT_USER env_keep += \"DEBIAN_FRONTEND\""
+Defaults:$AGENT_USER !requiretty"
     if id "$MCP_USER" &>/dev/null; then
       split="$split
 $SERVICE_USER ALL=($MCP_USER) NOPASSWD:SETENV: ALL
@@ -57,13 +69,12 @@ Defaults:$MCP_USER !requiretty"
     fi
   fi
   cat <<SUDOERS > "$file"
-User_Alias CAKEAGENT_USERS = $users
-CAKEAGENT_USERS ALL=(ALL) NOPASSWD: \\
+$SERVICE_USER ALL=(ALL) NOPASSWD: \\
+  $BASH_BIN $HELPER run-job *, \\
   $BASH_BIN $HELPER install-config *, \\
   $BASH_BIN $HELPER remove-config *, \\
   $BASH_BIN $HELPER certbot *, \\
   $BASH_BIN $HELPER harden-sshd, \\
-  $BASH_BIN $HELPER run-job *, \\
   $BASH_BIN $HELPER systemctl *, \\
   $BASH_BIN $HELPER apt *, \\
   $BASH_BIN $HELPER apt-get *, \\
@@ -107,10 +118,11 @@ ensure_vault() {
 }
 
 # Install the root-owned helper copy. The repository itself is owned by the
-# service user, so pointing sudoers at /opt/cakeagent/setup.sh would let a
-# compromised agent edit the helper and then execute it as root.
+# service user, so pointing sudoers (or the owner) at /opt/cakeagent/setup.sh
+# would let a compromised agent edit the helper and then have it run as root.
+# Every message that asks for a root step names $HELPER.
 install_helper() {
-  local src="${1:-$INSTALL_DIR/setup.sh}"
+  local src="$1"
   install -d -m 0755 "$HELPER_DIR"
   install -m 0755 -o root -g root "$src" "$HELPER"
   install_job_unit
@@ -137,7 +149,21 @@ TimeoutStartSec=1800
 UNIT
   systemctl daemon-reload 2>/dev/null || true
 }
-valid_job() { case " $JOBS " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
+# Exact names only: "update browser" must not pass as a substring.
+# Refuse with a reason (to stderr) and stop.
+deny() { echo "Denied: $*" >&2; exit 1; }
+
+# The service unit for this server: install dir, node binary and user filled in.
+render_unit() {  # SRC NODE_BIN NODE_DIR
+  sed -e "s|/opt/cakeagent|${INSTALL_DIR}|g" \
+      -e "s|^ExecStart=/usr/bin/node |ExecStart=${2} |" \
+      -e "s|User=cakeagent|User=${SERVICE_USER}|g" \
+      -e "s|Group=cakeagent|Group=${SERVICE_USER}|g" \
+      -e "/\[Service\]/a Environment=PATH=${3}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+      "$1"
+}
+
+valid_job() { local j; for j in $JOBS; do [ "${1:-}" = "$j" ] && return 0; done; return 1; }
 
 # apt-get install that also works on a fresh server: a new machine (or an
 # image) may have no package lists yet, or stale ones. Retries once after an
@@ -296,6 +322,16 @@ record_upstream() {
 
 # --- Shared: validate a target path for install-config / remove-config ---
 # Writes error to stderr and returns 1 on failure, 0 on success.
+# A symlinked parent (for example a sites-enabled link to /etc/ssh) must not
+# redirect a write or removal: the resolved path is checked as well.
+validate_resolved_target() {
+  local real
+  real="$(readlink -f -- "$1" 2>/dev/null || true)"
+  if [ -n "$real" ] && [ "$real" != "$1" ] && ! validate_config_path "$real"; then
+    deny "target resolves to a disallowed path: $real"
+  fi
+}
+
 validate_config_path() {
   local target="$1"
 
@@ -364,66 +400,24 @@ validate_config_path() {
 }
 
 # --- install-config: write a config file to /etc/ with path validation ---
-# Usage:
-#   sudo bash setup.sh install-config <target>                  # content from stdin
-#   sudo bash setup.sh install-config <target> <source-file>    # copy from source
-# The file-input form lets agents avoid embedding nginx-style `{...;...}` in
-# shell commands (the bash hook treats those as brace groups). Write the
-# content with the Write tool first, then install it. Sources must be in the
-# agent-writable data/tmp/ (or the service's private /tmp) so the helper cannot
-# copy settings.json, memory, the database, or conversation archives into a
-# world-readable /etc file.
+# Usage: sudo bash setup.sh install-config <target>   # content from stdin
 if [ "${1:-}" = "install-config" ]; then
   TARGET="${2:-}"
-  SOURCE="${3:-}"
   if ! validate_config_path "$TARGET"; then
     exit 1
   fi
   # Reject directory-shaped targets (trailing slash, no filename).
-  case "$TARGET" in */) echo "Denied: target must be a file, not a directory: $TARGET" >&2; exit 1 ;; esac
-  SOURCE_FD=""
-  if [ -n "$SOURCE" ]; then
-    case "$SOURCE" in *..*) echo "Denied: path traversal in source: $SOURCE" >&2; exit 1 ;; esac
-    if [ ! -f "$SOURCE" ]; then
-      echo "Source file not found: $SOURCE" >&2
-      exit 1
-    fi
-    # Open first, then verify the opened descriptor rather than re-reading a
-    # path that a same-user process could swap for a symlink to .env. This
-    # closes the realpath/read TOCTOU window.
-    exec {SOURCE_FD}< "$SOURCE"
-    SOURCE_REAL=$(readlink -f "/proc/self/fd/$SOURCE_FD")
-    case "$SOURCE_REAL" in
-      "$INSTALL_DIR"/data/tmp/*|/tmp/*) ;;
-      *) echo "Denied: source resolves outside $INSTALL_DIR/data/tmp/ or /tmp/: $SOURCE_REAL" >&2; exit 1 ;;
-    esac
-    if [ ! -f "/proc/self/fd/$SOURCE_FD" ]; then
-      echo "Denied: source is not a regular file: $SOURCE_REAL" >&2
-      exit 1
-    fi
-  fi
+  case "$TARGET" in */) deny "target must be a file, not a directory: $TARGET" ;; esac
   PARENT="$(dirname "$TARGET")"
   mkdir -p "$PARENT"
   # Validate the resolved target as well: a symlinked parent (for example a
   # sites-enabled symlink pointing at /etc/ssh) must not redirect this write.
-  TARGET_REAL="$(readlink -f -- "$TARGET" 2>/dev/null || true)"
-  if [ -n "$TARGET_REAL" ] && [ "$TARGET_REAL" != "$TARGET" ]; then
-    if ! validate_config_path "$TARGET_REAL"; then
-      echo "Denied: target resolves to a disallowed path: $TARGET_REAL" >&2
-      exit 1
-    fi
-  fi
+  validate_resolved_target "$TARGET"
   TMP="$(mktemp "${TARGET}.XXXXXX.tmp")"
   trap 'rm -f "$TMP"' EXIT
-  if [ -n "$SOURCE_FD" ]; then
-    head -c $((1024 * 1024 + 1)) <&"$SOURCE_FD" > "$TMP"
-    exec {SOURCE_FD}<&-
-  else
-    head -c $((1024 * 1024 + 1)) > "$TMP"
-  fi
+  head -c $((1024 * 1024 + 1)) > "$TMP"
   if [ "$(wc -c < "$TMP")" -gt $((1024 * 1024)) ]; then
-    echo "Denied: config content exceeds the 1 MiB limit" >&2
-    exit 1
+    deny "config content exceeds the 1 MiB limit"
   fi
   chmod 0644 "$TMP"
   mv "$TMP" "$TARGET"
@@ -444,16 +438,9 @@ if [ "${1:-}" = "remove-config" ]; then
     exit 1
   fi
   if [ ! -f "$TARGET" ]; then
-    echo "Denied: only regular files may be removed: $TARGET" >&2
-    exit 1
+    deny "only regular files may be removed: $TARGET"
   fi
-  TARGET_REAL="$(readlink -f -- "$TARGET" 2>/dev/null || true)"
-  if [ -n "$TARGET_REAL" ] && [ "$TARGET_REAL" != "$TARGET" ]; then
-    if ! validate_config_path "$TARGET_REAL"; then
-      echo "Denied: target resolves to a disallowed path: $TARGET_REAL" >&2
-      exit 1
-    fi
-  fi
+  validate_resolved_target "$TARGET"
   rm -f "$TARGET"
   echo "Removed $TARGET"
   exit 0
@@ -474,13 +461,12 @@ if [ "${1:-}" = "certbot" ]; then
   # (--pre-h, --config-d) and joined short options (-nc FILE).
   for arg in "$@"; do
     case "$arg" in
-      --pre-*|--post*|--deploy*|--renew-h*|--manual-a*|--manual-c*)
-        echo "Denied: ${arg%%=*} — use /etc/letsencrypt/renewal-hooks/{pre,deploy,post}/ via install-config instead" >&2
-        exit 1
+      # Shortest unique prefixes: --dep is --deploy-hook, --po is --post-hook.
+      --pre-*|--po*|--dep*|--renew-h*|--manual-a*|--manual-c*)
+        deny "${arg%%=*} — use /etc/letsencrypt/renewal-hooks/{pre,deploy,post}/ via install-config instead"
         ;;
       --con*|--work*|--logs*|--cert-p*|--key-p*|--chain*|--fullchain*|--csr*|--nginx-*|--apache-*|-c*|-[!-]*c*)
-        echo "Denied: ${arg%%=*} — path redirection not allowed (certbot must use default /etc/letsencrypt layout)" >&2
-        exit 1
+        deny "${arg%%=*} — path redirection not allowed (certbot must use default /etc/letsencrypt layout)"
         ;;
     esac
   done
@@ -578,7 +564,7 @@ fi
 # sudo setup.sh run-job <name> — called by the bot; starts the job unit.
 if [ "${1:-}" = "run-job" ]; then
   JOB="${2:-}"
-  if [ $# -ne 2 ] || ! valid_job "$JOB"; then echo "Denied: unknown job" >&2; exit 1; fi
+  if [ $# -ne 2 ] || ! valid_job "$JOB"; then deny "unknown job"; fi
   # Runs inside the bot's sandbox (read-only /run): only start the unit.
   if systemctl is-active --quiet "cakeagent-job@$JOB.service"; then echo "already running"; exit 0; fi
   systemctl start --no-block "cakeagent-job@$JOB.service"
@@ -589,7 +575,7 @@ fi
 # setup.sh job <name> — run by cakeagent-job@.service as root.
 if [ "${1:-}" = "job" ]; then
   JOB="${2:-}"
-  valid_job "$JOB" || { echo "unknown job" >&2; exit 1; }
+  if [ $# -ne 2 ] || ! valid_job "$JOB"; then deny "unknown job"; fi
   install -d -m 0755 -o root -g root "$JOB_DIR"
   # Run a private copy: `update` replaces the helper while it runs, and bash
   # reads scripts as it goes.
@@ -613,7 +599,8 @@ fi
 if [ "${1:-}" = "cloudtools" ]; then
   echo "🍰 Installing cloud tools..."
   apt_install restic curl
-  CUR=$(rclone version 2>/dev/null | sed -n 's/^rclone v\([0-9]*\.[0-9]*\).*/\1/p' | head -1)
+  # `|| true`: with pipefail a missing rclone (127) would end the job here.
+  CUR=$(rclone version 2>/dev/null | sed -n 's/^rclone v\([0-9]*\.[0-9]*\).*/\1/p' | head -1 || true)
   if [ -z "$CUR" ] || [ "$(printf '%s\n1.69\n' "$CUR" | sort -V | head -1)" != "1.69" ]; then
     ARCH=$(dpkg --print-architecture)
     case "$ARCH" in amd64|arm64|i386) ;; armhf) ARCH=arm-v7 ;; *) echo "❌ Unsupported architecture $ARCH" >&2; exit 1 ;; esac
@@ -629,9 +616,10 @@ if [ "${1:-}" = "cloudtools" ]; then
     dpkg -i "$TMPD/$DEB" >/dev/null
     rm -rf "$TMPD"
   fi
-  # Holds drive tokens: orchestrator only.
-  install -d -m 0700 -o "$SERVICE_USER" -g "$SERVICE_USER" "$INSTALL_DIR/data/rclone"
-  chmod 0700 "$INSTALL_DIR/data/rclone"
+  # Holds drive tokens: orchestrator only. Made as the service user: data/ is
+  # theirs, and root following a planted data/rclone symlink would hand any
+  # directory to them.
+  sudo -u "$SERVICE_USER" install -d -m 0700 "$INSTALL_DIR/data/rclone"
   echo "✅ $(rclone version | head -1), $(restic version | cut -d' ' -f1-2)"
   exit 0
 fi
@@ -652,13 +640,12 @@ if [ "${1:-}" = "browser" ]; then
   if ! grep -q "^${SERVICE_USER}:" /etc/subuid 2>/dev/null; then
     usermod --add-subuids 200000-265535 --add-subgids 200000-265535 "$SERVICE_USER"
   fi
-  # Rootless Podman needs a runtime dir for the service user.
-  loginctl enable-linger "$SERVICE_USER" 2>/dev/null || true
-  RUNTIME_DIR="/run/user/$(id -u "$SERVICE_USER")"
-  for _ in 1 2 3 4 5; do [ -d "$RUNTIME_DIR" ] && break; sleep 1; done
+  # The same runtime dir as in cakeagent.service: Podman remembers it.
+  RUNTIME_DIR="/run/$SERVICE_NAME"
+  install -d -m 0700 -o "$SERVICE_USER" -g "$SERVICE_USER" "$RUNTIME_DIR"
   sudo -u "$SERVICE_USER" env XDG_RUNTIME_DIR="$RUNTIME_DIR" HOME="$INSTALL_DIR" \
     podman build -t cakeagent-browser -f "$INSTALL_DIR/container/browser.Containerfile" "$INSTALL_DIR/container"
-  # The service sandbox only picks up the new runtime dir at start.
+  # The service looks for the image at start.
   systemctl restart "$SERVICE_NAME" 2>/dev/null || true
   echo "✅ Browser ready."
   exit 0
@@ -668,13 +655,16 @@ fi
 # .env could have been swapped for a link: refuse that, and replace the file
 # by rename (never write through a path the service user controls).
 set_env_var() {
-  local key="$1" value="$2" env="$INSTALL_DIR/.env" tmp
+  local key="$1" value="$2" env="$INSTALL_DIR/.env" tmp rest=""
   if [ -L "$env" ]; then echo "   ❌ $env is a symlink — refusing." >&2; return 1; fi
-  tmp=$(mktemp "$INSTALL_DIR/.env.XXXXXX") || return 1
-  if [ -f "$env" ]; then grep -v "^${key}=" "$env" > "$tmp" || true; fi
-  printf '%s="%s"\n' "$key" "$value" >> "$tmp"
-  chown root:root "$tmp"; chmod 600 "$tmp"
+  if [ -f "$env" ]; then rest=$(grep -v "^${key}=" "$env" || true); fi
+  # The folder belongs to the service user, who could swap a temp file for a
+  # symlink between writes. So the file is created in one step with O_EXCL
+  # (noclobber), already root-owned and 0600 (umask), and never reopened.
+  tmp="$INSTALL_DIR/.env.$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
+  ( umask 077; set -C; { [ -n "$rest" ] && printf '%s\n' "$rest"; printf '%s="%s"\n' "$key" "$value"; } > "$tmp" ) || return 1
   mv -f "$tmp" "$env"
+  if [ -L "$env" ] || [ "$(stat -c %u "$env")" != 0 ]; then rm -f "$env"; echo "   ❌ $env was tampered with — removed; run this again." >&2; return 1; fi
 }
 
 # --- Store a key from a terminal (instead of sending it in Telegram) ---
@@ -721,8 +711,8 @@ ensure_mcp_user() {
   fi
 }
 
-# --- Privilege split (human/root only) ---
-# Claude Code, its shell and external MCP servers run as $AGENT_USER. The
+# --- Privilege split (run by the installer; again to repair it) ---
+# Claude Code and its shell run as $AGENT_USER. The
 # orchestrator keeps the secrets: .env values live only in its process, and
 # data/ is closed to the agent except data/tmp and data/downloads.
 if [ "${1:-}" = "privsep" ]; then
@@ -730,18 +720,25 @@ if [ "${1:-}" = "privsep" ]; then
   command -v setfacl &>/dev/null || apt_install acl
   # Root changes owners/modes inside trees the service user can write. Stop
   # everything running as that user first, and never follow a symlink: a
-  # planted link (e.g. groups -> /etc/sudoers.d) must not get group write.
+  # planted link (e.g. workspace -> /etc/sudoers.d) must not get group write.
   systemctl stop "$SERVICE_NAME" 2>/dev/null || true
+  # Any failure from here on must not leave the bot stopped: it is the only
+  # way the owner hears about the result.
+  trap 'systemctl start "$SERVICE_NAME" 2>/dev/null || true' EXIT
   pkill -u "$SERVICE_USER" 2>/dev/null || true
   id "$AGENT_USER" &>/dev/null && { pkill -u "$AGENT_USER" 2>/dev/null || true; }
-  for p in "$INSTALL_DIR" "$INSTALL_DIR/data" "$INSTALL_DIR/groups" "$INSTALL_DIR/data/tmp" \
+  for p in "$INSTALL_DIR" "$INSTALL_DIR/data" "$INSTALL_DIR/workspace" "$INSTALL_DIR/data/tmp" \
            "$INSTALL_DIR/data/downloads" "$INSTALL_DIR/agent-home"; do
-    if [ -L "$p" ]; then echo "   ❌ $p is a symlink — refusing." >&2; systemctl start "$SERVICE_NAME"; exit 1; fi
+    if [ -L "$p" ]; then echo "   ❌ $p is a symlink — refusing." >&2; exit 1; fi
   done
   AGENT_HOME="$INSTALL_DIR/agent-home"
   if ! id "$AGENT_USER" &>/dev/null; then
     useradd --system --shell /usr/sbin/nologin --home-dir "$AGENT_HOME" --no-create-home \
       --gid "$SERVICE_USER" "$AGENT_USER"
+  fi
+  # `podman run` in the agent's shell needs an ID range of its own.
+  if ! grep -q "^${AGENT_USER}:" /etc/subuid 2>/dev/null; then
+    usermod --add-subuids 400000-465535 --add-subgids 400000-465535 "$AGENT_USER"
   fi
   # Shared trees: setgid + default ACL so both users can read what the other
   # writes, whatever the creating process's umask is.
@@ -753,19 +750,22 @@ if [ "${1:-}" = "privsep" ]; then
     find "$1" -xdev -type d -exec setfacl -m "d:g:$SERVICE_USER:rwX" {} +
   }
   share_dir "$AGENT_HOME"; chown "$AGENT_USER" "$AGENT_HOME"
-  share_dir "$INSTALL_DIR/groups"
+  share_dir "$INSTALL_DIR/workspace"
   share_dir "$INSTALL_DIR/data/tmp"
   share_dir "$INSTALL_DIR/data/downloads"
   # Code is readable, not writable. data/ is traverse-only; everything in it
   # except the two shared folders is private to the orchestrator.
   chgrp "$SERVICE_USER" "$INSTALL_DIR" "$INSTALL_DIR/data"
   chmod 750 "$INSTALL_DIR"
+  close_code
   chmod 710 "$INSTALL_DIR/data"
   find "$INSTALL_DIR/data" -xdev -mindepth 1 ! -type l ! -path "$INSTALL_DIR/data/tmp*" ! -path "$INSTALL_DIR/data/downloads*" -exec chmod go-rwx {} +
   ENV_FILE="$INSTALL_DIR/.env"
-  set_env_var CAKEAGENT_AGENT_USER "$AGENT_USER" || { systemctl start "$SERVICE_NAME"; exit 1; }
   ensure_mcp_user || exit 1
   write_sudoers || exit 1
+  # Last: the bot uses the split once this is set, so all of it must be there.
+  set_env_var CAKEAGENT_AGENT_USER "$AGENT_USER" || exit 1
+  trap - EXIT
   systemctl restart "$SERVICE_NAME"
   echo "✅ Privilege split on. Conversations start fresh (memory is kept)."
   echo "   Undo: remove CAKEAGENT_AGENT_USER from $ENV_FILE and restart."
@@ -805,7 +805,6 @@ ALLOWED_SIGNERS="/etc/cakeagent/allowed_signers"
 if [ "${1:-}" = "update" ]; then
   echo "🍰 Updating CakeAgent..."
   cd "$INSTALL_DIR"
-  as_svc() { sudo -u "$SERVICE_USER" "$@"; }
   if [ -n "$(as_svc git status --porcelain --untracked-files=no)" ]; then
     echo "   ❌ Working tree has local changes — commit or stash them first." >&2
     exit 1
@@ -823,7 +822,7 @@ if [ "${1:-}" = "update" ]; then
 
   # Pick the target in root's mirror (see root_git), never in the checkout.
   if ! install -d -m 0755 -o root -g root /etc/cakeagent 2>/dev/null || ! touch /etc/cakeagent/.writetest 2>/dev/null; then
-    echo "   ❌ Run this as root over SSH: sudo bash $INSTALL_DIR/setup.sh update" >&2
+    echo "   ❌ Run this as root over SSH: sudo bash $HELPER update" >&2
     exit 1
   fi
   rm -f /etc/cakeagent/.writetest
@@ -890,6 +889,8 @@ if [ "${1:-}" = "update" ]; then
   fi
   # Refresh the root-owned helper, sudoers, and service file. Skip if /etc is
   # read-only (e.g. invoked from inside the systemd sandbox).
+  UNIT_FILE="/etc/systemd/system/${SERVICE_NAME}.service"
+  PREV_UNIT=""
   if touch /etc/sudoers.d/.writetest 2>/dev/null; then
     rm -f /etc/sudoers.d/.writetest
     # Root-installed files come from the verified commit in root's mirror,
@@ -904,13 +905,13 @@ if [ "${1:-}" = "update" ]; then
     fi
     install_helper "$VERIFIED/setup.sh"
     ensure_packages
-    sed -e "s|/opt/cakeagent|${INSTALL_DIR}|g" \
-        -e "s|^ExecStart=/usr/bin/node |ExecStart=${NODE_BIN} |" \
-        -e "s|User=cakeagent|User=${SERVICE_USER}|g" \
-        -e "s|Group=cakeagent|Group=${SERVICE_USER}|g" \
-        -e "/\[Service\]/a Environment=PATH=${NODE_DIR}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
-        "$VERIFIED/cakeagent.service" > "/etc/systemd/system/${SERVICE_NAME}.service"
+    # Kept for a rollback: the old code may not run under the new unit.
+    if [ "$CHANGED" = 1 ] && [ -f "$UNIT_FILE" ]; then
+      PREV_UNIT=$(mktemp); cp -p "$UNIT_FILE" "$PREV_UNIT"
+    fi
+    render_unit "$VERIFIED/cakeagent.service" "$NODE_BIN" "$NODE_DIR" > "$UNIT_FILE"
     rm -rf "$VERIFIED"
+    if id "$AGENT_USER" &>/dev/null; then close_code; fi
     ensure_mcp_user || echo "   ⚠️ Could not set up the MCP user — external MCP servers keep running as $AGENT_USER." >&2
     write_sudoers || exit 1
     ensure_vault
@@ -925,19 +926,26 @@ if [ "${1:-}" = "update" ]; then
       if db_snapshot "$INSTALL_DIR/data"; then SNAP=1
       else echo "   ⚠️ Could not copy the database — going on without a copy." >&2; fi
       STAMP=$(date +%s)
-      systemctl start "$SERVICE_NAME"
-      echo "   Waiting for the agent to come up…"
       ok=0
-      for _ in $(seq 1 45); do
-        sleep 2
-        if [ -f "$HEALTH" ] && [ "$(stat -c %Y "$HEALTH")" -ge "$STAMP" ]; then ok=1; break; fi
-      done
+      # A failed start (e.g. the new unit file) takes the rollback path too.
+      if systemctl start "$SERVICE_NAME"; then
+        echo "   Waiting for the agent to come up…"
+        for _ in $(seq 1 45); do
+          sleep 2
+          if [ -f "$HEALTH" ] && [ "$(stat -c %Y "$HEALTH")" -ge "$STAMP" ]; then ok=1; break; fi
+        done
+      fi
       if [ "$ok" = 1 ]; then
+        [ -n "$PREV_UNIT" ] && rm -f "$PREV_UNIT"
         echo "✅ Updated to $TARGET_LABEL and running."
       else
         echo "   ❌ The new version did not come up within 90s."
         systemctl stop "$SERVICE_NAME" 2>/dev/null || true
         rollback
+        if [ -n "$PREV_UNIT" ]; then
+          mv -f "$PREV_UNIT" "$UNIT_FILE"
+          systemctl daemon-reload
+        fi
         if [ "$SNAP" = 1 ]; then
           if db_restore "$INSTALL_DIR/data"; then echo "   Database put back as it was before the update."
           else echo "   ⚠️ Could not put the database back — copy is in data/.pre-update." >&2; fi
@@ -983,7 +991,7 @@ if [ "${1:-}" = "uninstall" ]; then
   echo "   ✅ Service and root jobs removed"
 
   sudo rm -f "/etc/sudoers.d/$SERVICE_NAME"
-  sudo rm -rf "$HELPER_DIR" "$JOB_DIR" /etc/cakeagent /var/lib/cakeagent
+  sudo rm -rf "$HELPER_DIR" "$JOB_DIR" "/run/$SERVICE_NAME" /etc/cakeagent /var/lib/cakeagent
   sudo rm -f /etc/credstore.encrypted/cakeagent-vault /etc/credstore/cakeagent-vault
   echo "   ✅ Sudoers entry, root helper, update mirror and vault key removed"
 
@@ -1016,18 +1024,15 @@ if [ "${1:-}" = "systemctl" ]; then
   VERB="${1:-}"
   UNIT="${2:-}"
   if [ $# -gt 2 ]; then
-    echo "Denied: systemctl takes one verb and at most one unit" >&2
-    exit 1
+    deny "systemctl takes one verb and at most one unit"
   fi
   # Unit names only: a path (`systemctl enable /opt/.../x.service`) would load
   # an agent-written unit and run its ExecStart as root.
   if [ -n "$UNIT" ] && ! [[ "$UNIT" =~ ^[A-Za-z0-9][A-Za-z0-9@._:-]{0,127}$ ]]; then
-    echo "Denied: invalid unit name: $UNIT" >&2
-    exit 1
+    deny "invalid unit name: $UNIT"
   fi
   if [ -z "$UNIT" ] && [ "$VERB" != "daemon-reload" ] && [ "$VERB" != "list-units" ] && [ "$VERB" != "list-unit-files" ]; then
-    echo "Denied: systemctl $VERB needs a unit name" >&2
-    exit 1
+    deny "systemctl $VERB needs a unit name"
   fi
 
   # Always allow these read-only verbs
@@ -1041,8 +1046,7 @@ if [ "${1:-}" = "systemctl" ]; then
   # Block all operations on cakeagent unit (no self-management)
   case "$UNIT" in
     cakeagent*|"$SERVICE_NAME"*)
-      echo "Denied: operations on cakeagent unit are not allowed" >&2
-      exit 1
+      deny "operations on cakeagent unit are not allowed"
       ;;
   esac
 
@@ -1050,11 +1054,16 @@ if [ "${1:-}" = "systemctl" ]; then
   case "$VERB" in
     stop|restart|disable|enable|mask|unmask|kill)
       case "$UNIT" in
-        ssh|sshd|sshd.service|ssh.socket|sshd.socket|networking|networking.service)
-          echo "Denied: $VERB on critical unit $UNIT" >&2
-          exit 1
+        ssh|sshd|ssh.service|sshd.service|ssh.socket|sshd.socket|networking|networking.service)
+          deny "$VERB on critical unit $UNIT"
           ;;
       esac
+      ;;
+  esac
+  case "$VERB ${UNIT%.service}" in
+    stop\ nftables|stop\ firewalld|stop\ ufw|stop\ fail2ban|kill\ nftables|kill\ firewalld|kill\ ufw|kill\ fail2ban|\
+    disable\ nftables|disable\ firewalld|disable\ ufw|disable\ fail2ban|mask\ nftables|mask\ firewalld|mask\ ufw|mask\ fail2ban)
+      deny "$VERB would switch the firewall off: $UNIT"
       ;;
   esac
 
@@ -1065,8 +1074,7 @@ if [ "${1:-}" = "systemctl" ]; then
       exit $?
       ;;
     *)
-      echo "Denied: unknown systemctl verb: $VERB" >&2
-      exit 1
+      deny "unknown systemctl verb: $VERB"
       ;;
   esac
 fi
@@ -1094,19 +1102,18 @@ if [ "${1:-}" = "apt" ] || [ "${1:-}" = "apt-get" ]; then
   for arg in "$@"; do
     case "$arg" in
       -y|--yes|-q|--quiet|--no-install-recommends|--only-upgrade) continue ;;
-      -*) echo "Denied: apt option not allowed: $arg" >&2; exit 1 ;;
+      -*) deny "apt option not allowed: $arg" ;;
     esac
     if [ "$VERB" = "search" ]; then
-      [[ "$arg" =~ ^[A-Za-z0-9.+_-]{1,64}$ ]] || { echo "Denied: invalid search term: $arg" >&2; exit 1; }
+      [[ "$arg" =~ ^[A-Za-z0-9.+_-]{1,64}$ ]] || deny "invalid search term: $arg"
     elif ! apt_pkg_ok "$arg"; then
-      echo "Denied: not a plain package name: $arg" >&2
-      exit 1
+      deny "not a plain package name: $arg"
     fi
     PKGS+=("$arg")
   done
   case "$VERB" in
     update|autoclean)
-      [ ${#PKGS[@]} -eq 0 ] || { echo "Denied: apt $VERB takes no arguments" >&2; exit 1; }
+      [ ${#PKGS[@]} -eq 0 ] || deny "apt $VERB takes no arguments"
       DEBIAN_FRONTEND=noninteractive apt-get "$VERB" -q
       exit $?
       ;;
@@ -1117,45 +1124,19 @@ if [ "${1:-}" = "apt" ] || [ "${1:-}" = "apt-get" ]; then
     install|upgrade|full-upgrade|dist-upgrade|remove|purge|autoremove)
       for pkg in "${PKGS[@]}"; do
         if apt_critical "$pkg"; then
-          echo "Denied: critical package: $pkg" >&2
-          exit 1
+          deny "critical package: $pkg"
         fi
       done
       if [ "$VERB" = "install" ] && [ ${#PKGS[@]} -eq 0 ]; then
-        echo "Denied: apt install needs at least one package" >&2
-        exit 1
+        deny "apt install needs at least one package"
       fi
       DEBIAN_FRONTEND=noninteractive apt-get "$VERB" -y "${PKGS[@]}"
       exit $?
       ;;
     *)
-      echo "Denied: unknown apt verb: $VERB" >&2
-      exit 1
+      deny "unknown apt verb: $VERB"
       ;;
   esac
-fi
-
-# --- nft: safe nftables wrapper ---
-# Allows rule/chain/set add/delete/list. Blocks flush/delete table.
-if [ "${1:-}" = "nft" ]; then
-  shift
-  for arg in "$@"; do
-    case "$arg" in
-      -f|--file|--file=*|-f*|-I|--includepath|--includepath=*|-I*|-i|--interactive|*include*)
-        echo "Denied: nft $arg (loading files is not allowed; add rules one by one or use install-config for /etc/nftables.d/)" >&2
-        exit 1
-        ;;
-    esac
-  done
-  # nft takes a command as one argument too, several separated by ';', and
-  # options before it: look at all of it, not just $1.
-  ALL=" $* "
-  if [[ "$ALL" =~ [[:space:]\;]flush[[:space:]\;] ]] || [[ "$ALL" =~ [[:space:]\;](delete|destroy)[[:space:]]+table ]]; then
-    echo "Denied: nft flush / delete table not allowed (delete single rules, chains or sets instead)" >&2
-    exit 1
-  fi
-  nft "$@"
-  exit $?
 fi
 
 # 0 when a port spec covers SSH: 22, 22/tcp, 20:30, 21,22, ssh, OpenSSH.
@@ -1173,6 +1154,38 @@ covers_ssh() {
   return 1
 }
 
+# --- nft: safe nftables wrapper ---
+# Allows rule/chain/set add/delete/list. Blocks flush/delete table, port 22 rules.
+if [ "${1:-}" = "nft" ]; then
+  shift
+  for arg in "$@"; do
+    case "$arg" in
+      -f|--file|--file=*|-f*|-I|--includepath|--includepath=*|-I*|-i|--interactive|*include*)
+        deny "nft $arg (loading files is not allowed; add rules one by one or use install-config for /etc/nftables.d/)"
+        ;;
+    esac
+  done
+  # nft takes a command as one argument too, several separated by ';', and
+  # options before it: look at all of it, not just $1.
+  ALL=" $* "
+  if [[ "$ALL" =~ [[:space:]\;]flush[[:space:]\;] ]] || [[ "$ALL" =~ [[:space:]\;](delete|destroy)[[:space:]]+table ]]; then
+    deny "nft flush / delete table not allowed (delete single rules, chains or sets instead)"
+  fi
+  # Every value after the first port match: 22, 20-30, { 22, 80 }, ssh.
+  if [[ "${ALL,,}" =~ (dport|sport|proto-dst|proto-src)(.*) ]]; then
+    PORTS=$(sed -E 's/[[:space:]]*-[[:space:]]*/-/g' <<< "${BASH_REMATCH[2]}")
+    if [[ "$PORTS" =~ [\<\>]|[[:space:]](lt|gt|le|ge)[[:space:]]|[[:space:],\{]0[0-9x] ]]; then
+      deny "nft port comparison or hex/octal port (write plain ports or a range such as 8000-8010)"
+    fi
+    read -ra PORTS <<< "${PORTS//[^a-z0-9\/-]/ }"
+    for p in "${PORTS[@]}"; do
+      if covers_ssh "$p"; then deny "nft rule touching port 22"; fi
+    done
+  fi
+  nft "$@"
+  exit $?
+fi
+
 # --- iptables / ip6tables: safe wrapper ---
 # Blocks -F/-X/-Z (flush/delete/zero) and -P ACCEPT (default accept policy)
 if [ "${1:-}" = "iptables" ] || [ "${1:-}" = "ip6tables" ]; then
@@ -1184,23 +1197,20 @@ if [ "${1:-}" = "iptables" ] || [ "${1:-}" = "ip6tables" ]; then
     case "$arg" in
       # Joined short options count too: -vF is a flush.
       -[FXZ]*|-[!-]*[FXZ]*|--flush|--delete-chain|--zero)
-        echo "Denied: $CMD $arg (flush/delete/zero not allowed)" >&2
-        exit 1
+        deny "$CMD $arg (flush/delete/zero not allowed)"
         ;;
-      --modprobe|--modprobe=*|-M)
-        echo "Denied: $CMD $arg (runs a program as root)" >&2
-        exit 1
+      # Also abbreviated (--modp=X) and joined (-M/x, -nM/x).
+      --modp*|-M*|-[!-]*M*)
+        deny "$CMD $arg (runs a program as root)"
         ;;
       -P|-[!-]*P|--policy)
         if [ "${ARGS[$((i + 2))]:-}" = "ACCEPT" ]; then
-          echo "Denied: $CMD -P ... ACCEPT (default accept policy not allowed)" >&2
-          exit 1
+          deny "$CMD -P ... ACCEPT (default accept policy not allowed)"
         fi
         ;;
       --dport|--sport|--dports|--sports|--destination-port|--source-port|--destination-ports|--source-ports)
         if covers_ssh "${ARGS[$((i + 1))]:-}"; then
-          echo "Denied: $CMD rule touching port 22" >&2
-          exit 1
+          deny "$CMD rule touching port 22"
         fi
         ;;
     esac
@@ -1229,52 +1239,52 @@ if [ "${1:-}" = "ufw" ]; then
       exit $?
       ;;
     enable|disable|reset)
-      echo "Denied: ufw $VERB not allowed" >&2
-      exit 1
+      deny "ufw $VERB not allowed"
       ;;
     allow|deny|limit|reject|delete|route|insert)
       # Port 22 in any form (22/tcp, 20:30, 21,22, ssh, OpenSSH).
       for arg in "$@"; do
         if covers_ssh "$arg"; then
-          echo "Denied: ufw rule on port 22" >&2
-          exit 1
+          deny "ufw rule on port 22"
         fi
       done
       # "delete 3" could be the SSH rule: name the rule instead.
       if [ "$VERB" = "delete" ] && [[ "${1:-}" =~ ^[0-9]+$ ]]; then
-        echo "Denied: ufw delete <number> — delete by rule, e.g. ufw delete allow 80/tcp" >&2
-        exit 1
+        deny "ufw delete <number> — delete by rule, e.g. ufw delete allow 80/tcp"
       fi
       ufw "$VERB" "$@"
       exit $?
       ;;
     default)
       if [ "${1:-}" = "allow" ]; then
-        echo "Denied: ufw default allow not allowed" >&2
-        exit 1
+        deny "ufw default allow not allowed"
       fi
       ufw "$VERB" "$@"
       exit $?
       ;;
     *)
-      echo "Denied: unknown ufw verb: $VERB" >&2
-      exit 1
+      deny "unknown ufw verb: $VERB"
       ;;
   esac
 fi
 
 # --- firewall-cmd: safe wrapper ---
-# Allows zone/port/service management. Blocks panic-on, remove-service=ssh, remove-port=22, set-default-zone=trusted.
+# Allows zone/port/service management. Blocks panic-on, removing SSH, changing
+# the default zone, interfaces/sources, rich rules and direct rules. Options
+# are matched by prefix (the parser takes abbreviations), and a value may be
+# joined (--opt=v) or the next argument (--opt v).
 if [ "${1:-}" = "firewall-cmd" ]; then
   shift
-  for arg in "$@"; do
-    case "$arg" in
-      --panic-on|--remove-service=ssh|--remove-port=22*|--set-default-zone=*|\
-      --add-interface*|--change-interface*|--change-zone*|--add-source*|--change-source*|\
-      --*rich-rule*|--direct|--passthrough*|--*from-file*|--path-*|*modprobe*)
-        echo "Denied: firewall-cmd $arg" >&2
-        exit 1
-        ;;
+  ARGS=("$@")
+  for i in "${!ARGS[@]}"; do
+    arg="${ARGS[$i]}"
+    key="${arg%%=*}"
+    if [[ "$arg" == *=* ]]; then val="${arg#*=}"; else val="${ARGS[$((i + 1))]:-}"; fi
+    case "$key" in
+      --panic-on*|--set-def*|--add-int*|--change-i*|--change-z*|--add-sou*|--change-s*|\
+      --*rich*|--dir*|--pas*|--*from-f*|--path*|*modprobe*) deny "firewall-cmd $arg" ;;
+      --remove-se*) [ "${val,,}" = ssh ] && deny "firewall-cmd $arg" ;;
+      --remove-po*) covers_ssh "$val" && deny "firewall-cmd $arg" ;;
     esac
   done
   firewall-cmd "$@"
@@ -1289,13 +1299,11 @@ if [ "${1:-}" = "fail2ban-client" ]; then
   [ $# -gt 0 ] && shift
   case "$VERB" in
     stop)
-      echo "Denied: fail2ban-client stop not allowed" >&2
-      exit 1
+      deny "fail2ban-client stop not allowed"
       ;;
     unban)
       if [ "${1:-}" = "--all" ]; then
-        echo "Denied: fail2ban-client unban --all not allowed" >&2
-        exit 1
+        deny "fail2ban-client unban --all not allowed"
       fi
       fail2ban-client "$VERB" "$@"
       exit $?
@@ -1305,25 +1313,23 @@ if [ "${1:-}" = "fail2ban-client" ]; then
       # and friends define commands fail2ban later runs as root.
       case "${2:-}" in
         banip|unbanip|addignoreip|delignoreip) ;;
-        *) echo "Denied: fail2ban-client set ${2:-} (only banip/unbanip/addignoreip/delignoreip)" >&2; exit 1 ;;
+        *) deny "fail2ban-client set ${2:-} (only banip/unbanip/addignoreip/delignoreip)" ;;
       esac
       if [ $# -ne 3 ] || ! [[ "$3" =~ ^[0-9A-Fa-f:.]+(/[0-9]{1,3})?$ ]] || ! [[ "$1" =~ ^[A-Za-z0-9_-]+$ ]]; then
-        echo "Denied: usage: fail2ban-client set <jail> banip|unbanip|addignoreip|delignoreip <ip>" >&2
-        exit 1
+        deny "usage: fail2ban-client set <jail> banip|unbanip|addignoreip|delignoreip <ip>"
       fi
       fail2ban-client set "$@"
       exit $?
       ;;
     status|get|reload)
       for arg in "$@"; do
-        [[ "$arg" =~ ^[A-Za-z0-9_.:-]+$ ]] || { echo "Denied: invalid argument: $arg" >&2; exit 1; }
+        [[ "$arg" =~ ^[A-Za-z0-9_.:-]+$ ]] || deny "invalid argument: $arg"
       done
       fail2ban-client "$VERB" "$@"
       exit $?
       ;;
     *)
-      echo "Denied: unknown fail2ban-client verb: $VERB" >&2
-      exit 1
+      deny "unknown fail2ban-client verb: $VERB"
       ;;
   esac
 fi
@@ -1335,16 +1341,14 @@ if [ "${1:-}" = "netfilter-persistent" ]; then
   VERB="${1:-}"
   case "$VERB" in
     flush)
-      echo "Denied: netfilter-persistent flush not allowed" >&2
-      exit 1
+      deny "netfilter-persistent flush not allowed"
       ;;
     save|reload)
       netfilter-persistent "$VERB"
       exit $?
       ;;
     *)
-      echo "Denied: unknown netfilter-persistent verb: $VERB" >&2
-      exit 1
+      deny "unknown netfilter-persistent verb: $VERB"
       ;;
   esac
 fi
@@ -1398,9 +1402,9 @@ echo "4️⃣  Installing dependencies..."
 NPM_BIN=$(command -v npm)
 NODE_DIR=$(dirname "$(command -v node)")
 
-sudo -u "$SERVICE_USER" bash -c "export PATH='$NODE_DIR':\$PATH && cd '$INSTALL_DIR' && '$NPM_BIN' ci --ignore-scripts --no-fund --no-audit 2>&1" | tail -3
+as_svc bash -c "export PATH='$NODE_DIR':\$PATH && cd '$INSTALL_DIR' && '$NPM_BIN' ci --ignore-scripts --no-fund --no-audit 2>&1" | tail -3
 echo "   Building..."
-sudo -u "$SERVICE_USER" bash -c "export PATH='$NODE_DIR':\$PATH && cd '$INSTALL_DIR' && '$NPM_BIN' run build" || {
+as_svc bash -c "export PATH='$NODE_DIR':\$PATH && cd '$INSTALL_DIR' && '$NPM_BIN' run build" || {
   echo "   ❌ Build failed"
   exit 1
 }
@@ -1409,11 +1413,12 @@ echo "   ✅ Built"
 echo ""
 echo "5️⃣  Configuring agent permissions..."
 
-install_helper
+# From the file running now, not the copy the service user owns.
+install_helper "$SCRIPT_DIR/setup.sh"
 write_sudoers || exit 1
 echo "   ✅ Agent can install system packages with a scoped sudo policy"
 
-sudo -u "$SERVICE_USER" mkdir -p "$INSTALL_DIR/data" "$INSTALL_DIR/groups/main" "$INSTALL_DIR/credentials"
+sudo -u "$SERVICE_USER" mkdir -p "$INSTALL_DIR/data" "$INSTALL_DIR/workspace" "$INSTALL_DIR/credentials"
 
 echo ""
 echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
@@ -1454,8 +1459,8 @@ if [ -z "$CHAT_ID" ]; then
   echo "   ❌ Required"
   exit 1
 fi
-if ! [[ "$CHAT_ID" =~ ^-?[0-9]+$ ]]; then
-  echo "   ❌ Invalid Telegram chat ID"
+if ! [[ "$CHAT_ID" =~ ^[1-9][0-9]*$ ]]; then
+  echo "   ❌ That is not a user ID (a positive number; group chats are not supported)"
   exit 1
 fi
 
@@ -1630,23 +1635,25 @@ ensure_vault
 echo ""
 if [ -n "$WANT_BROWSER" ]; then
   echo "   Building the browser container (a few minutes)..."
-  bash "$INSTALL_DIR/setup.sh" browser || echo "   ⚠️  Browser setup failed — retry later with: sudo bash setup.sh browser"
+  bash "$HELPER" browser || echo "   ⚠️  Browser setup failed — retry later with: sudo bash $HELPER browser"
 fi
 
 echo "9️⃣  Starting service..."
 
 NODE_PATH_DIR=$(dirname "$(command -v node)")
 NODE_BIN=$(command -v node)
-sed -e "s|/opt/cakeagent|${INSTALL_DIR}|g" \
-    -e "s|^ExecStart=/usr/bin/node |ExecStart=${NODE_BIN} |" \
-    -e "s|User=cakeagent|User=${SERVICE_USER}|g" \
-    -e "s|Group=cakeagent|Group=${SERVICE_USER}|g" \
-    -e "/\[Service\]/a Environment=PATH=${NODE_PATH_DIR}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
-    "$INSTALL_DIR/cakeagent.service" | sudo tee "/etc/systemd/system/${SERVICE_NAME}.service" > /dev/null
+render_unit "$INSTALL_DIR/cakeagent.service" "$NODE_BIN" "$NODE_PATH_DIR" | sudo tee "/etc/systemd/system/${SERVICE_NAME}.service" > /dev/null
 
 sudo systemctl daemon-reload
 sudo systemctl enable "$SERVICE_NAME"
-sudo systemctl start "$SERVICE_NAME"
+# The agent's shell runs as its own, weaker user from the first start on
+# (this starts the service).
+if ! "$BASH_BIN" "$HELPER" privsep; then
+  # Never quietly weaker than promised: say so, and how to repair it.
+  echo "   ⚠️  The privilege split could not be set up: the agent's shell can read the bot's keys." >&2
+  echo "      Fix the error above, then run: sudo bash $HELPER privsep" >&2
+  sudo systemctl start "$SERVICE_NAME"
+fi
 
 echo "   ✅ Running"
 
@@ -1660,4 +1667,4 @@ echo "   On first message, it guides you through personalization."
 echo ""
 echo "   Logs:      sudo journalctl -u $SERVICE_NAME -f"
 echo "   Restart:   /restart (via Telegram)"
-echo "   Uninstall: sudo bash setup.sh uninstall"
+echo "   Uninstall: sudo bash $HELPER uninstall"
