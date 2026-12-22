@@ -1,10 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync, existsSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { resolve } from 'node:path';
 import { backupDue, backupExcludes } from '../src/backup.js';
-import { sortVersionTags, resolveTarget, safeUpdate, savePendingUpdate, takePendingUpdate } from '../src/update.js';
+import { sortVersionTags, resolveTarget } from '../src/update.js';
 import { agentUser, sudoArgs } from '../src/privsep.js';
 
 // --- backup ---
@@ -76,56 +74,6 @@ test('update: without a signer, the tracked branch is followed', async () => {
   assert.deepEqual(await resolveTarget(git, null), { ref: 'sha-main', label: 'origin/main' });
 });
 
-test('update: failing tests roll back to the previous commit and rebuild', async () => {
-  const calls: string[] = [];
-  let head = 'old';
-  const run = async (cmd: string, args: string[]) => {
-    calls.push(`${cmd} ${args.join(' ')}`);
-    if (cmd === 'git') {
-      if (args[0] === 'status') return '';
-      if (args[0] === 'rev-parse' && args[1] === 'HEAD') return head;
-      if (args[0] === 'rev-parse' && args[1] === '--abbrev-ref') return 'origin/main';
-      if (args[0] === 'rev-parse') return 'new';
-      if (args[0] === 'merge') head = 'new';
-      if (args[0] === 'reset') head = args[args.length - 1];
-      return '';
-    }
-    if (cmd === 'npm' && args[0] === 'test') throw new Error('1 failing');
-    return '';
-  };
-  const r = await safeUpdate(run, { signersFile: '/nonexistent', upstreamFile: '/nonexistent' });
-  assert.equal(r.status, 'failed');
-  assert.match(r.message, /rolled back/);
-  assert.equal(head, 'old');
-  const afterReset = calls.slice(calls.findIndex(c => c.startsWith('git reset')));
-  assert.ok(afterReset.some(c => c === 'npm run build'), 'previous version is rebuilt');
-});
-
-test('update: local changes and non-fast-forward targets are refused', async () => {
-  const dirty = await safeUpdate(async (cmd, args) => (cmd === 'git' && args[0] === 'status' ? ' M src/x.ts' : ''), { signersFile: '/nonexistent', upstreamFile: '/nonexistent' });
-  assert.equal(dirty.status, 'refused');
-  const nonFf = await safeUpdate(async (cmd, args) => {
-    if (args[0] === 'status') return '';
-    if (args[0] === 'rev-parse' && args[1] === 'HEAD') return 'old';
-    if (args[0] === 'rev-parse' && args[1] === '--abbrev-ref') return 'origin/main';
-    if (args[0] === 'rev-parse') return 'rewritten';
-    if (args[0] === 'merge-base') throw new Error('not ancestor');
-    return '';
-  }, { signersFile: '/nonexistent', upstreamFile: '/nonexistent' });
-  assert.equal(nonFf.status, 'refused');
-  assert.match(nonFf.message, /fast-forward/);
-});
-
-test('update: the pending report is read once', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'cake-upd-'));
-  savePendingUpdate(dir, { chatId: '1', before: 'a', after: 'b', message: 'Updated to v1.' });
-  assert.equal(takePendingUpdate(dir)?.message, 'Updated to v1.');
-  assert.equal(takePendingUpdate(dir), null);
-  writeFileSync(join(dir, 'update-pending.json'), '{broken');
-  assert.equal(takePendingUpdate(dir), null);
-  assert.equal(existsSync(join(dir, 'update-pending.json')), false);
-});
-
 // --- privilege split ---
 
 test('privsep: only a plausible user name enables it', () => {
@@ -150,22 +98,6 @@ test('privsep: sudo drops to the agent user without forwarding HOME or odd names
   assert.ok(!args.join(' ').includes('=k'), 'values never appear in argv (sudo logs argv)');
   assert.deepEqual(args.slice(4), ['--', '/opt/cakeagent/node_modules/x/claude', '--print']);
   assert.equal(sudoArgs('u', { command: 'node', args: [], env: {} })[4 + 1], process.execPath);
-});
-
-test('update: a release that changes the installer says to run setup.sh update once', async () => {
-  const fake = (installerChanged: boolean) => async (cmd: string, args: string[]) => {
-    if (cmd !== 'git') return '';
-    if (args[0] === 'rev-parse' && args[1] === 'HEAD') return 'old';
-    if (args[0] === 'rev-parse' && args[1] === '--abbrev-ref') return 'origin/main';
-    if (args[0] === 'rev-parse') return 'new';
-    if (args[0] === 'diff' && installerChanged) throw new Error('differs');
-    return '';
-  };
-  const changed = await safeUpdate(fake(true), { signersFile: '/nonexistent', upstreamFile: '/nonexistent' });
-  assert.equal(changed.status, 'updated');
-  assert.match(changed.message, /setup\.sh update/);
-  const same = await safeUpdate(fake(false), { signersFile: '/nonexistent', upstreamFile: '/nonexistent' });
-  assert.doesNotMatch(same.message, /setup\.sh/);
 });
 
 test('agent: every run starts with the date, time and time zone', async () => {

@@ -36,6 +36,7 @@ interface PendingJob { name: JobName; chatId: string; requestedAt: number }
 interface JobResult { state: 'running' | 'done'; rc?: number; started?: number; finished?: number }
 
 export function jobsAvailable(): boolean { return existsSync(JOB_UNIT); }
+export const NO_JOBS = `This server needs one update over SSH first: sudo bash ${HELPER} update`;
 
 export function isJobName(s: string): s is JobName { return (JOBS as readonly string[]).includes(s); }
 
@@ -212,7 +213,7 @@ export function jobTools(state: RunState, chatId: string, send: (chatId: string,
       'The result is reported in the chat automatically, also after a restart.',
       { job: z.enum(JOBS) },
       async (a) => {
-        if (!jobsAvailable()) return text('This server needs one update over SSH first: sudo bash /usr/local/lib/cakeagent/setup.sh update');
+        if (!jobsAvailable()) return text(NO_JOBS);
         const open = pendingJob();
         if (open) return text(`The ${open.name} job is still running; its result comes in the chat. Start this one after that.`);
         const card = JOB_CARD[a.job];
