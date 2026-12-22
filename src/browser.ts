@@ -16,6 +16,7 @@ import { tool } from '@anthropic-ai/claude-agent-sdk';
 import type { SdkMcpToolDefinition } from '@anthropic-ai/claude-agent-sdk';
 import * as z from 'zod';
 import { execFile } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import { closeSync, constants, fstatSync, mkdirSync, openSync, readSync, rmSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { ensureSharedDir, isSafeOutboundUrl, oneLine, sharedMode, untrustedBlock, writeNewFile } from './security.js';
@@ -78,7 +79,7 @@ export function runArgs(): string[] {
     '-e', `EGRESS_BLOCK=${hostAddresses().join(',')}`,
     '--read-only', '--tmpfs', '/tmp:rw,size=512m', '--tmpfs', '/home/browser:rw,size=512m,mode=0700,U',
     '--cap-drop=ALL', '--security-opt=no-new-privileges', '--userns=keep-id:uid=1001,gid=1001',
-    '--pids-limit=512', '--memory=1536m', '--shm-size=256m',
+    '--shm-size=256m',
     '--network=slirp4netns:allow_host_loopback=false',
     IMAGE,
   ];
@@ -161,6 +162,36 @@ async function ab(args: string[], timeoutMs = 60_000): Promise<string> {
   return podman(['exec', CONTAINER, 'agent-browser', '--args', CHROME_ARGS, ...args], timeoutMs);
 }
 
+// Follows the focus from the page into its own frames and shadow roots, and
+// marks the element it ends on. A frame from another website stays closed to
+// the page's script, so the mark then lands on the frame, not on the field.
+const MARK_FOCUSED = (attr: string) => `(() => {
+  let el = document.activeElement;
+  for (;;) {
+    let inner = el?.shadowRoot?.activeElement;
+    try { inner ??= el?.contentDocument?.activeElement; } catch {}
+    if (!inner) break;
+    el = inner;
+  }
+  if (el && !/^(iframe|frame|object|embed)$/i.test(el.tagName)) el.setAttribute('${attr}', '1');
+})()`;
+
+/**
+ * Whether a field belongs to the page itself. The snapshot also lists fields
+ * inside embedded frames, and the page address says nothing about those: an
+ * ad or a widget could show its own "password" box.
+ */
+export async function ownField(ref: string): Promise<boolean> {
+  const attr = `data-ca-${randomBytes(8).toString('hex')}`;
+  try {
+    await ab(['focus', ref]);
+    await ab(['eval', MARK_FOCUSED(attr)]);
+    return (await ab(['get', 'attr', ref, attr])).trim() === '1';
+  } catch { return false; }
+}
+const FOREIGN_FIELD = 'Refused: that field is inside an embedded frame from another website, not on the page itself. ' +
+  'If the site signs in that way, the owner has to do it on their own device.';
+
 /** Luhn check: refuse to type anything that looks like a payment card number. */
 export function looksLikeCard(text: string): boolean {
   for (const m of text.matchAll(/(?:\d[ -]?){13,19}/g)) {
@@ -240,6 +271,9 @@ async function screenshot(dataDir: string): Promise<string> {
 }
 
 let browserOwner: string | null = null;
+/** Until when the chat counts as browsing: a background task does not take the browser before. */
+let chatUntil = 0;
+const PAUSE_MS = 2 * 60_000;
 
 export function browserTools(state: RunState, dataDir: string, ownerChatId = ''): Array<SdkMcpToolDefinition<any>> { // eslint-disable-line @typescript-eslint/no-explicit-any
   // Stored passwords and keys never reach the model, even if a page shows
@@ -288,9 +322,15 @@ export function browserTools(state: RunState, dataDir: string, ownerChatId = '')
           return text('Not in a background task: the owner is not watching. Say in your result what they need to do, and they can continue in the chat.');
         }
         if (browserOwner !== owner) {
+          // One browser at a time. The owner's chat goes first; a background
+          // task waits its turn instead of closing the page somebody is on.
+          if (browserOwner === 'chat' && Date.now() < chatUntil) {
+            return text('The owner is using the browser in the chat right now. Use web_fetch if it is enough; otherwise finish without it and say so.');
+          }
           if (browserOwner) await stopBrowser().catch(() => {});
           browserOwner = owner;
         }
+        if (owner === 'chat') chatUntil = Date.now() + PAUSE_MS;
         const ref = a.ref ? (a.ref.startsWith('@') ? a.ref : `@${a.ref}`) : '';
         switch (a.action) {
           case 'open': {
@@ -322,6 +362,10 @@ export function browserTools(state: RunState, dataDir: string, ownerChatId = '')
             if (!urlMatchesSite(here, secret.site)) {
               logAudit('secret_fill_refused', `${secret.site} on ${here.slice(0, 200)}`);
               return text(`Refused: this page is not on ${secret.site} over https.`);
+            }
+            if (!await ownField(ref)) {
+              logAudit('secret_fill_refused', `${secret.site}: field in a foreign frame`);
+              return text(FOREIGN_FIELD);
             }
             // A password goes only into a password field: typed into a search
             // box it would come back in the page address.
@@ -382,14 +426,17 @@ export function browserTools(state: RunState, dataDir: string, ownerChatId = '')
             let host = '';
             try { const u = new URL(here); if (u.protocol === 'https:') host = u.hostname; } catch { /* not a page */ }
             if (!host) return text('Refused: hand-off only on https pages.');
+            // Checked before the owner is asked, and again before typing.
+            if (ref && !await ownField(ref)) return text(FOREIGN_FIELD);
             let shot: string | null = null;
             try { shot = await screenshot(dataDir); } catch { /* text only */ }
             // The real host comes from the browser, not from the model, so a
             // page cannot pose as the owner's bank in the request.
             const ask = oneLine(a.text, 200);
+            chatUntil = Infinity;   // the page stays while the owner answers
             const answer = await requestAnswer(ownerChatId,
               `I need your help on *${host}*: ${ask}${ref ? '' : '\nReply "done" when you have finished.'}\nOnly answer if you expected this.`,
-              shot, state);
+              shot, state).finally(() => { chatUntil = Date.now() + PAUSE_MS; });
             if (shot) { try { unlinkSync(shot); } catch { /* ignore */ } }
             if (answer === null) return text('The owner did not answer (cancelled or 10 minutes passed). Tell them where you stopped.');
             if (!ref) return text('The owner says they are done. Snapshot to continue.');
@@ -398,6 +445,7 @@ export function browserTools(state: RunState, dataDir: string, ownerChatId = '')
               const u = new URL(now);
               if (u.protocol !== 'https:' || u.hostname !== host) return text(`Not typed: the page moved away from https://${host} meanwhile.`);
             } catch { return text('Not typed: the page is gone.'); }
+            if (!await ownField(ref)) return text(FOREIGN_FIELD);
             rememberHandoff(answer);
             secretPages.add(pageOf(now));
             try { await ab(['fill', ref, '--', answer]); } catch (err) {
@@ -408,6 +456,7 @@ export function browserTools(state: RunState, dataDir: string, ownerChatId = '')
           }
           case 'close':
             await stopBrowser();
+            browserOwner = null;
             return text('Browser closed; cookies and downloads are gone.');
         }
       },

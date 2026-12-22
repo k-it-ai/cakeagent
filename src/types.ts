@@ -112,6 +112,8 @@ export interface ScheduledTask {
 
 export interface AgentRunParams {
   prompt: string;
+  /** Used instead when the session to resume is gone and a new one starts. */
+  newSessionPrompt?: string;
   sessionId?: string;
 }
 

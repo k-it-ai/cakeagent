@@ -10,7 +10,7 @@ import { configValue, setConfig, setSecret } from '../src/secrets.js';
 import { parseJobResult, summarizeLog, isJobName, onJobDone, watchPendingJob } from '../src/jobs.js';
 import { STT_MODELS } from '../src/types.js';
 import { mailPreset, validHost, validCaldavUrl } from '../src/connectors/setup.js';
-import { parseQuestion, canAutoAnswer, callbackQuery, versionAtLeast, remoteSection, rcloneError, driveReminder } from '../src/connectors/drivesetup.js';
+import { parseQuestion, canAutoAnswer, callbackQuery, driveSetupTools, swapSections, versionAtLeast, remoteSection, rcloneError, driveReminder } from '../src/connectors/drivesetup.js';
 import { driveConfigured, driveWritable } from '../src/connectors/drive.js';
 
 let tmp: string;
@@ -174,4 +174,49 @@ test('mail setup: a password stored over SSH (.env) counts like one from the cha
   } finally {
     if (vaultFree === undefined) delete process.env.MAIL_PASSWORD; else process.env.MAIL_PASSWORD = vaultFree;
   }
+});
+
+test('drive: the new section takes the old one\'s place, the others stay', () => {
+  const conf = '[cloud]\ntype = drive\ntoken = old\n\n[backup]\ntype = webdav\n\n[cloud_new]\ntype = dropbox\ntoken = [cloud]\n';
+  assert.equal(swapSections(conf, 'cloud_new', 'cloud'), '[backup]\ntype = webdav\n\n[cloud]\ntype = dropbox\ntoken = [cloud]\n');
+  assert.equal(swapSections('[cloud]\ntype = drive\n', 'cloud_new', 'cloud'), null, 'nothing new: nothing is dropped');
+  assert.equal(swapSections('[cloud_new]\ntype = drive\n', 'cloud_new', 'cloud'), '[cloud]\ntype = drive\n');
+});
+
+test('drive: the old connection stays until the new one has listed the drive', async (t) => {
+  const { initApprovals, resolveApproval } = await import('../src/approvals.js');
+  const { createRunState } = await import('../src/types.js');
+  const dir = join(tmp, 'drive'), conf = join(dir, 'rclone', 'rclone.conf'), savedPath = process.env.PATH;
+  mkdirSync(join(dir, 'rclone'), { recursive: true });
+  const old = '[cloud]\ntype = drive\ntoken = old\n';
+  writeFileSync(conf, old);
+  // A stand-in rclone: listing works once the file "ok" exists.
+  mkdirSync(join(dir, 'bin'));
+  writeFileSync(join(dir, 'bin', 'rclone'), `#!/usr/bin/env node
+const fs = require('node:fs'), a = process.argv.slice(2), conf = ${JSON.stringify(conf)};
+if (a[0] === 'version') console.log('rclone v1.76.1');
+else if (a[0] === 'obscure') console.log('OBSCURED');
+else if (a[1] === 'delete') fs.writeFileSync(conf, fs.readFileSync(conf, 'utf-8').split(/^(?=\\[)/m).filter(s => !s.startsWith('[' + a[2] + ']')).join(''));
+else if (a[1] === 'update') console.log(JSON.stringify({ State: '', Option: null, Error: '' }));
+else if (a[0] === 'lsjson') { if (fs.existsSync(${JSON.stringify(join(dir, 'ok'))})) console.log('[]'); else { console.error('401 Unauthorized'); process.exit(1); } }
+`, { mode: 0o755 });
+  process.env.PATH = `${join(dir, 'bin')}:${savedPath}`;
+  initApprovals({ send: async (_t, rows) => { const data = rows[0]![0]!.data; setImmediate(() => resolveApproval(data)); return 1; }, edit: async () => {} });
+  t.after(() => { process.env.PATH = savedPath; initApprovals(null); setConfig('RCLONE_REMOTE', ''); });
+  setConfig('RCLONE_REMOTE', 'cloud');
+  setSecret('drive_password', 'app-pass');
+  const connect = driveSetupTools(createRunState(), dir)[0]!;
+  const call = async (args: object) => ((await connect.handler(args as never, {})) as { content: Array<{ text: string }> }).content[0]!.text;
+  const start = { action: 'start', provider: 'webdav', url: 'https://cloud.example.org/dav', user: 'sam' };
+
+  assert.match(await call(start), /listing the drive failed[\s\S]*earlier connection stays in use/);
+  assert.ok(readFileSync(conf, 'utf-8').startsWith(old), 'the old login is untouched');
+  assert.match(await call({ action: 'cancel' }), /earlier connection stays in use/);
+  assert.equal(readFileSync(conf, 'utf-8').trim(), old.trim());
+
+  writeFileSync(join(dir, 'ok'), '');
+  assert.match(await call(start), /connected and tested/);
+  const now = readFileSync(conf, 'utf-8');
+  assert.match(now, /^\[cloud\]\ntype = webdav\n/m);
+  assert.doesNotMatch(now, /token = old|cloud_new/);
 });

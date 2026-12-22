@@ -6,7 +6,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { CHROME_ARGS, IMAGE, IMAGE_VERSION, runArgs } from '../src/browser.js';
+import { CHROME_ARGS, IMAGE, IMAGE_VERSION, ownField, runArgs, stopBrowser } from '../src/browser.js';
 
 const podman = (args: string[], timeout = 120_000) =>
   execFileSync('podman', args, { encoding: 'utf-8', timeout, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -38,7 +38,7 @@ for (const t of ['192.168.1.1:443', '10.0.2.2:22', 'localhost:443', '[::1]:443']
 console.log(JSON.stringify(out));
 `;
 
-test('browser container: starts locked down, Chromium works, private targets are refused', { skip, timeout: 300_000 }, () => {
+test('browser container: starts locked down, Chromium works, private targets are refused', { skip, timeout: 300_000 }, async () => {
   podman(['rm', '-f', '-t', '2', 'cakeagent-browser']);
   podman(runArgs());
   try {
@@ -56,9 +56,22 @@ test('browser container: starts locked down, Chromium works, private targets are
     assert.match(ab('snapshot', '-i'), /heading "Hello CakeAgent"[\s\S]*textbox "Search"/);
     ab('screenshot', '/tmp/shot.png');
     assert.match(sh('head -c 4 /tmp/shot.png | od -An -c'), /P\s+N\s+G/);
+    // Fields of the page itself, also in its own frames and shadow roots, take
+    // a password; a field in another site's frame does not.
+    const page = `<input type=password aria-label=OWN><iframe src="data:text/html,<input type=password aria-label=FOREIGN>"></iframe>` +
+      `<iframe srcdoc="<input type=password aria-label=SAME>"></iframe><div id=h></div>` +
+      `<script>h.attachShadow({mode:'open'}).innerHTML='<input type=password aria-label=SHADOW>'</script>`;
+    ab('open', `data:text/html,${encodeURIComponent(page)}`);
+    const refs = Object.fromEntries([...ab('snapshot', '-i').matchAll(/textbox "([A-Z]+)".*?ref=(e\d+)/g)].map(m => [m[1], `@${m[2]}`]));
+    assert.deepEqual(Object.keys(refs).sort(), ['FOREIGN', 'OWN', 'SAME', 'SHADOW']);
+    assert.equal(await ownField('@e99999'), false, 'no such field');
+    for (const [name, ref] of Object.entries(refs)) assert.equal(await ownField(ref), name !== 'FOREIGN', name);
+    // When the service's memory limit is reached, web pages go before the bot (0).
+    const adj = sh('for p in /proc/[0-9]*; do grep -qa -- --type=[r]enderer $p/cmdline 2>/dev/null && cat $p/oom_score_adj; done; true').trim().split('\n').map(Number);
+    assert.ok(adj.length > 0 && adj.every(n => n > 0), String(adj));
     ab('open', 'http://192.168.1.1/');
     assert.match(ab('get', 'text', 'body'), /Blocked by CakeAgent/);
   } finally {
-    podman(['rm', '-f', '-t', '2', 'cakeagent-browser']);
+    await stopBrowser();
   }
 });

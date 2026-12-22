@@ -18,7 +18,7 @@ import { backupConfigured, backupDue, backupReport, backupRunning, checkDue, las
 import { backupTools, cleanupPreRestore, takeRestoreNote } from './restore.js';
 import { initApprovals, resolveApproval, rejectAllApprovals, approvalTools, ownerOkIfTainted } from './approvals.js';
 import { browserTools, maybeRefreshBrowser, stopBrowser } from './browser.js';
-import { closeRelays } from './mcpproxy.js';
+import { closeRelays, mcpUser } from './mcpproxy.js';
 import { loadRules, removeRule, ruleTools, rulesText } from './rules.js';
 import { personaTools, pickAvatar } from './persona.js';
 import { secretTools, initSecretCapture, interceptSecret, cancelAllCaptures } from './secrets.js';
@@ -96,6 +96,8 @@ function loadConfig(): Config {
         val = val.slice(1, -1);
       }
       env[key] = val;
+      // systemd does the same in production, where this file is unreadable to us.
+      process.env[key] ??= val;
     }
   } catch (err) {
     const code = (err as NodeJS.ErrnoException).code;
@@ -110,10 +112,8 @@ function loadConfig(): Config {
     } else if (code !== 'ENOENT') throw err;
   }
 
-  const get = (key: string): string | undefined => process.env[key] || env[key];
-
-  const token = get('TELEGRAM_BOT_TOKEN');
-  const chatId = get('TELEGRAM_CHAT_ID');
+  const token = process.env.TELEGRAM_BOT_TOKEN;
+  const chatId = process.env.TELEGRAM_CHAT_ID;
 
   if (!token || !chatId) {
     log.error({ context: 'config' }, 'Missing required environment variables:');
@@ -128,13 +128,21 @@ function loadConfig(): Config {
     process.exit(1);
   }
 
+  // A mistyped user name must not quietly turn the privilege split off.
+  for (const [name, user] of [['CAKEAGENT_AGENT_USER', agentUser()], ['CAKEAGENT_MCP_USER', mcpUser()]] as const) {
+    if (process.env[name]?.trim() && !user) {
+      log.error({ context: 'config' }, `${name} is not a valid user name; refusing to start`);
+      process.exit(1);
+    }
+  }
+
   // The agent works freely in its workspace and is kept out of the data
   // folder: one inside the other would undo that.
-  const dataDir = resolve(get('DATA_DIR') || './data');
-  const workspaceDir = resolve(get('WORKSPACE_DIR') || './workspace');
+  const dataDir = resolve(process.env.DATA_DIR || './data');
+  const workspaceDir = resolve('./workspace');
   const [realData, realWorkspace] = [canonicalPath(dataDir), canonicalPath(workspaceDir)];
   if (isPathInside(realData, realWorkspace) || isPathInside(realWorkspace, realData)) {
-    log.error({ context: 'config', dataDir, workspaceDir }, 'DATA_DIR and WORKSPACE_DIR must be separate folders, neither inside the other');
+    log.error({ context: 'config', dataDir, workspaceDir }, 'DATA_DIR and workspace/ must be separate folders, neither inside the other');
     process.exit(1);
   }
 
@@ -977,7 +985,7 @@ Instructions:
       { prompt },
       {
         picoServer: run.picoServer, hooks: run.hooks, settings: currentSettings, workspaceDir,
-        allowedTools: memoryTools,
+        allowedTools: memoryTools, internal: true,
         ...usageDeps('background', 'memory'),
       },
     );
@@ -992,6 +1000,9 @@ Instructions:
     log.error({ context: 'extraction', err: (err as Error).message }, 'Memory extraction failed');
   }
 }
+
+/** KV: session id and hash of the memory and skills block that session was last given. */
+const CONTEXT_SENT_KEY = 'chat_context_sent';
 
 // The newest message the chat lane has answered (a message_seq value).
 function chatCursor(): number | undefined {
@@ -1035,16 +1046,22 @@ async function processChat(): Promise<void> {
     const memory = readMemoryForPrompt();
     const skills = store.loadSkillSummaries();
     const memoryBlock = `[MEMORY]\n${memory || '(empty)'}\n[/MEMORY]`;
-    const prompt = `${memoryBlock}${skills ? `\n[SKILLS]\n${skills}\n[/SKILLS]` : ''}${injectionWarning}\n\n${messagesXml}`;
+    const context = `${memoryBlock}${skills ? `\n[SKILLS]\n${skills}\n[/SKILLS]` : ''}`;
+    const contextHash = createHash('sha256').update(context).digest('hex');
+    const messages = `${injectionWarning}\n\n${messagesXml}`;
 
+    // The session still holds what it was given: memory and skills are sent
+    // again only when they changed or the session was compacted.
     const sessionId = store.getSession() ?? undefined;
+    const known = !!sessionId && store.getKv(CONTEXT_SENT_KEY) === `${sessionId} ${contextHash}`;
+    store.setKv(CONTEXT_SENT_KEY, '');
     run = makeRunContext(chatId);
     // Call transcripts are what a stranger said: same rule as web content.
     for (const m of recent) run.state.tainted = storedMessageTaint(m) ?? run.state.tainted;
     let lastSentText = '';
 
     const { sessionId: newSessionId, result } = await runAgent(
-      { prompt, sessionId },
+      { prompt: known ? messages.trimStart() : context + messages, newSessionPrompt: context + messages, sessionId },
       {
         picoServer: run.picoServer, hooks: run.hooks, settings: currentSettings, workspaceDir,
         signal: ctrl.signal, heldMs: () => (run ? heldMs(run.state) : 0),
@@ -1063,6 +1080,7 @@ async function processChat(): Promise<void> {
     // Not after a /reset sent while this run worked: that would bring back
     // the conversation the owner just cleared.
     store.replaceSession(sessionId, newSessionId);
+    if (!run.state.pendingMemoryExtraction) store.setKv(CONTEXT_SENT_KEY, `${newSessionId} ${contextHash}`);
 
     await flushRunState(run.state, chatId);
 
@@ -1161,8 +1179,11 @@ async function executeScheduledTask(task: ScheduledTask): Promise<void> {
     task = current;
     const currentSettings = store.loadSettings();
     const lang = currentSettings.language;
-    const prompt = `[SCHEDULED TASK]\n\n${task.task}${task.system && lang !== 'en' ? `\n\nWrite in the owner's language: ${lang}.` : ''}`;
     const sessionId = task.contextMode === 'chat' ? (store.getSession() ?? undefined) : undefined;
+    // A new session knows nothing yet: it gets the memory index, like a chat
+    // does. Not a price watch, which reads one web page and needs no memory.
+    const memory = sessionId || task.task.startsWith(PRICE_MARK) ? '' : `[MEMORY]\n${readMemoryForPrompt() || '(empty)'}\n[/MEMORY]\n\n`;
+    const prompt = `${memory}[SCHEDULED TASK]\n\n${task.task}${task.system && lang !== 'en' ? `\n\nWrite in the owner's language: ${lang}.` : ''}`;
     // A price check needs only the page and the recorder. (The marker can only
     // narrow a run's tools, so a user task that starts with it gains nothing.)
     const constrainedTools = task.system
@@ -1187,6 +1208,7 @@ async function executeScheduledTask(task: ScheduledTask): Promise<void> {
     // Chat-context scheduled runs share the chat's SDK session. Persist a
     // newly created session even when the chat had no prior conversation.
     if (task.contextMode === 'chat') store.replaceSession(sessionId, newSessionId);
+    if (task.contextMode === 'chat' && run.state.pendingMemoryExtraction) store.setKv(CONTEXT_SENT_KEY, '');
 
     // Capture explicit sends before flush drains them so a final result that
     // merely repeats send_message is not delivered twice.
@@ -1305,7 +1327,7 @@ async function triageMail(items: MailCandidate[], s: CakeSettings) {
     const { result } = await runAgent(
       { prompt: triagePrompt(items, profile) },
       {
-        picoServer: run.picoServer, hooks: run.hooks, workspaceDir, allowedTools: [],
+        picoServer: run.picoServer, hooks: run.hooks, workspaceDir, allowedTools: [], internal: true,
         settings: { ...s, model: FAST_MODEL, thinkingLevel: 'off', agentTimeoutMs: 120_000 },
         signal: ctrl.signal, ...usageDeps('background', 'mail triage'),
       },
@@ -1333,7 +1355,7 @@ async function extractDocument(tier: ModelTier, prompt: string, readPath: string
     const { result } = await runAgent(
       { prompt },
       {
-        picoServer: run.picoServer, hooks: run.hooks, workspaceDir, allowedTools: tools,
+        picoServer: run.picoServer, hooks: run.hooks, workspaceDir, allowedTools: tools, internal: true,
         settings: { ...s, model: tier === 'fast' ? FAST_MODEL : DEFAULT_MODEL, thinkingLevel: 'off', agentTimeoutMs: 180_000 },
         signal: ctrl.signal, ...usageDeps('background', 'document scan'),
       },
@@ -1435,7 +1457,7 @@ const abortController = new AbortController();
 /** Stop polling and exit; systemd starts the new code (Restart=always). */
 function restartSoon(): void {
   abortController.abort();
-  setTimeout(() => process.exit(0), 200);
+  setTimeout(() => { inboxDone(20_000).then(() => process.exit(0)); }, 200);
 }
 
 // A finished call comes back as a message in the main chat, so the agent can
@@ -1483,6 +1505,7 @@ async function main() {
       'On the server: `journalctl -u cakeagent | grep -i vault`.').catch(() => {});
   }
 
+  for (const msg of store.getKvJson<IncomingMessage[]>(INBOX_KEY) ?? []) takeIn(msg);
   for await (const update of telegram.poll(abortController.signal)) {
     try {
       await handleUpdate(update);
@@ -1491,6 +1514,27 @@ async function main() {
     }
   }
 }
+
+// Messages are taken in one after the other, apart from the poll loop: a
+// voice message can take a minute to transcribe, and /stop, buttons and
+// passwords must not wait for it.
+let inbox: Promise<void> = Promise.resolve();
+// Telegram counts them as delivered already, so they are noted (KV) until
+// they are stored: a crash in between loses none.
+let waiting: IncomingMessage[] = [];
+const INBOX_KEY = 'inbox';
+
+function takeIn(msg: IncomingMessage): void {
+  waiting.push(msg);
+  store.setKv(INBOX_KEY, JSON.stringify(waiting));
+  inbox = inbox.then(() => receive({ ...msg }))
+    .catch(err => log.error({ context: 'main', err: (err as Error).message }, 'Error handling message'))
+    .then(() => {
+      waiting = waiting.filter(m => m !== msg);
+      store.setKv(INBOX_KEY, JSON.stringify(waiting));
+    });
+}
+const inboxDone = (ms: number) => Promise.race([inbox, new Promise<void>(r => setTimeout(r, ms))]);
 
 async function handleUpdate(update: TelegramUpdate) {
   if (update.type === 'callback_query' && update.callbackQuery) {
@@ -1599,8 +1643,6 @@ async function handleUpdate(update: TelegramUpdate) {
   // configured for by mistake) is ignored before anything is stored.
   if (msg.chatId !== config.telegramChatId || msg.senderId !== config.telegramChatId) return;
 
-  const currentSettings = store.loadSettings();
-
   // A key or password the agent asked for (ask_secret): taken out of the
   // normal flow before it is stored, logged or shown to the model.
   const tgId = /^tg_(\d+)_/.exec(msg.id)?.[1];
@@ -1610,6 +1652,13 @@ async function handleUpdate(update: TelegramUpdate) {
     const handled = await handleChatCommand(msg.text, msg.chatId);
     if (handled) return;
   }
+
+  takeIn(msg);
+}
+
+/** Transcribe, download and store a message from the owner, then start a run. */
+async function receive(msg: IncomingMessage): Promise<void> {
+  const currentSettings = store.loadSettings();
 
   // A long recording (a meeting, a lecture): transcribe in the background so
   // the bot stays responsive, then hand the transcript over.
@@ -1762,7 +1811,7 @@ async function shutdown() {
   await stopBrowser().catch(() => {});
   await closeRelays().catch(() => {});
   abortController.abort();
-  await new Promise(r => setTimeout(r, 5000));
+  await Promise.all([inboxDone(15_000), new Promise(r => setTimeout(r, 5000))]);
   store.closeDb();
   try { releaseLock(); } catch { /* ignore */ }
   process.exit(0);

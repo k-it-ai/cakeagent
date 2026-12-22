@@ -717,6 +717,8 @@ ensure_mcp_user() {
 # data/ is closed to the agent except data/tmp and data/downloads.
 if [ "${1:-}" = "privsep" ]; then
   echo "🍰 Enabling the privilege split..."
+  had_chats=""
+  [ ! -e "$INSTALL_DIR/data/store.db" ] || had_chats=" Conversations start fresh (memory is kept)."
   command -v setfacl &>/dev/null || apt_install acl
   # Root changes owners/modes inside trees the service user can write. Stop
   # everything running as that user first, and never follow a symlink: a
@@ -767,7 +769,7 @@ if [ "${1:-}" = "privsep" ]; then
   set_env_var CAKEAGENT_AGENT_USER "$AGENT_USER" || exit 1
   trap - EXIT
   systemctl restart "$SERVICE_NAME"
-  echo "✅ Privilege split on. Conversations start fresh (memory is kept)."
+  echo "✅ Privilege split on.$had_chats"
   echo "   Undo: remove CAKEAGENT_AGENT_USER from $ENV_FILE and restart."
   exit 0
 fi

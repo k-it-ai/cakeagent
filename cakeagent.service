@@ -12,7 +12,10 @@ ExecStart=/usr/bin/node dist/src/index.js
 Restart=always
 RestartSec=10
 TimeoutStopSec=30
-# Out of memory in the browser must not take the bot down with it.
+# Bot, agent and browser together leave the server room to breathe. At the
+# limit web pages go first (Chromium marks its page processes for it), and the
+# bot stays up. Container limits (podman --memory) have no effect in here.
+MemoryMax=75%
 OOMPolicy=continue
 # Hangs: an in-process watchdog (src/watchdog.ts) kills the process when its
 # main loop stalls for 60s; Restart=always brings it back.
