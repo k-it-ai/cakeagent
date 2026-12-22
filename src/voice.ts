@@ -9,23 +9,23 @@ import { log } from './logger.js';
 let DATA_DIR = '';
 // Built and owned by root (setup.sh voice), so the bot never runs a binary
 // that the agent could have replaced. WHISPER_CLI is for development.
-export const WHISPER_DIR = '/opt/cakeagent-whisper';
+const WHISPER_DIR = '/opt/cakeagent-whisper';
 const WHISPER_LOCAL = resolve(process.env.WHISPER_CLI || join(WHISPER_DIR, 'bin', 'whisper-cli'));
 
 /** The speech model file: the voice job's copy, else one in data/models (development). */
-export function whisperModelPath(settings: CakeSettings): { name: string; path: string } {
+function whisperModelPath(settings: CakeSettings): { name: string; path: string } {
   const name = /^[a-z0-9.-]{1,32}$/.test(settings.voiceSttModel) ? settings.voiceSttModel : 'base';
   const file = `ggml-${name}.bin`;
   const system = join(WHISPER_DIR, 'models', file);
   return { name, path: existsSync(system) ? system : join(DATA_DIR || resolve('data'), 'models', file) };
 }
 
-// Edge TTS is installed into a virtualenv under the data directory. The
-// service runs with ProtectHome=true, so a ~/.local install would be visible
-// to the installer but invisible to the running process.
 /** The edge-tts release installed into the bot's venv (bumped with CakeAgent updates). */
 export const EDGE_TTS_VERSION = '7.4.2';
 
+// Edge TTS is installed into a virtualenv under the data directory. The
+// service runs with ProtectHome=true, so a ~/.local install would be visible
+// to the installer but invisible to the running process.
 export function edgeTtsPath(): string {
   if (process.env.EDGE_TTS_BIN) return resolve(process.env.EDGE_TTS_BIN);
   return join(DATA_DIR || resolve('data'), 'venv', 'bin', 'edge-tts');

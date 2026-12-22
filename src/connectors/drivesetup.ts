@@ -16,8 +16,7 @@ import { join } from 'node:path';
 import { tool } from '@anthropic-ai/claude-agent-sdk';
 import type { SdkMcpToolDefinition } from '@anthropic-ai/claude-agent-sdk';
 import * as z from 'zod';
-import { configValue, getSecret, setConfig } from '../secrets.js';
-import { vaultDelete } from '../vault.js';
+import { configValue, setConfig, takeSecret } from '../secrets.js';
 import { requestApproval } from '../approvals.js';
 import { getKv, logAudit, setKv, writeAtomic } from '../store.js';
 import { rcloneConfPath, rcloneEnv } from './drive.js';
@@ -25,9 +24,9 @@ import { validCaldavUrl } from './setup.js';
 import type { RunState } from '../types.js';
 import { toolText as text } from '../types.js';
 
-export const REMOTE = 'cloud';
+const REMOTE = 'cloud';
 /** A new sign-in is built and tested under this name; the old one stays until it works. */
-export const NEW_REMOTE = 'cloud_new';
+const NEW_REMOTE = 'cloud_new';
 const AUTH_PORT = 53682;
 const OAUTH_PROVIDERS = ['drive', 'dropbox', 'onedrive'] as const;
 const PROVIDERS = [...OAUTH_PROVIDERS, 'iclouddrive', 'webdav'] as const;
@@ -36,7 +35,7 @@ const LABEL: Record<Provider, string> = {
   drive: 'Google Drive', dropbox: 'Dropbox', onedrive: 'OneDrive', iclouddrive: 'iCloud', webdav: 'WebDAV / Nextcloud',
 };
 
-export interface RcloneQuestion { State: string; Option: null | { Name: string; Help?: string; DefaultStr?: string; Required?: boolean; IsPassword?: boolean; Examples?: Array<{ Value: string; Help: string }> }; Error: string }
+interface RcloneQuestion { State: string; Option: null | { Name: string; Help?: string; DefaultStr?: string; Required?: boolean; IsPassword?: boolean; Examples?: Array<{ Value: string; Help: string }> }; Error: string }
 
 /** The JSON question rclone prints in --non-interactive mode (last object in stdout). */
 export function parseQuestion(stdout: string): RcloneQuestion | null {
@@ -141,14 +140,14 @@ function loopbackGet(path: string): Promise<{ status: number; location: string |
 
 interface PendingLogin { provider: Provider; child: ChildProcess; state: string; output: Promise<{ stdout: string; stderr: string }>; timer: NodeJS.Timeout }
 let pending: PendingLogin | null = null;
-let lastQuestion: { state: string; name: string } | null = null;
+let lastQuestion: { state: string } | null = null;
 /** What the current setup is connecting (kept across start → answer/finish). */
 let starting: { provider: Provider; service: 'drive' | 'photos' } | null = null;
 
 const CONNECTED_KEY = 'drive:connected_at';
 const REMINDED_KEY = 'drive:reminded_at';
 /** Apple's trust token for rclone lasts 30 days (rclone.org/iclouddrive). */
-export const ICLOUD_DAYS = 30;
+const ICLOUD_DAYS = 30;
 
 /**
  * iCloud needs a fresh sign-in every 30 days. From day 27 on, one reminder a
@@ -210,7 +209,7 @@ async function finishIfDone(dataDir: string, q: RcloneQuestion | null, provider:
   if (!q) return `rclone did not finish: ${rcloneError(stderr) || 'no answer'}. Start again.`;
   if (q.Error) return `rclone: ${q.Error.slice(0, 300)}`;
   if (q.Option) {
-    lastQuestion = { state: q.State, name: q.Option.Name };
+    lastQuestion = { state: q.State };
     const examples = q.Option.Examples?.slice(0, 8).map(e => `${e.Value} (${e.Help.split('\n')[0]})`).join('; ');
     return `rclone asks "${q.Option.Name}": ${(q.Option.Help ?? '').split('\n').slice(0, 4).join(' ')}${examples ? ` Options: ${examples}` : ''}\n` +
       'Ask the owner, then connect_drive action "answer" with value (a code they read out is fine in chat; never a password).';
@@ -228,7 +227,8 @@ async function finishIfDone(dataDir: string, q: RcloneQuestion | null, provider:
   setConfig('RCLONE_READONLY', readOnly ? '1' : '');
   setKv(CONNECTED_KEY, String(Date.now()));
   setKv(REMINDED_KEY, '');
-  for (const n of ['secret.oauth_reply', 'secret.drive_password']) { try { vaultDelete(n); } catch { /* ignore */ } }
+  takeSecret('oauth_reply');
+  takeSecret('drive_password');
   logAudit('connect_drive', starting ? `${starting.provider}${readOnly ? ' (photos)' : ''}` : provider);
   const icloud = starting?.provider === 'iclouddrive';
   starting = null;
@@ -312,8 +312,7 @@ export function driveSetupTools(state: RunState, dataDir: string): Array<SdkMcpT
             }
             case 'finish': {
               if (!pending) return text('No sign-in is waiting. Start again.');
-              const pasted = getSecret('oauth_reply');
-              try { vaultDelete('secret.oauth_reply'); } catch { /* ignore */ }
+              const pasted = takeSecret('oauth_reply');
               if (!pasted) return text('No address yet: ask_secret name "oauth_reply" first.');
               const query = callbackQuery(pasted, pending.state);
               if (!query) return text('That is not the address of the error page from this sign-in (it starts with http://127.0.0.1:53682/?state=…). Ask again.');

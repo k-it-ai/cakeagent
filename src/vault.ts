@@ -8,41 +8,29 @@
 // `secret` (passwords) are never returned to the agent.
 
 import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
-import { closeSync, constants, fstatSync, openSync, readSync, writeFileSync } from 'node:fs';
+import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { getDb } from './store.js';
+import { readBytesNoFollow } from './security.js';
 import { log } from './logger.js';
 
 export const VAULT_NAME_RE = /^[a-z0-9][a-z0-9_.-]{0,63}$/;
-export type VaultKind = 'address' | 'personal' | 'secret';
+type VaultKind = 'address' | 'personal' | 'secret';
 
 let key: Buffer | null = null;
 
 /** First 32 bytes of a regular file, opened without following symlinks; null if absent. */
-function readKeyFile(path: string): Buffer | null {
-  let fd: number;
+export function readKeyFile(path: string): Buffer | null {
   try {
-    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+    return readBytesNoFollow(path).data.subarray(0, 32);
   } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    if (['ENOENT', 'EINVAL'].includes((err as NodeJS.ErrnoException).code ?? '')) return null;
     throw err;
-  }
-  try {
-    if (!fstatSync(fd).isFile()) return null;
-    const buf = Buffer.alloc(32);
-    return buf.subarray(0, readSync(fd, buf, 0, 32, 0));
-  } finally {
-    closeSync(fd);
   }
 }
 
-const VAULT_TABLE = `CREATE TABLE IF NOT EXISTS vault (
-    name TEXT PRIMARY KEY, kind TEXT NOT NULL, iv BLOB NOT NULL, tag BLOB NOT NULL,
-    data BLOB NOT NULL, updated_at INTEGER NOT NULL)`;
-
 export function initVault(dataDir: string): boolean {
   const credDir = process.env.CREDENTIALS_DIRECTORY;
-  getDb().exec(VAULT_TABLE);
   const sample = getDb().prepare('SELECT name FROM vault LIMIT 1').get() as { name: string } | undefined;
   try {
     // Read directly instead of checking first, so the file cannot change
@@ -80,7 +68,6 @@ export function initVault(dataDir: string): boolean {
 /** For tests. */
 export function initVaultWithKey(k: Buffer): void {
   key = k;
-  getDb().exec(VAULT_TABLE);
 }
 
 function need(): Buffer {
@@ -88,27 +75,35 @@ function need(): Buffer {
   return key;
 }
 
+// The ciphertext is bound to its name and kind, so rows cannot be swapped.
+const aad = (name: string, kind: VaultKind) => Buffer.from(`${name}\0${kind}`);
+
+function seal(k: Buffer, name: string, kind: VaultKind, plain: string | Buffer): { iv: Buffer; tag: Buffer; data: Buffer } {
+  const iv = randomBytes(12);
+  const c = createCipheriv('aes-256-gcm', k, iv).setAAD(aad(name, kind));
+  const data = Buffer.concat([typeof plain === 'string' ? c.update(plain, 'utf-8') : c.update(plain), c.final()]);
+  return { iv, tag: c.getAuthTag(), data };
+}
+
+function open(k: Buffer, row: { name: string; kind: VaultKind; iv: Buffer; tag: Buffer; data: Buffer }): Buffer {
+  const d = createDecipheriv('aes-256-gcm', k, row.iv).setAAD(aad(row.name, row.kind)).setAuthTag(row.tag);
+  return Buffer.concat([d.update(row.data), d.final()]);
+}
+
 export function vaultSet(name: string, kind: VaultKind, value: string): void {
   if (!VAULT_NAME_RE.test(name)) throw new Error('Invalid name (use lowercase letters, digits, - _ .)');
   if (Buffer.byteLength(value, 'utf-8') > 8192) throw new Error('Value too large');
-  const iv = randomBytes(12);
-  const cipher = createCipheriv('aes-256-gcm', need(), iv);
-  // Bind the ciphertext to its name and kind so rows cannot be swapped.
-  cipher.setAAD(Buffer.from(`${name}\0${kind}`));
-  const data = Buffer.concat([cipher.update(value, 'utf-8'), cipher.final()]);
+  const { iv, tag, data } = seal(need(), name, kind, value);
   getDb().prepare(`INSERT INTO vault (name, kind, iv, tag, data, updated_at) VALUES (?, ?, ?, ?, ?, ?)
     ON CONFLICT(name) DO UPDATE SET kind=excluded.kind, iv=excluded.iv, tag=excluded.tag, data=excluded.data, updated_at=excluded.updated_at`)
-    .run(name, kind, iv, cipher.getAuthTag(), data, Date.now());
+    .run(name, kind, iv, tag, data, Date.now());
 }
 
 export function vaultGet(name: string): { kind: VaultKind; value: string } | null {
   const row = getDb().prepare('SELECT kind, iv, tag, data FROM vault WHERE name = ?').get(name) as
     { kind: VaultKind; iv: Buffer; tag: Buffer; data: Buffer } | undefined;
   if (!row) return null;
-  const d = createDecipheriv('aes-256-gcm', need(), row.iv);
-  d.setAAD(Buffer.from(`${name}\0${row.kind}`));
-  d.setAuthTag(row.tag);
-  return { kind: row.kind, value: Buffer.concat([d.update(row.data), d.final()]).toString('utf-8') };
+  return { kind: row.kind, value: open(need(), { name, ...row }).toString('utf-8') };
 }
 
 export function vaultList(): Array<{ name: string; kind: VaultKind; updatedAt: number }> {
@@ -161,17 +156,10 @@ export function reencryptVault(db: import('better-sqlite3').Database, oldKey: Bu
   const rows = db.prepare('SELECT name, kind, iv, tag, data FROM vault').all() as
     Array<{ name: string; kind: VaultKind; iv: Buffer; tag: Buffer; data: Buffer }>;
   const out = rows.map(r => {
-    const aad = Buffer.from(`${r.name}\0${r.kind}`);
-    const d = createDecipheriv('aes-256-gcm', oldKey, r.iv);
-    d.setAAD(aad);
-    d.setAuthTag(r.tag);
-    const plain = Buffer.concat([d.update(r.data), d.final()]);
-    const iv = randomBytes(12);
-    const c = createCipheriv('aes-256-gcm', need(), iv);
-    c.setAAD(aad);
-    const data = Buffer.concat([c.update(plain), c.final()]);
+    const plain = open(oldKey, r);
+    const sealed = seal(need(), r.name, r.kind, plain);
     plain.fill(0);
-    return { name: r.name, iv, tag: c.getAuthTag(), data };
+    return { name: r.name, ...sealed };
   });
   const upd = db.prepare('UPDATE vault SET iv = ?, tag = ?, data = ? WHERE name = ?');
   db.transaction(() => { for (const r of out) upd.run(r.iv, r.tag, r.data, r.name); })();

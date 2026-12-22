@@ -2,12 +2,13 @@
 //  - admin_command: one call of the root helper (packages, services, firewall,
 //    config files, certificates). The orchestrator runs it, so with the
 //    privilege split the agent's own shell has no sudo rights at all.
-//  - server_job: admin jobs that need root and must outlive a restart of the bot: a full
-// update (code + installer + packages), setting up the browser, turning on the
-// privilege split. The bot can only start a job by name; what it does is fixed
-// in the root-owned helper (setup.sh job <name>), run by cakeagent-job@.service.
-// The result lands in /run/cakeagent-jobs/<name>.json; the bot reports it in
-// the chat, also after it was restarted by the job itself.
+//  - server_job: admin jobs that need root and must outlive a restart of the
+//    bot: a full update (code + installer + packages), setting up the browser,
+//    turning on the privilege split. The bot can only start a job by name; what
+//    it does is fixed in the root-owned helper (setup.sh job <name>), run by
+//    cakeagent-job@.service. The result lands in
+//    /run/cakeagent-jobs/<name>.json; the bot reports it in the chat, also
+//    after it was restarted by the job itself.
 
 import { execFile } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
@@ -23,16 +24,16 @@ import { toolText as text } from './types.js';
 import { shownArg } from './security.js';
 
 export const JOBS = ['update', 'browser', 'privsep', 'cloudtools', 'voice'] as const;
-export type JobName = typeof JOBS[number];
+type JobName = typeof JOBS[number];
 
-export const JOB_UNIT = '/etc/systemd/system/cakeagent-job@.service';
+const JOB_UNIT = '/etc/systemd/system/cakeagent-job@.service';
 const HELPER = '/usr/local/lib/cakeagent/setup.sh';
 const JOB_DIR = '/run/cakeagent-jobs';
 const PENDING_KEY = 'job:pending';
 const GIVE_UP_MS = 45 * 60_000;
 
-export interface PendingJob { name: JobName; chatId: string; requestedAt: number }
-export interface JobResult { state: 'running' | 'done'; rc?: number; started?: number; finished?: number }
+interface PendingJob { name: JobName; chatId: string; requestedAt: number }
+interface JobResult { state: 'running' | 'done'; rc?: number; started?: number; finished?: number }
 
 export function jobsAvailable(): boolean { return existsSync(JOB_UNIT); }
 
@@ -57,7 +58,8 @@ export function summarizeLog(log: string, lines = 8): string {
     .slice(-lines).join('\n').slice(-1500);
 }
 
-export function startJob(name: JobName, chatId: string): Promise<string> {
+/** Start a root job and report its result in the chat when it is done. */
+export function startJob(name: JobName, chatId: string, send: (chatId: string, text: string) => Promise<void>): Promise<string> {
   // One job is followed at a time: a second request would replace the first
   // one's report (and its follow-up, such as turning voice on).
   const open = pendingJob();
@@ -68,6 +70,8 @@ export function startJob(name: JobName, chatId: string): Promise<string> {
       // Already running (started before we followed it): its own start time counts.
       const requestedAt = /already running/.test(stdout) ? 0 : Math.floor(Date.now() / 1000);
       setKv(PENDING_KEY, JSON.stringify({ name, chatId, requestedAt } satisfies PendingJob));
+      logAudit('server_job', name);
+      watchPendingJob(send);
       resolve(stdout.trim());
     });
   });
@@ -92,8 +96,8 @@ const followUps = new Map<JobName, (ok: boolean, chatId: string) => Promise<void
 export function onJobDone(name: JobName, fn: (ok: boolean, chatId: string) => Promise<void>): void { followUps.set(name, fn); }
 
 /**
- * Watch the pending job and report it once. Called after starting a job and
- * at startup (the update and privsep jobs restart the bot while they run).
+ * Watch the pending job and report it once. Called by startJob and at
+ * startup (the update and privsep jobs restart the bot while they run).
  */
 export function watchPendingJob(send: (chatId: string, text: string) => Promise<void>, intervalMs = 5000, dir = JOB_DIR): () => void {
   let timer: NodeJS.Timeout | null = null;
@@ -215,12 +219,10 @@ export function jobTools(state: RunState, chatId: string, send: (chatId: string,
         const ok = await requestApproval({ title: card.title, detail: card.detail, reason: 'Runs as root on the server.' }, state);
         if (ok !== 'approved') return text('Not approved. Nothing started.');
         try {
-          await startJob(a.job, chatId);
+          await startJob(a.job, chatId, send);
         } catch (err) {
           return text(`Could not start it: ${(err as Error).message}`);
         }
-        logAudit('server_job', a.job);
-        watchPendingJob(send);
         return text(`Started "${a.job}" (the owner already approved it). It runs on its own; the result will appear in the chat. Tell the owner briefly.`);
       },
     ),

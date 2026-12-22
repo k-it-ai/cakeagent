@@ -10,13 +10,13 @@ import { tool } from '@anthropic-ai/claude-agent-sdk';
 import type { SdkMcpToolDefinition } from '@anthropic-ai/claude-agent-sdk';
 import * as z from 'zod';
 import { randomBytes } from 'node:crypto';
-import { getDb, getKv, setKv, logAudit, checkRateLimit } from './store.js';
+import { getDb, getKvJson, setKv, logAudit, checkRateLimit } from './store.js';
 import type { Button } from './types.js';
 import { toolText as text } from './types.js';
 import { oneLine } from './security.js';
 
-export const TASK_KINDS = ['todo', 'waiting', 'promised'] as const;
-export type TaskKind = typeof TASK_KINDS[number];
+const TASK_KINDS = ['todo', 'waiting', 'promised'] as const;
+type TaskKind = typeof TASK_KINDS[number];
 
 export interface Task {
   id: number;
@@ -32,21 +32,7 @@ export interface Task {
 
 const MAX_OPEN = 200;
 /** A "waiting" task this old without news counts as gone quiet. */
-export const QUIET_DAYS = 3;
-
-const ready = new WeakSet<object>();
-function db() {
-  const d = getDb();
-  if (!ready.has(d)) {
-    d.exec(`CREATE TABLE IF NOT EXISTS tasks (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      kind TEXT NOT NULL, title TEXT NOT NULL, who TEXT, due TEXT, source TEXT,
-      status TEXT NOT NULL DEFAULT 'open', created_at INTEGER NOT NULL, done_at INTEGER)`);
-    d.exec('CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status, due)');
-    ready.add(d);
-  }
-  return d;
-}
+const QUIET_DAYS = 3;
 
 const ROW = 'id, kind, title, who, due, source, status, created_at AS createdAt, done_at AS doneAt';
 const clean = (s: string | undefined, max: number) => (s && oneLine(s, s.length).replace(/\s+/g, ' ').slice(0, max)) || null;
@@ -62,28 +48,28 @@ export function addTask(t: { kind: TaskKind; title: string; who?: string; due?: 
   const title = clean(t.title, 200);
   if (!title) return 'A task needs a title.';
   if (t.due && !realDate(t.due)) return 'due must be YYYY-MM-DD.';
-  const open = (db().prepare("SELECT COUNT(*) AS n FROM tasks WHERE status = 'open'").get() as { n: number }).n;
+  const open = (getDb().prepare("SELECT COUNT(*) AS n FROM tasks WHERE status = 'open'").get() as { n: number }).n;
   if (open >= MAX_OPEN) return `There are already ${MAX_OPEN} open tasks. Close some first.`;
   // The same open task twice (e.g. from the chat and from the mail) is one task.
-  const dup = db().prepare(`SELECT ${ROW} FROM tasks WHERE status = 'open' AND kind = ? AND lower(title) = lower(?)`).get(t.kind, title) as Task | undefined;
+  const dup = getDb().prepare(`SELECT ${ROW} FROM tasks WHERE status = 'open' AND kind = ? AND lower(title) = lower(?)`).get(t.kind, title) as Task | undefined;
   if (dup) return dup;
-  const info = db().prepare('INSERT INTO tasks (kind, title, who, due, source, created_at) VALUES (?, ?, ?, ?, ?, ?)')
+  const info = getDb().prepare('INSERT INTO tasks (kind, title, who, due, source, created_at) VALUES (?, ?, ?, ?, ?, ?)')
     .run(t.kind, title, clean(t.who, 80), t.due ?? null, clean(t.source, 200), now);
   logAudit('task_added', `#${info.lastInsertRowid} ${t.kind} ${title.slice(0, 80)}`);
   return getTask(Number(info.lastInsertRowid))!;
 }
 
-export function getTask(id: number): Task | null {
-  return (db().prepare(`SELECT ${ROW} FROM tasks WHERE id = ?`).get(id) as Task | undefined) ?? null;
+function getTask(id: number): Task | null {
+  return (getDb().prepare(`SELECT ${ROW} FROM tasks WHERE id = ?`).get(id) as Task | undefined) ?? null;
 }
 
 export function listTasks(status: 'open' | 'done' = 'open', limit = 100): Task[] {
   const order = status === 'open' ? "CASE WHEN due IS NULL THEN 1 ELSE 0 END, due, created_at" : 'done_at DESC';
-  return db().prepare(`SELECT ${ROW} FROM tasks WHERE status = ? ORDER BY ${order} LIMIT ?`).all(status, limit) as Task[];
+  return getDb().prepare(`SELECT ${ROW} FROM tasks WHERE status = ? ORDER BY ${order} LIMIT ?`).all(status, limit) as Task[];
 }
 
 export function completeTask(id: number, now = Date.now()): Task | null {
-  const r = db().prepare("UPDATE tasks SET status = 'done', done_at = ? WHERE id = ? AND status = 'open'").run(now, id);
+  const r = getDb().prepare("UPDATE tasks SET status = 'done', done_at = ? WHERE id = ? AND status = 'open'").run(now, id);
   if (!r.changes) return null;
   logAudit('task_done', `#${id}`);
   return getTask(id);
@@ -95,12 +81,12 @@ export function updateTask(id: number, f: { title?: string; due?: string | null;
   if (f.due && !realDate(f.due)) return 'due must be YYYY-MM-DD.';
   const title = f.title !== undefined ? clean(f.title, 200) : t.title;
   if (!title) return 'A task needs a title.';
-  db().prepare('UPDATE tasks SET title = ?, due = ?, kind = ?, who = ? WHERE id = ?').run(
+  getDb().prepare('UPDATE tasks SET title = ?, due = ?, kind = ?, who = ? WHERE id = ?').run(
     title, f.due === undefined ? t.due : f.due, f.kind ?? t.kind, f.who !== undefined ? clean(f.who, 80) : t.who, id);
   return getTask(id)!;
 }
 
-function isoDay(t: Date): string {
+export function isoDay(t: Date): string {
   return `${t.getFullYear()}-${String(t.getMonth() + 1).padStart(2, '0')}-${String(t.getDate()).padStart(2, '0')}`;
 }
 
@@ -154,9 +140,9 @@ export function handleTaskButton(data: string, now = new Date()): string {
 let ideaSender: ((text: string, buttons: Button[][]) => Promise<unknown>) | null = null;
 export function initIdeas(send: typeof ideaSender): void { ideaSender = send; }
 
-export interface Idea { title: string; why?: string; due?: string }
+interface Idea { title: string; why?: string; due?: string }
 type IdeaCard = [id: string, ideas: Array<{ title: string; due: string | null }>];
-const ideaCards = (): IdeaCard[] => JSON.parse(getKv('ideas') ?? '[]') as IdeaCard[];
+const ideaCards = (): IdeaCard[] => getKvJson<IdeaCard[]>('ideas') ?? [];
 
 export async function offerIdeas(ideas: Idea[]): Promise<string> {
   if (!ideaSender) return 'Ideas need the Telegram chat.';

@@ -29,24 +29,6 @@ export interface UsageAlert {
   resetsAt?: number;
 }
 
-let tableReady = false;
-function ensureTable(): void {
-  if (tableReady) return;
-  getDb().exec(`
-    CREATE TABLE IF NOT EXISTS usage_log (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      ts INTEGER NOT NULL,
-      lane TEXT NOT NULL,
-      label TEXT,
-      cost_usd REAL NOT NULL DEFAULT 0,
-      input_tokens INTEGER NOT NULL DEFAULT 0,
-      output_tokens INTEGER NOT NULL DEFAULT 0
-    );
-    CREATE INDEX IF NOT EXISTS idx_usage_ts ON usage_log(ts);
-  `);
-  tableReady = true;
-}
-
 interface SessionTotals { cost: number; input: number; output: number }
 
 /**
@@ -62,13 +44,11 @@ export function recordRun(opts: {
   inputTokens: number;
   outputTokens: number;
 }): number {
-  ensureTable();
   // A run that failed before the model answered reports zeros: no cost, and
   // no new baseline (the next run would count the whole session again).
   if (opts.totalCostUsd <= 0 && opts.inputTokens <= 0 && opts.outputTokens <= 0) return 0;
   const key = `usage:session:${opts.sessionId}`;
-  let prev: SessionTotals = { cost: 0, input: 0, output: 0 };
-  try { prev = { ...prev, ...JSON.parse(getKv(key) ?? '{}') }; } catch { /* first run */ }
+  const prev: SessionTotals = { cost: 0, input: 0, output: 0, ...getKvJson<SessionTotals>(key) };
   // A cleared session restarts its totals; never record a negative run.
   const reset = opts.totalCostUsd < prev.cost;
   const cost = Math.max(0, reset ? opts.totalCostUsd : opts.totalCostUsd - prev.cost);
@@ -89,8 +69,7 @@ function startOfToday(now = new Date()): number {
   return d.getTime();
 }
 
-export function spendSince(sinceMs: number): { cost: number; runs: number; input: number; output: number } {
-  ensureTable();
+function spendSince(sinceMs: number): { cost: number; runs: number; input: number; output: number } {
   const row = getDb().prepare(
     `SELECT COALESCE(SUM(cost_usd),0) AS cost, COUNT(*) AS runs,
             COALESCE(SUM(input_tokens),0) AS input, COALESCE(SUM(output_tokens),0) AS output
@@ -100,7 +79,6 @@ export function spendSince(sinceMs: number): { cost: number; runs: number; input
 }
 
 function topLabelsSince(sinceMs: number, limit = 3): Array<{ label: string; cost: number; runs: number }> {
-  ensureTable();
   return getDb().prepare(
     `SELECT COALESCE(NULLIF(label,''), lane) AS label, SUM(cost_usd) AS cost, COUNT(*) AS runs
      FROM usage_log WHERE ts >= ? GROUP BY 1 ORDER BY cost DESC, runs DESC LIMIT ?`,
@@ -120,19 +98,21 @@ const WINDOW_LABEL: Record<string, string> = {
   seven_day_sonnet: 'weekly Sonnet',
 };
 
+/** The alert for a threshold, once per window (`key`). */
+function crossed(key: string, percent: number, settings: CakeSettings, now: number, what: string, resetsAt?: number): UsageAlert | null {
+  const level = percent >= settings.usagePausePercent ? 'pause' : percent >= settings.usageWarnPercent ? 'warn' : null;
+  if (!level || getKv(`${key}:${level}`)) return null;
+  setKv(`${key}:${level}`, String(now));
+  return { level, percent, what, resetsAt };
+}
+
 /** Store a subscription rate-limit update; returns an alert the first time a threshold is crossed in a window. */
 export function recordRateLimit(info: RateLimitInfo, settings: CakeSettings, now = Date.now()): UsageAlert | null {
   const type = info.rateLimitType ?? 'five_hour';
   const percent = toPercent(info.utilization);
-  setKv(`ratelimit:${type}`, JSON.stringify({ ...info, percent, updatedAt: now }));
+  setKv(`ratelimit:${type}`, JSON.stringify({ ...info, percent }));
   if (percent === undefined) return null;
-  const level: UsageAlert['level'] | null = percent >= settings.usagePausePercent ? 'pause'
-    : percent >= settings.usageWarnPercent ? 'warn' : null;
-  if (!level) return null;
-  const windowKey = `ratelimit:notified:${type}:${info.resetsAt ?? 'unknown'}:${level}`;
-  if (getKv(windowKey)) return null;
-  setKv(windowKey, String(now));
-  return { level, percent, what: `${WINDOW_LABEL[type] ?? type} Claude limit`, resetsAt: info.resetsAt };
+  return crossed(`ratelimit:notified:${type}:${info.resetsAt ?? 'unknown'}`, percent, settings, now, `${WINDOW_LABEL[type] ?? type} Claude limit`, info.resetsAt);
 }
 
 /** Daily-budget check after a run (API key / OpenRouter). */
@@ -140,21 +120,15 @@ export function checkBudget(settings: CakeSettings, now = new Date()): UsageAler
   if (!settings.dailyBudgetUsd) return null;
   const spent = spendSince(startOfToday(now)).cost;
   const percent = Math.round((spent / settings.dailyBudgetUsd) * 100);
-  const level: UsageAlert['level'] | null = percent >= settings.usagePausePercent ? 'pause'
-    : percent >= settings.usageWarnPercent ? 'warn' : null;
-  if (!level) return null;
-  const dayKey = `budget:notified:${startOfToday(now)}:${level}`;
-  if (getKv(dayKey)) return null;
-  setKv(dayKey, String(now.getTime()));
-  const tomorrow = startOfToday(now) + 24 * 60 * 60_000;
-  return { level, percent, what: `daily budget of $${settings.dailyBudgetUsd.toFixed(2)}`, resetsAt: Math.floor(tomorrow / 1000) };
+  const today = startOfToday(now);
+  return crossed(`budget:notified:${today}`, percent, settings, now.getTime(), `daily budget of $${settings.dailyBudgetUsd.toFixed(2)}`, Math.floor(today / 1000) + 86_400);
 }
 
 // --- Background pause -------------------------------------------------------
 // A pause has a reason and optionally an expiry (window reset / midnight).
 // The owner's /pause has no expiry; /resume clears any pause.
 
-export interface PauseState { reason: string; until?: number; since: number }
+interface PauseState { reason: string; until?: number }
 
 export function getPause(now = Date.now()): PauseState | null {
   const p = getKvJson<PauseState>('background:pause');
@@ -162,16 +136,19 @@ export function getPause(now = Date.now()): PauseState | null {
   return p;
 }
 
-export function setPause(reason: string, untilMs?: number, now = Date.now()): void {
-  setKv('background:pause', JSON.stringify({ reason, until: untilMs, since: now }));
+export function setPause(reason: string, untilMs?: number): void {
+  setKv('background:pause', JSON.stringify({ reason, until: untilMs }));
 }
 
 export function clearPause(): void { setKv('background:pause', ''); }
 
+function resetTimeMs(resetsAt?: number): number | undefined {
+  return resetsAt && (resetsAt < 1e12 ? resetsAt * 1000 : resetsAt) || undefined;
+}
+
 function fmtReset(resetsAt?: number): string {
-  if (!resetsAt) return '';
-  const ms = resetsAt < 1e12 ? resetsAt * 1000 : resetsAt;
-  return new Date(ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  const ms = resetTimeMs(resetsAt);
+  return ms ? new Date(ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '';
 }
 
 export function alertText(a: UsageAlert): string {
@@ -184,10 +161,7 @@ export function alertText(a: UsageAlert): string {
     `${reset ? ` until ${reset}` : ''}. Chatting with me still works. You can resume them anytime.`;
 }
 
-export function resetMs(a: UsageAlert): number | undefined {
-  if (!a.resetsAt) return undefined;
-  return a.resetsAt < 1e12 ? a.resetsAt * 1000 : a.resetsAt;
-}
+export function resetMs(a: UsageAlert): number | undefined { return resetTimeMs(a.resetsAt); }
 
 export function usageReport(provider: Provider, settings: CakeSettings, now = new Date()): string {
   const today = spendSince(startOfToday(now));

@@ -17,16 +17,16 @@ import type { SdkMcpToolDefinition } from '@anthropic-ai/claude-agent-sdk';
 import * as z from 'zod';
 import { execFile } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { closeSync, constants, fstatSync, mkdirSync, openSync, readSync, rmSync, unlinkSync } from 'node:fs';
+import { mkdirSync, rmSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
-import { ensureSharedDir, isSafeOutboundUrl, oneLine, sharedMode, untrustedBlock, writeNewFile } from './security.js';
+import { isSafeOutboundUrl, oneLine, readBytesNoFollow, untrustedBlock, writeShared } from './security.js';
 import { getKv, logAudit, setKv } from './store.js';
 import { requestApproval } from './approvals.js';
 import type { RunState } from './types.js';
 import { SECRET_NAME_RE, allSecretValues, requestAnswer, resolveSecretRef, scrubSecrets, setSecret, urlMatchesSite } from './secrets.js';
 import { toolText as text } from './types.js';
 
-export const CONTAINER = 'cakeagent-browser';
+const CONTAINER = 'cakeagent-browser';
 export const IMAGE = 'localhost/cakeagent-browser:latest';
 const IDLE_MS = 10 * 60_000;
 
@@ -46,7 +46,7 @@ function podman(args: string[], timeoutMs = 60_000): Promise<string> {
 export const IMAGE_VERSION = 3;
 let outdated = false;
 
-export async function browserAvailable(): Promise<boolean> {
+async function browserAvailable(): Promise<boolean> {
   if (available !== null) return available;
   try {
     const v = await podman(['image', 'inspect', '--format', '{{index .Config.Labels "cakeagent.browser.version"}}', IMAGE], 10_000);
@@ -225,26 +225,6 @@ export function scrubValues(now = Date.now()): string[] {
   return [...allSecretValues(), ...handedOff.map(h => h.value)];
 }
 
-/** Contents of a regular file (no link, no device) of at most max bytes. */
-export function readRegularFile(path: string, max: number): Buffer {
-  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-  try {
-    const st = fstatSync(fd);
-    if (!st.isFile()) throw new Error('not a file');
-    if (st.size > max) throw new Error('too large');
-    const buf = Buffer.alloc(st.size);
-    let n = 0;
-    while (n < st.size) {
-      const r = readSync(fd, buf, n, st.size - n, n);
-      if (r === 0) break;
-      n += r;
-    }
-    return buf.subarray(0, n);
-  } finally {
-    closeSync(fd);
-  }
-}
-
 /** Screenshot of the page into data/tmp; only a real PNG under 10 MB leaves the container. */
 async function screenshot(dataDir: string): Promise<string> {
   const inside = `/tmp/shot-${Date.now()}.png`;
@@ -258,13 +238,9 @@ async function screenshot(dataDir: string): Promise<string> {
     await podman(['cp', `${CONTAINER}:${inside}`, copied]);
     // The container may have planted a link (to a host file, /dev/zero): open
     // without following, then check and read through that one handle.
-    const png = readRegularFile(copied, 10 * 1024 * 1024);
+    const png = readBytesNoFollow(copied, 10 * 1024 * 1024).data;
     if (!png.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) throw new Error('not a PNG');
-    const dir = join(dataDir, 'tmp');
-    ensureSharedDir(dir);
-    const out = join(dir, `browser-${Date.now()}.png`);
-    writeNewFile(out, png, sharedMode('file'));
-    return out;
+    return writeShared(join(dataDir, 'tmp'), `browser-${Date.now()}.png`, png);
   } finally {
     rmSync(copied, { force: true, recursive: true });
   }
@@ -355,7 +331,7 @@ export function browserTools(state: RunState, dataDir: string, ownerChatId = '')
           case 'fill_secret': {
             if (!ref || !a.text) return text('fill_secret needs ref and text ("login:<site>").');
             const secret = resolveSecretRef(a.text);
-            if (!secret || !secret.site) return text('No stored login for that site. create_login first.');
+            if (!secret) return text('No stored login for that site. create_login first.');
             // Bind the password to its website: a page elsewhere (a lookalike
             // domain, a redirect, an injected link) never receives it.
             const here = (await ab(['get', 'url']).catch(() => '')).trim();

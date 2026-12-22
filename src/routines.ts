@@ -21,7 +21,7 @@ import { configValue } from './secrets.js';
 import type { RunState } from './types.js';
 import { toolText as text } from './types.js';
 
-export interface Routine {
+interface Routine {
   id: number;
   sender: string;        // address, or @domain
   subject: string | null; // case-insensitive substring
@@ -33,23 +33,11 @@ export const ROUTINE_MARK = '[MAIL ROUTINE]';
 const MAX_ROUTINES = 20;
 export const MAX_PER_DAY = 10;
 
-const ready = new WeakSet<object>();
-function db() {
-  const d = getDb();
-  if (!ready.has(d)) {
-    d.exec(`CREATE TABLE IF NOT EXISTS mail_routines (
-      id INTEGER PRIMARY KEY AUTOINCREMENT, sender TEXT NOT NULL, subject TEXT,
-      action TEXT NOT NULL, created_at INTEGER NOT NULL)`);
-    ready.add(d);
-  }
-  return d;
-}
-
 const ROW = 'id, sender, subject, action, created_at AS createdAt';
 const SENDER_RE = /^([^\s@]+@)?[a-z0-9-]+(\.[a-z0-9-]+)+$/i;
 
 export function listRoutines(): Routine[] {
-  return db().prepare(`SELECT ${ROW} FROM mail_routines ORDER BY id`).all() as Routine[];
+  return getDb().prepare(`SELECT ${ROW} FROM mail_routines ORDER BY id`).all() as Routine[];
 }
 
 /** "anna@example.com" or "@example.com" / "example.com" (whole domain). */
@@ -66,13 +54,13 @@ export function addRoutine(r: { sender: string; subject?: string; action: string
   if (action.length < 5) return 'Say what to do with the mail.';
   if (listRoutines().length >= MAX_ROUTINES) return `There are already ${MAX_ROUTINES} routines. Remove one first.`;
   const subject = (r.subject && oneLine(r.subject, 100)) || null;
-  const info = db().prepare('INSERT INTO mail_routines (sender, subject, action, created_at) VALUES (?, ?, ?, ?)').run(sender, subject, action, now);
+  const info = getDb().prepare('INSERT INTO mail_routines (sender, subject, action, created_at) VALUES (?, ?, ?, ?)').run(sender, subject, action, now);
   logAudit('routine_added', `#${info.lastInsertRowid} ${sender}${subject ? ` "${subject}"` : ''}`);
-  return db().prepare(`SELECT ${ROW} FROM mail_routines WHERE id = ?`).get(info.lastInsertRowid) as Routine;
+  return getDb().prepare(`SELECT ${ROW} FROM mail_routines WHERE id = ?`).get(info.lastInsertRowid) as Routine;
 }
 
 export function removeRoutine(id: number): boolean {
-  const ok = db().prepare('DELETE FROM mail_routines WHERE id = ?').run(id).changes > 0;
+  const ok = getDb().prepare('DELETE FROM mail_routines WHERE id = ?').run(id).changes > 0;
   if (ok) logAudit('routine_removed', `#${id}`);
   return ok;
 }
@@ -111,7 +99,7 @@ export function authenticatedSender(authResults: string | undefined, sender: str
  * can carry the sender's own text (Gmail's spf comment quotes the envelope
  * address), which must not read as a result or split one.
  */
-export function authResultsParts(value: string): string[] {
+function authResultsParts(value: string): string[] {
   const parts: string[] = [];
   let cur = '';
   let depth = 0;

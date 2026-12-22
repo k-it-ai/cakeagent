@@ -1,10 +1,11 @@
 import type { Channel, TelegramUpdate, BotCommand, CakeSettings, Button, SendOptions } from '../src/types.js';
 import { MAIL_ALERT_ICON, MAX_CARD_TEXT } from '../src/types.js';
-import { closeSync, constants, fstatSync, linkSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { linkSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import { basename, extname } from 'node:path';
 import { log } from '../src/logger.js';
 import { MODELS } from '../src/provider.js';
+import { readBytesNoFollow, readLimited } from '../src/security.js';
 
 /** Acquire a single-instance lock for the given bot token.
  * Creates a lock file at /tmp/cakeagent-<sha256(token)>.lock (or in `dir`).
@@ -208,6 +209,60 @@ function buildSettingsKeyboard(settings: CakeSettings): any {
   };
 }
 
+/** One update from the owner's private chat; null for anything else. */
+function toUpdate(u: any, ownerChatId: string): TelegramUpdate | null { // eslint-disable-line @typescript-eslint/no-explicit-any
+  const cq = u.callback_query;
+  const m = u.message;
+  const chatId = String((cq ? cq.message : m)?.chat?.id ?? '');
+  if (chatId !== ownerChatId) return null;
+  if (cq) {
+    return {
+      type: 'callback_query',
+      callbackQuery: {
+        id: cq.id,
+        chatId,
+        messageId: cq.message?.message_id ?? 0,
+        data: cq.data ?? '',
+        senderId: String(cq.from?.id ?? ''),
+      },
+    };
+  }
+  const reply = m.reply_to_message;
+  const audioDoc = !!m.document && (/^audio\//.test(m.document.mime_type ?? '') ||
+    /\.(m4a|mp3|wav|ogg|oga|opus|aac|flac|amr|3gp)$/i.test(m.document.file_name ?? ''));
+  return {
+    type: 'message',
+    message: {
+      id: `tg_${m.message_id}_${chatId}`,
+      text: m.text ?? m.caption
+        ?? (m.photo ? '[Photo]' : null)
+        ?? (m.document ? `[Document: ${m.document.file_name ?? 'file'}]` : null)
+        ?? (m.sticker ? `[Sticker${m.sticker.emoji ? ': ' + m.sticker.emoji : ''}]` : null)
+        ?? (m.contact ? `[Contact: ${m.contact.first_name}${m.contact.last_name ? ' ' + m.contact.last_name : ''} — ${m.contact.phone_number}]` : null)
+        ?? (m.location ? `[Location: ${m.location.latitude}, ${m.location.longitude}]` : null)
+        ?? (m.poll ? `[Poll: "${m.poll.question}" — ${m.poll.options?.map((o: any) => o.text).join(', ')}]` : null)
+        ?? undefined,
+      // Audio sent as a file (a recorder app's .m4a) counts as audio, not as a document.
+      voiceFileId: m.voice?.file_id ?? m.audio?.file_id ?? (audioDoc ? m.document.file_id : undefined),
+      audioSeconds: m.voice?.duration ?? m.audio?.duration ?? undefined,
+      audioBytes: audioDoc ? m.document.file_size : undefined,
+      photoFileId: m.photo ? m.photo[m.photo.length - 1]?.file_id : undefined,
+      documentFileId: audioDoc ? undefined : m.document?.file_id ?? undefined,
+      documentName: m.document?.file_name ?? undefined,
+      senderId: String(m.from?.id ?? ''),
+      senderName: m.from?.first_name ?? 'Unknown',
+      chatId,
+      timestamp: m.date * 1000,
+      replyTo: reply ? {
+        text: m.quote?.text ?? reply.text ?? reply.caption,
+        senderName: reply.from?.first_name,
+        outside: isOutside(reply, ownerChatId) || Object.values(MAIL_ALERT_ICON).some(i => reply.text?.startsWith(i)),
+      } : undefined,
+      forwardedFrom: isOutside(m, ownerChatId) ? originName(m) : undefined,
+    },
+  };
+}
+
 export function createTelegramChannel(
   token: string,
   ownerChatId: string,
@@ -229,74 +284,11 @@ export function createTelegramChannel(
 
           for (const u of updates) {
             offset = u.update_id + 1;
-
-            if (u.callback_query) {
-              const cq = u.callback_query;
-              const chatId = String(cq.message?.chat?.id ?? '');
-              if (chatId !== ownerChatId) {
-                persistOffset?.save(offset);
-                continue;
-              }
-              yield {
-                type: 'callback_query',
-                callbackQuery: {
-                  id: cq.id,
-                  chatId,
-                  messageId: cq.message?.message_id ?? 0,
-                  data: cq.data ?? '',
-                  senderId: String(cq.from?.id ?? ''),
-                },
-              };
-              // Persist only after the consumer has handled the update. A crash
-              // during handling replays it instead of silently losing it.
-              persistOffset?.save(offset);
-              continue;
-            }
-
-            if (u.message) {
-              const m = u.message;
-              const chatId = String(m.chat.id);
-              if (chatId !== ownerChatId) {
-                persistOffset?.save(offset);
-                continue;
-              }
-
-              const reply = m.reply_to_message;
-              const audioDoc = !!m.document && (/^audio\//.test(m.document.mime_type ?? '') ||
-                /\.(m4a|mp3|wav|ogg|oga|opus|aac|flac|amr|3gp)$/i.test(m.document.file_name ?? ''));
-              yield {
-                type: 'message',
-                message: {
-                  id: `tg_${m.message_id}_${chatId}`,
-                  text: m.text ?? m.caption
-                    ?? (m.photo ? '[Photo]' : null)
-                    ?? (m.document ? `[Document: ${m.document.file_name ?? 'file'}]` : null)
-                    ?? (m.sticker ? `[Sticker${m.sticker.emoji ? ': ' + m.sticker.emoji : ''}]` : null)
-                    ?? (m.contact ? `[Contact: ${m.contact.first_name}${m.contact.last_name ? ' ' + m.contact.last_name : ''} — ${m.contact.phone_number}]` : null)
-                    ?? (m.location ? `[Location: ${m.location.latitude}, ${m.location.longitude}]` : null)
-                    ?? (m.poll ? `[Poll: "${m.poll.question}" — ${m.poll.options?.map((o: any) => o.text).join(', ')}]` : null)
-                    ?? undefined,
-                  // Audio sent as a file (a recorder app's .m4a) counts as audio, not as a document.
-                  voiceFileId: m.voice?.file_id ?? m.audio?.file_id ?? (audioDoc ? m.document.file_id : undefined),
-                  audioSeconds: m.voice?.duration ?? m.audio?.duration ?? undefined,
-                  audioBytes: audioDoc ? m.document.file_size : undefined,
-                  photoFileId: m.photo ? m.photo[m.photo.length - 1]?.file_id : undefined,
-                  documentFileId: audioDoc ? undefined : m.document?.file_id ?? undefined,
-                  documentName: m.document?.file_name ?? undefined,
-                  senderId: String(m.from?.id ?? ''),
-                  senderName: m.from?.first_name ?? 'Unknown',
-                  chatId,
-                  timestamp: m.date * 1000,
-                  replyTo: reply ? {
-                    text: m.quote?.text ?? reply.text ?? reply.caption,
-                    senderName: reply.from?.first_name,
-                    outside: isOutside(reply, ownerChatId) || Object.values(MAIL_ALERT_ICON).some(i => reply.text?.startsWith(i)),
-                  } : undefined,
-                  forwardedFrom: isOutside(m, ownerChatId) ? originName(m) : undefined,
-                },
-              };
-              persistOffset?.save(offset);
-            }
+            const update = toUpdate(u, ownerChatId);
+            if (update) yield update;
+            // Persist only after the consumer has handled the update. A crash
+            // during handling replays it instead of silently losing it.
+            persistOffset?.save(offset);
           }
         } catch (err) {
           if (signal.aborted) break;
@@ -332,24 +324,11 @@ export function createTelegramChannel(
     },
 
     async sendFile(chatId: string, filePath: string, caption?: string): Promise<void> {
-      const maxBytes = 50 * 1024 * 1024;
-      // Re-open with O_NOFOLLOW at send time. The path was validated when the
+      // Opened again here, following no link. The path was validated when the
       // tool was called, but the agent can still change its own workspace
       // before queued side effects are flushed; this prevents swapping in a
       // symlink to .env between validation and upload.
-      const fd = openSync(filePath, constants.O_RDONLY | constants.O_NOFOLLOW);
-      let data: Buffer;
-      try {
-        const st = fstatSync(fd);
-        if (!st.isFile()) throw new Error('Not a regular file');
-        if (st.size > maxBytes) throw new Error(`File too large to send: ${st.size} bytes (max ${maxBytes})`);
-        data = readFileSync(fd);
-        // The file can grow between fstat() and the read (the agent owns its
-        // workspace), so enforce the cap again on the bytes in hand.
-        if (data.byteLength > maxBytes) throw new Error(`File too large to send: over ${maxBytes} bytes`);
-      } finally {
-        closeSync(fd);
-      }
+      const { data } = readBytesNoFollow(filePath, 50 * 1024 * 1024);
       const name = basename(filePath).replace(/[\r\n"\\;]/g, '_').slice(0, 200) || 'file';
       const ext = extname(filePath).toLowerCase();
       const isImage = ['.jpg', '.jpeg', '.png', '.gif', '.webp'].includes(ext);
@@ -390,34 +369,17 @@ export function createTelegramChannel(
       const url = `https://api.telegram.org/file/bot${token}/${encodedPath}`;
       const res = await fetch(url, { signal: combineSignal(undefined, 60_000) });
       if (!res.ok) throw new Error(`File download failed: HTTP ${res.status}`);
-      const contentLength = Number(res.headers.get('content-length') || 0);
-      if (contentLength > MAX_FILE_SIZE) throw new Error(`File too large: ${contentLength} bytes`);
-      const reader = res.body?.getReader();
-      if (!reader) throw new Error('Telegram file response had no body');
-      const chunks: Uint8Array[] = [];
-      let total = 0;
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        if (!value) continue;
-        total += value.byteLength;
-        if (total > MAX_FILE_SIZE) {
-          await reader.cancel();
-          throw new Error(`File too large: over ${MAX_FILE_SIZE} bytes`);
-        }
-        chunks.push(value);
-      }
-      return Buffer.concat(chunks.map(c => Buffer.from(c)));
+      if (!res.body) throw new Error('Telegram file response had no body');
+      return readLimited(res, MAX_FILE_SIZE);
     },
 
-    async sendSettingsKeyboard(chatId: string, settings: CakeSettings): Promise<number> {
-      const result = await tg(token, 'sendMessage', {
+    async sendSettingsKeyboard(chatId: string, settings: CakeSettings): Promise<void> {
+      await tg(token, 'sendMessage', {
         chat_id: chatId,
         text: settingsText(settings),
         parse_mode: 'HTML',
         reply_markup: buildSettingsKeyboard(settings),
       });
-      return result.message_id;
     },
 
     async updateSettingsKeyboard(chatId: string, messageId: number, settings: CakeSettings): Promise<void> {
@@ -476,8 +438,10 @@ export function createTelegramChannel(
       await tg(token, 'setMyName', { name: name.slice(0, 64) });
     },
 
-    /** The text on the bot's empty chat (≤512) and its profile line (≤120). */
-    /** Each text only when given: setting one must not erase the other. */
+    /**
+     * The text on the bot's empty chat (≤512) and its profile line (≤120).
+     * Each only when given: setting one must not erase the other.
+     */
     async setDescription(description: string | undefined, short: string | undefined): Promise<void> {
       if (description !== undefined) await tg(token, 'setMyDescription', { description: description.slice(0, 512) });
       if (short !== undefined) await tg(token, 'setMyShortDescription', { short_description: short.slice(0, 120) });

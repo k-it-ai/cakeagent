@@ -16,7 +16,7 @@ import { resetCalendarClient, testCalendarLogin } from './calendar.js';
 import type { RunState } from '../types.js';
 import { toolText as text } from '../types.js';
 
-export interface MailPreset { imap: string; smtp: string; smtpPort: number; note: string; caldav?: string }
+interface MailPreset { imap: string; smtp: string; smtpPort: number; note: string; caldav?: string }
 
 // Hosts and ports from the providers' own help pages (Gmail and Fastmail are
 // the long-standing documented values). The login test catches any drift.

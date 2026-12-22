@@ -19,7 +19,7 @@ import { realDate } from './tasks.js';
 import type { Receipt } from './receipts.js';
 import { untrustedBlock } from './security.js';
 
-export interface Extraction {
+interface Extraction {
   kind: typeof DOC_KINDS[number] | 'none';
   vendor?: string;
   date?: string;
@@ -36,7 +36,7 @@ export interface Extraction {
 
 export type ModelTier = 'fast' | 'strong';
 
-export interface ScanDeps {
+interface ScanDeps {
   /** Run one extraction. readPath: the file the model may Read (images, scanned PDFs). */
   extract(tier: ModelTier, prompt: string, readPath: string | null): Promise<string>;
   pdfText(path: string): Promise<string | null>;
@@ -107,7 +107,7 @@ export function missingFields(e: Extraction): string[] {
   return miss;
 }
 
-export const CONFIDENT = 0.8;
+const CONFIDENT = 0.8;
 
 export function needsStrongModel(e: Extraction | null): boolean {
   if (!e) return true;

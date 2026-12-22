@@ -13,7 +13,7 @@ import { log } from './logger.js';
 import { configValue } from './secrets.js';
 import { rcloneConfPath } from './connectors/drive.js';
 
-export interface BackupStatus { at: string; ok: boolean; snapshot?: string; error?: string; seconds?: number }
+interface BackupStatus { at: string; ok: boolean; snapshot?: string; error?: string; seconds?: number }
 
 const LAST_KEY = 'backup:last';
 const PRUNE_KEY = 'backup:last_prune';
@@ -36,14 +36,15 @@ export function backupDue(now: Date, last: BackupStatus | null): boolean {
   return last.ok ? since > 20 * 3600_000 : since > 3600_000;
 }
 
-/** Paths restic must skip, relative to the install root. */
+/** Top-level entries of data/ that are not backed up (the database is, as a copy in data/backup). */
+export const NOT_BACKED_UP = [
+  'store.db', 'store.db-wal', 'store.db-shm', 'tmp', 'models', '.restic-cache', 'browser', 'persona',
+  '.restore', '.pre-restore', '.pre-update',
+];
+
+/** The same as paths for restic, relative to the install root. */
 export function backupExcludes(rootDir: string, dataDir: string): string[] {
-  const d = relative(rootDir, dataDir) || '.';
-  return [
-    `${d}/store.db`, `${d}/store.db-wal`, `${d}/store.db-shm`,
-    `${d}/tmp`, `${d}/models`, `${d}/.restic-cache`, `${d}/browser`, `${d}/persona`,
-    `${d}/.restore`, `${d}/.pre-restore`, `${d}/.pre-update`,
-  ];
+  return NOT_BACKED_UP.map(name => `${relative(rootDir, dataDir) || '.'}/${name}`);
 }
 
 function resticEnv(dataDir: string, repo?: string): NodeJS.ProcessEnv {
@@ -138,7 +139,7 @@ export async function runBackup(rootDir: string, dataDir: string): Promise<Backu
 // verifies the repository structure and reads one twelfth of the stored data
 // (a different twelfth each month, so a year covers everything).
 
-export interface CheckStatus { at: string; ok: boolean; subset: string; error?: string; seconds?: number }
+interface CheckStatus { at: string; ok: boolean; subset: string; error?: string; seconds?: number }
 const CHECK_KEY = 'backup:last_check';
 
 export function lastCheck(): CheckStatus | null {

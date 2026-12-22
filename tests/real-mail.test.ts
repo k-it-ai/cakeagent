@@ -171,10 +171,9 @@ test('mail: login test, read, search, attachments, move, drafts, watcher, routin
   assert.equal(att!.data.toString(), '%PDF-1.4\n% test invoice\n');
   assert.equal(att!.filename, 'invoice.pdf');
 
-  await mail.markRead(list[2]!.uid);
+  assert.equal(await mail.moveMail(list[1]!.uid, 'archive', 'INBOX', true), 'Archive');
+  assert.deepEqual((await mail.listMail({ folder: 'Archive' })).map(m => [m.subject, m.unread]), [['Big sale', false]]);
   assert.equal((await mail.listMail({ unreadOnly: true })).length, 2);
-  assert.equal(await mail.moveMail(list[1]!.uid, 'archive'), 'Archive');
-  assert.deepEqual((await mail.listMail({ folder: 'Archive' })).map(m => m.subject), ['Big sale']);
   assert.equal(await mail.saveDraft({ to: ['anna@friends.test'], subject: 'Re: Dinner on Friday?', body: 'Yes, 7 works!', inReplyTo: '<m1@friends.test>' }), 'Drafts');
   const draft = (await mail.listMail({ folder: 'Drafts' }))[0]!;
   const dr = await mail.readMail(draft.uid, 'Drafts');

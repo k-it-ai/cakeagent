@@ -108,10 +108,6 @@ export function canonicalPath(filePath: string): string {
   }
 }
 
-// Wrap outside content (mail, web pages, call transcripts, registry data) so
-// the model sees where it starts and ends. Markers inside the body are
-// defused first: otherwise a page could write "[/UNTRUSTED]" and continue
-// with text that looks like it came from us.
 /** Page text for the agent: scripts, styles, comments and tags removed, common entities decoded once. */
 export function htmlToText(html: string): string {
   const named: Record<string, string> = { lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ', amp: '&' };
@@ -180,6 +176,10 @@ export function splitMcpName(toolName: string): { server: string; tool: string }
 /** How a card shows one command argument: as typed, quoted when that is not obvious. */
 export const shownArg = (arg: string) => (/^[\w@%+=:,./-]+$/.test(arg) ? arg : JSON.stringify(arg));
 
+// Wrap outside content (mail, web pages, call transcripts, registry data) so
+// the model sees where it starts and ends. Markers inside the body are
+// defused first: otherwise a page could write "[/UNTRUSTED]" and continue
+// with text that looks like it came from us.
 export function untrustedBlock(label: string, body: string): string {
   const safeLabel = label.replace(/[[\]\r\n]/g, ' ').slice(0, 80);
   const defused = body.replace(/\[(\s*\/?\s*)UNTRUSTED/gi, '[$1untrusted-quote');
@@ -215,20 +215,37 @@ export function writeNewFile(path: string, data: string | Uint8Array, mode = 0o6
   writeFileSync(path, data, { mode, flag: 'wx' });
 }
 
+/** Put a file into a folder shared with the agent (data/downloads, data/tmp); returns its path. */
+export function writeShared(dir: string, name: string, data: string | Uint8Array): string {
+  ensureSharedDir(dir);
+  const path = join(dir, name);
+  writeNewFile(path, data, sharedMode('file'));
+  return path;
+}
+
 /**
  * Read a file through one open descriptor: a symlink at the path fails with
- * ELOOP, and the mode is that of the file actually read, so nothing can be
- * swapped in between a check and the read. A missing file fails with ENOENT.
+ * ELOOP, a pipe or device is refused, and size and mode are those of the file
+ * actually read, so nothing can be swapped in between a check and the read. A
+ * missing file fails with ENOENT.
  */
-export function readFileNoFollow(path: string): { text: string; mode: number } {
+export function readBytesNoFollow(path: string, max = Infinity): { data: Buffer; mode: number } {
   const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const st = fstatSync(fd);
     if (!st.isFile()) throw Object.assign(new Error(`${path} is not a regular file`), { code: 'EINVAL' });
-    return { text: readFileSync(fd, 'utf-8'), mode: st.mode };
+    const data = st.size > max ? null : readFileSync(fd);
+    // It can grow while it is read: the limit counts for the bytes in hand.
+    if (!data || data.length > max) throw new Error(`${path} is too large (max ${max} bytes)`);
+    return { data, mode: st.mode };
   } finally {
     closeSync(fd);
   }
+}
+
+export function readFileNoFollow(path: string): { text: string; mode: number } {
+  const { data, mode } = readBytesNoFollow(path);
+  return { text: data.toString('utf-8'), mode };
 }
 
 // Follow redirects manually and validate every hop. Checking only the initial
@@ -270,6 +287,26 @@ export async function safeFetch(url: string, init: RequestInit = {}, maxRedirect
     return res;
   }
   throw new Error('Too many redirects');
+}
+
+/** A response body of at most max bytes; empty if there is none. */
+export async function readLimited(res: Response, max: number): Promise<Buffer> {
+  const tooLarge = () => new Error(`Response too large (max ${max} bytes)`);
+  if (Number(res.headers.get('content-length') ?? '0') > max) throw tooLarge();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  const reader = res.body?.getReader();
+  while (reader) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > max) {
+      await reader.cancel();
+      throw tooLarge();
+    }
+    chunks.push(value);
+  }
+  return Buffer.concat(chunks);
 }
 
 /**

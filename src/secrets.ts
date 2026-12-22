@@ -28,13 +28,20 @@ import { toolText as text } from './types.js';
 export const SECRET_NAME_RE = /^[a-z][a-z0-9_]{1,40}$/;
 const SECRET_PREFIX = 'secret.';
 const LOGIN_PREFIX = 'login.';
-export const CAPTURE_TIMEOUT_MS = 10 * 60_000;
+const CAPTURE_TIMEOUT_MS = 10 * 60_000;
 
 // --- Secrets -----------------------------------------------------------------
 
 export function getSecret(name: string): string | null {
   if (!SECRET_NAME_RE.test(name)) return null;
   try { return vaultGet(SECRET_PREFIX + name)?.value ?? null; } catch { return null; }
+}
+
+/** Read a one-time answer and remove it. */
+export function takeSecret(name: string): string | null {
+  const value = getSecret(name);
+  try { vaultDelete(SECRET_PREFIX + name); } catch { /* vault unavailable */ }
+  return value;
 }
 
 export function setSecret(name: string, value: string): void {
@@ -90,7 +97,7 @@ interface PendingCapture {
 
 const captures = new Map<string, PendingCapture>(); // chatId → pending
 
-export interface CaptureNotifier {
+interface CaptureNotifier {
   send(chatId: string, text: string): Promise<void>;
   deleteMessage(chatId: string, messageId: number): Promise<boolean>;
   sendFile?(chatId: string, path: string, caption: string): Promise<void>;
@@ -217,7 +224,7 @@ export function cancelAllCaptures(): void {
 
 // --- Logins ------------------------------------------------------------------
 
-export interface Login { site: string; username: string; password: string; createdAt: string }
+interface Login { site: string; username: string; password: string; createdAt: string }
 
 /** Registrable host of a URL or bare domain, lowercased; null if unusable. */
 export function siteOf(input: string): string | null {
@@ -237,7 +244,7 @@ export function urlMatchesSite(pageUrl: string, site: string): boolean {
   return host === site || host.endsWith('.' + site);
 }
 
-export function loginName(site: string): string {
+function loginName(site: string): string {
   return LOGIN_PREFIX + site.replace(/[^a-z0-9.-]/g, '-').slice(0, 58);
 }
 
@@ -380,16 +387,9 @@ export function secretTools(state: RunState, chatId: string): Array<SdkMcpToolDe
 }
 
 /** Resolve a secret reference for the browser: "login:<site>" → its password, bound to the site. */
-export function resolveSecretRef(ref: string): { value: string; site: string | null } | null {
-  if (ref.startsWith('login:')) {
-    const site = siteOf(ref.slice(6));
-    const l = site ? getLogin(site) : null;
-    return l ? { value: l.password, site: l.site } : null;
-  }
-  if (ref.startsWith('login-user:')) {
-    const site = siteOf(ref.slice(11));
-    const l = site ? getLogin(site) : null;
-    return l ? { value: l.username, site: l.site } : null;
-  }
-  return null;
+export function resolveSecretRef(ref: string): { value: string; site: string } | null {
+  const m = /^(login|login-user):(.*)$/s.exec(ref);
+  const site = m && siteOf(m[2]!);
+  const l = site ? getLogin(site) : null;
+  return l && { value: m![1] === 'login' ? l.password : l.username, site: l.site };
 }

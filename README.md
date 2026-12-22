@@ -7,7 +7,7 @@
 [![Build](https://github.com/k-it-ai/cakeagent/actions/workflows/build.yml/badge.svg)](https://github.com/k-it-ai/cakeagent/actions/workflows/build.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-A personal AI agent you can actually read — around 13,000 lines of TypeScript and 8 runtime dependencies.
+A personal AI agent you can actually read — around 14,000 lines of TypeScript and 8 runtime dependencies.
 
 CakeAgent connects Claude to Telegram and gives it tools, voice, scheduling, file access, web fetch, and code execution. It can also read and send your mail, keep your calendar, file receipts, make phone calls and browse the web — each one asks you before it acts for you. New capabilities come from two ecosystems: **MCP** (runtime tool servers) and **skills.sh** (knowledge-driven CLI integrations). Ask "add Google Calendar" in chat and it installs itself.
 
@@ -19,11 +19,11 @@ Runs as a single Node.js 22+ process under a dedicated system user. No web UI, n
 
 Open-source AI assistants have a bloat problem. The popular ones ship 400K+ lines of code, 50+ dependencies, WebSocket control planes, and custom plugin marketplaces — then get hit with critical RCE vulnerabilities and tens of thousands of exposed instances. Their plugin ecosystems? Some have been found to leak credentials.
 
-CakeAgent does little itself and lets the ecosystem do the rest. The entire codebase is ~13,000 lines. Integrations come from two open ecosystems — MCP (thousands of tool servers) and skills.sh (CLI knowledge packs). No custom plugin format, no marketplace.
+CakeAgent does little itself and lets the ecosystem do the rest. The entire codebase is ~14,000 lines. Integrations come from two open ecosystems — MCP (thousands of tool servers) and skills.sh (CLI knowledge packs). No custom plugin format, no marketplace.
 
 | | CakeAgent | Popular alternatives |
 |---|---|---|
-| **Source code** | ~13,000 LOC | 400K+ LOC, 50+ modules |
+| **Source code** | ~14,000 LOC | 400K+ LOC, 50+ modules |
 | **Dependencies** | 8 | 47+ direct |
 | **Open ports** | 0 | WebSocket, HTTP API |
 | **Telegram** | ~500 LOC raw `fetch()` | Framework + adapter |
@@ -161,7 +161,7 @@ Three system tasks run automatically (configurable via settings, disable by sett
 | Task | Default schedule | What it does |
 |------|-----------------|-------------|
 | **Morning check-in** | 8:57am daily | Today's appointments with one line of prep per meeting (from your latest mail with those people), due tasks, quiet follow-ups, mail that needs you — and, if there is something good, 1–3 ideas with ➕ buttons |
-| **Evening note** | 8:47pm daily | A short, humble wrap-up: what happened, what is coming tomorrow. Skipped on quiet days |
+| **Evening note** | 8:47pm daily | A short, humble wrap-up: what happened, what is coming tomorrow. On quiet days just a short good night |
 | **Dream** | 3:23am daily | Tidies memory topics — removes outdated entries, merges duplicates, fixes contradictions |
 
 
@@ -372,7 +372,7 @@ Shell commands (allowed and denied), approvals, installs and every change a tool
 | `/help` | List commands |
 
 ```bash
-sudo bash /usr/local/lib/cakeagent/setup.sh update    # Same as /update, plus a health check after restart
+sudo bash /usr/local/lib/cakeagent/setup.sh update    # Same as /update (which runs it as a root job)
 sudo bash /usr/local/lib/cakeagent/setup.sh browser   # Install Podman and build the browser container
 sudo bash /usr/local/lib/cakeagent/setup.sh privsep   # Turn the privilege split on again (default at install) or repair it
 sudo bash /usr/local/lib/cakeagent/setup.sh voice     # Speech recognition (ffmpeg, whisper.cpp, model)

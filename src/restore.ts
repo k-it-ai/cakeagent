@@ -10,28 +10,25 @@
 // (it ships with the code).
 
 import { execFile } from 'node:child_process';
-import { closeSync, constants, cpSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readSync, renameSync, rmSync, statSync, chmodSync } from 'node:fs';
+import { cpSync, existsSync, lstatSync, mkdirSync, readdirSync, renameSync, rmSync, statSync, chmodSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import Database from 'better-sqlite3';
 import { tool, type SdkMcpToolDefinition } from '@anthropic-ai/claude-agent-sdk';
 import { z } from 'zod';
-import { backupConfigured, claimBackupLock, releaseBackupLock, restic, runBackup } from './backup.js';
+import { NOT_BACKED_UP, backupConfigured, claimBackupLock, releaseBackupLock, restic, runBackup } from './backup.js';
 import { closeDb, getDb, getKv, logAudit, setKv } from './store.js';
 import { configValue, setConfig } from './secrets.js';
-import { reencryptVault } from './vault.js';
+import { readKeyFile, reencryptVault } from './vault.js';
 import { requestApproval } from './approvals.js';
 import { log } from './logger.js';
 import type { RunState } from './types.js';
 import { toolText as text } from './types.js';
 
-export const SNAPSHOT_RE = /^[0-9a-f]{8,64}$/;
+const SNAPSHOT_RE = /^[0-9a-f]{8,64}$/;
 const DONE_KEY = 'restore:done';
 const PRE_DAYS = 7;
 /** Top-level entries of data/ a restore leaves alone. */
-const KEEP_DATA = new Set([
-  'backup', 'rclone', 'tmp', 'downloads', 'models', 'browser', 'persona', '.restic-cache',
-  'vault.key', 'store.db', 'store.db-wal', 'store.db-shm', '.restore', '.pre-restore', '.pre-update',
-]);
+const KEEP_DATA = new Set([...NOT_BACKED_UP, 'backup', 'rclone', 'downloads', 'vault.key']);
 /** Settings carried over from the running server into the restored database. */
 const KEEP_KV = ['tg_offset', 'config:RCLONE_REMOTE', 'config:RCLONE_PROVIDER', 'config:RCLONE_READONLY', 'drive:connected_at', 'drive:reminded_at', 'config:BACKUP_REPO'];
 const KEEP_VAULT = ['secret.restic_password'];
@@ -73,15 +70,12 @@ function move(src: string, dst: string): void {
   }
 }
 
-/** First 32 bytes of a regular file, opened without following symlinks (no check-then-read race). */
+/** The backup's vault key, or null if there is no usable one. */
 function readKey(path: string): Buffer | null {
-  let fd: number;
-  try { fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW); } catch { return null; }
   try {
-    if (!fstatSync(fd).isFile()) return null;
-    const buf = Buffer.alloc(32);
-    return readSync(fd, buf, 0, 32, 0) === 32 ? buf : null;
-  } catch { return null; } finally { closeSync(fd); }
+    const k = readKeyFile(path);
+    return k?.length === 32 ? k : null;
+  } catch { return null; }
 }
 
 /**
@@ -101,8 +95,7 @@ function prepareDatabase(dbPath: string, oldKey: Buffer | null, done: { snapshot
     const setKvIn = db.prepare('INSERT INTO kv (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value');
     for (const k of KEEP_KV) { const v = getKv(k); if (v !== null) setKvIn.run(k, v); }
     const hasVault = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'vault'").get();
-    const curVault = cur.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'vault'").get();
-    if (hasVault && curVault) {
+    if (hasVault) {
       // Rows are already encrypted with this server's key: copy them as they are.
       const put = db.prepare(`INSERT INTO vault (name, kind, iv, tag, data, updated_at) VALUES (@name, @kind, @iv, @tag, @data, @updated_at)
         ON CONFLICT(name) DO UPDATE SET kind=excluded.kind, iv=excluded.iv, tag=excluded.tag, data=excluded.data, updated_at=excluded.updated_at`);

@@ -2,14 +2,14 @@
 // in the orchestrator (.env or vault) and never reach the agent process.
 
 import { ImapFlow } from 'imapflow';
-import type { MessageStructureObject } from 'imapflow';
+import type { FetchMessageObject, MessageStructureObject } from 'imapflow';
 import nodemailer from 'nodemailer';
 import MailComposer from 'nodemailer/lib/mail-composer/index.js';
 import { htmlToText } from '../security.js';
 import { configValue } from '../secrets.js';
 import { log } from '../logger.js';
 
-export interface MailSummary {
+interface MailSummary {
   uid: number;
   from: string;
   subject: string;
@@ -18,7 +18,7 @@ export interface MailSummary {
   flagged: boolean;
 }
 
-export interface MailMessage extends MailSummary {
+interface MailMessage extends MailSummary {
   to: string;
   messageId?: string;
   references?: string;
@@ -92,42 +92,44 @@ function addr(list?: Array<{ name?: string; address?: string }>): string {
   return (list ?? []).map(a => a.name ? `${a.name} <${a.address ?? ''}>` : a.address ?? '').join(', ');
 }
 
+/** One connection with this folder open. */
+function withMailbox<T>(folder: string, fn: (client: ImapFlow) => Promise<T>): Promise<T> {
+  return withImap(async client => {
+    const lock = await client.getMailboxLock(folder);
+    try { return await fn(client); } finally { lock.release(); }
+  });
+}
+
+const toSummary = (m: FetchMessageObject): MailSummary => ({
+  uid: m.uid,
+  from: addr(m.envelope?.from),
+  subject: m.envelope?.subject ?? '(no subject)',
+  date: m.envelope?.date ? new Date(m.envelope.date).toISOString() : '',
+  unread: !m.flags?.has('\\Seen'),
+  flagged: !!m.flags?.has('\\Flagged'),
+});
+
 async function summarize(client: ImapFlow, uids: number[]): Promise<MailSummary[]> {
   if (uids.length === 0) return [];
   const out: MailSummary[] = [];
   for await (const m of client.fetch(uids.join(','), { envelope: true, flags: true, uid: true }, { uid: true })) {
-    out.push({
-      uid: m.uid,
-      from: addr(m.envelope?.from),
-      subject: m.envelope?.subject ?? '(no subject)',
-      date: m.envelope?.date ? new Date(m.envelope.date).toISOString() : '',
-      unread: !m.flags?.has('\\Seen'),
-      flagged: !!m.flags?.has('\\Flagged'),
-    });
+    out.push(toSummary(m));
   }
   return out.sort((a, b) => b.uid - a.uid);
 }
 
-export async function listMail(opts: { folder?: string; unreadOnly?: boolean; limit?: number; sinceUid?: number }): Promise<MailSummary[]> {
-  return withImap(async client => {
-    const lock = await client.getMailboxLock(opts.folder ?? 'INBOX');
-    try {
-      const query = opts.sinceUid ? { uid: `${opts.sinceUid + 1}:*` }
-        : opts.unreadOnly ? { seen: false } : { all: true };
-      const uids = (await client.search(query, { uid: true })) || [];
-      const recent = uids.filter(u => !opts.sinceUid || u > opts.sinceUid).slice(-(opts.limit ?? 20));
-      return summarize(client, recent);
-    } finally { lock.release(); }
+export async function listMail(opts: { folder?: string; unreadOnly?: boolean; limit?: number }): Promise<MailSummary[]> {
+  return withMailbox(opts.folder ?? 'INBOX', async client => {
+    const query = opts.unreadOnly ? { seen: false } : { all: true };
+    const uids = (await client.search(query, { uid: true })) || [];
+    return summarize(client, uids.slice(-(opts.limit ?? 20)));
   });
 }
 
 export async function searchMail(query: string, limit = 20, folder = 'INBOX'): Promise<MailSummary[]> {
-  return withImap(async client => {
-    const lock = await client.getMailboxLock(folder);
-    try {
-      const uids = (await client.search({ or: [{ subject: query }, { from: query }, { body: query }] }, { uid: true })) || [];
-      return summarize(client, uids.slice(-limit));
-    } finally { lock.release(); }
+  return withMailbox(folder, async client => {
+    const uids = (await client.search({ or: [{ subject: query }, { from: query }, { body: query }] }, { uid: true })) || [];
+    return summarize(client, uids.slice(-limit));
   });
 }
 
@@ -194,13 +196,8 @@ async function readOne(client: ImapFlow, uid: number, maxChars: number): Promise
   }
   const refs = m.headers?.toString('utf-8').replace(/^references:\s*/i, '').replace(/\s+/g, ' ').trim();
   return {
-    uid: m.uid,
-    from: addr(m.envelope?.from),
+    ...toSummary(m),
     to: addr(m.envelope?.to),
-    subject: m.envelope?.subject ?? '(no subject)',
-    date: m.envelope?.date ? new Date(m.envelope.date).toISOString() : '',
-    unread: !m.flags?.has('\\Seen'),
-    flagged: !!m.flags?.has('\\Flagged'),
     messageId: m.envelope?.messageId,
     references: refs || undefined,
     text: text.slice(0, maxChars),
@@ -209,42 +206,33 @@ async function readOne(client: ImapFlow, uid: number, maxChars: number): Promise
 }
 
 export async function readMail(uid: number, folder = 'INBOX', maxChars = 20_000): Promise<MailMessage | null> {
-  return withImap(async client => {
-    const lock = await client.getMailboxLock(folder);
-    try { return await readOne(client, uid, maxChars); } finally { lock.release(); }
-  });
+  return withMailbox(folder, client => readOne(client, uid, maxChars));
 }
 
 /** Several mails over one connection; a mail that cannot be read is left out. */
 export async function readMails(uids: number[], folder = 'INBOX', maxChars = 20_000): Promise<Map<number, MailMessage>> {
   const out = new Map<number, MailMessage>();
   if (!uids.length) return out;
-  await withImap(async client => {
-    const lock = await client.getMailboxLock(folder);
-    try {
-      for (const uid of uids) {
-        try { const m = await readOne(client, uid, maxChars); if (m) out.set(uid, m); } catch { /* headers only */ }
-      }
-    } finally { lock.release(); }
+  await withMailbox(folder, async client => {
+    for (const uid of uids) {
+      try { const m = await readOne(client, uid, maxChars); if (m) out.set(uid, m); } catch { /* headers only */ }
+    }
   });
   return out;
 }
 
 /** Download one attachment part (for receipts). */
 export async function downloadAttachment(uid: number, part: string, folder = 'INBOX', maxBytes = 20 * 1024 * 1024): Promise<{ data: Buffer; filename: string; contentType: string } | null> {
-  return withImap(async client => {
-    const lock = await client.getMailboxLock(folder);
-    try {
-      // One byte more than allowed: imapflow cuts at maxBytes, so a file of
-      // exactly the limit and a larger (cut, broken) one would look the same.
-      const dl = await client.download(String(uid), part, { uid: true, maxBytes: maxBytes + 1 });
-      if (!('content' in dl) || !dl.content) return null;
-      return { data: await collect(dl.content, maxBytes, false), filename: dl.meta?.filename ?? 'attachment', contentType: dl.meta?.contentType ?? 'application/octet-stream' };
-    } finally { lock.release(); }
+  return withMailbox(folder, async client => {
+    // One byte more than allowed: imapflow cuts at maxBytes, so a file of
+    // exactly the limit and a larger (cut, broken) one would look the same.
+    const dl = await client.download(String(uid), part, { uid: true, maxBytes: maxBytes + 1 });
+    if (!('content' in dl) || !dl.content) return null;
+    return { data: await collect(dl.content, maxBytes, false), filename: dl.meta?.filename ?? 'attachment', contentType: dl.meta?.contentType ?? 'application/octet-stream' };
   });
 }
 
-export async function moveMail(uid: number, to: 'archive' | 'junk' | string, folder = 'INBOX'): Promise<string> {
+export async function moveMail(uid: number, to: 'archive' | 'junk' | string, folder = 'INBOX', markRead = false): Promise<string> {
   return withImap(async client => {
     const dest = to === 'archive' ? await specialFolder(client, '\\Archive', ['Archive', 'Archives', '[Gmail]/All Mail'])
       : to === 'junk' ? await specialFolder(client, '\\Junk', ['Junk', 'Spam', '[Gmail]/Spam'])
@@ -252,17 +240,11 @@ export async function moveMail(uid: number, to: 'archive' | 'junk' | string, fol
     if (!dest) throw new Error(`No ${to} folder found`);
     const lock = await client.getMailboxLock(folder);
     try {
+      if (markRead) await client.messageFlagsAdd(String(uid), ['\\Seen'], { uid: true });
       const ok = await client.messageMove(String(uid), dest, { uid: true });
       if (!ok) throw new Error('Move failed');
       return dest;
     } finally { lock.release(); }
-  });
-}
-
-export async function markRead(uid: number, folder = 'INBOX'): Promise<void> {
-  await withImap(async client => {
-    const lock = await client.getMailboxLock(folder);
-    try { await client.messageFlagsAdd(String(uid), ['\\Seen'], { uid: true }); } finally { lock.release(); }
   });
 }
 

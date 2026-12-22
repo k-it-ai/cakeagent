@@ -138,7 +138,7 @@ function icsStamp(d: Date): string {
   return d.toISOString().replace(/[-:]/g, '').replace(/\.\d{3}/, '');
 }
 
-export interface IcsEvent {
+interface IcsEvent {
   summary: string; start: Date; end: Date; allDay?: boolean; location?: string; notes?: string; uid?: string;
   /** Invitation (iMIP): METHOD:REQUEST with organizer and attendees. */
   invite?: { organizer: string; attendees: string[] };
@@ -188,19 +188,19 @@ function eventRange(e: Pick<CalendarEvent, 'start' | 'end' | 'allDay'>): [number
 }
 
 /**
- * Free meeting slots: weekdays, between dayStart and dayEnd local time, on a
+ * Free meeting slots: weekdays, 9 to 18 local time, on a
  * 30-minute grid, not overlapping timed events (all-day entries such as
  * birthdays do not block). Prefers one slot per day so the choice is real.
  */
-export function freeSlots(events: CalendarEvent[], o: { from: Date; to: Date; minutes: number; count?: number; dayStart?: number; dayEnd?: number; now?: Date }): Date[] {
-  const count = o.count ?? 3, dayStart = o.dayStart ?? 9, dayEnd = o.dayEnd ?? 18, len = o.minutes * 60_000;
+export function freeSlots(events: CalendarEvent[], o: { from: Date; to: Date; minutes: number; count?: number; now?: Date }): Date[] {
+  const count = o.count ?? 3, len = o.minutes * 60_000;
   const busy = events.filter(e => !e.allDay).map(eventRange).filter((r): r is [number, number] => r !== null);
   const earliest = Math.max(o.from.getTime(), (o.now ?? new Date()).getTime() + 2 * 3_600_000);
   const perDay: Date[][] = [];
   for (let day = new Date(o.from); day <= o.to && perDay.length < 30; day.setDate(day.getDate() + 1)) {
     if (day.getDay() === 0 || day.getDay() === 6) continue;
     const free: Date[] = [];
-    for (let m = dayStart * 60; m + o.minutes <= dayEnd * 60; m += 30) {
+    for (let m = 9 * 60; m + o.minutes <= 18 * 60; m += 30) {
       const s = new Date(day.getFullYear(), day.getMonth(), day.getDate(), Math.floor(m / 60), m % 60).getTime();
       if (s < earliest || s + len > o.to.getTime() + 86_400_000) continue;
       if (busy.some(([bs, be]) => s < be && s + len > bs)) continue;

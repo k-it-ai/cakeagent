@@ -18,7 +18,7 @@ import { MAX_CARD_TEXT } from './types.js';
 import { literal, visible } from './security.js';
 import type { OutgoingMail } from './connectors/mail.js';
 
-export interface DraftDeps {
+interface DraftDeps {
   send(text: string): Promise<void>;
   sendButtons(text: string, buttons: Button[][]): Promise<number>;
   edit(messageId: number, text: string, buttons?: Button[][]): Promise<void>;
@@ -36,24 +36,12 @@ interface MailPayload { kind: 'mail'; mail: OutgoingMail }
 interface InvitePayload { kind: 'invite'; to: string[]; title: string; minutes: number; location?: string; note?: string; slots: string[] }
 type Payload = MailPayload | InvitePayload;
 
-const ready = new WeakSet<object>();
-function db() {
-  const d = getDb();
-  if (!ready.has(d)) {
-    d.exec(`CREATE TABLE IF NOT EXISTS cards (
-      id INTEGER PRIMARY KEY AUTOINCREMENT, payload TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'open',
-      message_id INTEGER, created_at INTEGER NOT NULL)`);
-    ready.add(d);
-  }
-  return d;
-}
-
 function getCard(id: number): { id: number; payload: Payload; status: string; messageId: number | null; createdAt: number } | null {
-  const r = db().prepare('SELECT id, payload, status, message_id AS messageId, created_at AS createdAt FROM cards WHERE id = ?').get(id) as
+  const r = getDb().prepare('SELECT id, payload, status, message_id AS messageId, created_at AS createdAt FROM cards WHERE id = ?').get(id) as
     { id: number; payload: string; status: string; messageId: number | null; createdAt: number } | undefined;
   return r ? { ...r, payload: JSON.parse(r.payload) as Payload } : null;
 }
-const setStatus = (id: number, status: string) => db().prepare('UPDATE cards SET status = ? WHERE id = ?').run(status, id);
+const setStatus = (id: number, status: string) => getDb().prepare('UPDATE cards SET status = ? WHERE id = ?').run(status, id);
 
 // --- Mail drafts --------------------------------------------------------------
 
@@ -68,12 +56,12 @@ function fitsCard(text: string): void {
   if (text.length > MAX_CARD_TEXT) throw new Error('too long for a card (recipients, subject or note): shorten or split it');
 }
 
-export function mailHeader(m: OutgoingMail): string {
+function mailHeader(m: OutgoingMail): string {
   return `To: ${m.to.join(', ')}${m.cc?.length ? `\nCc: ${m.cc.join(', ')}` : ''}\nSubject: ${m.subject}`;
 }
 
 /** Long bodies: the full text in parts, sent before the card. */
-export function bodyParts(m: OutgoingMail): string[] {
+function bodyParts(m: OutgoingMail): string[] {
   const body = visible(m.body);
   if (visible(mailHeader(m)).length + body.length + 2 <= CARD_PART) return [];
   const parts: string[] = [];
@@ -86,7 +74,7 @@ export function bodyParts(m: OutgoingMail): string[] {
   return parts;
 }
 
-export function mailCardText(m: OutgoingMail, status = '✉️ *Draft*'): string {
+function mailCardText(m: OutgoingMail, status = '✉️ *Draft*'): string {
   const n = bodyParts(m).length;
   return n
     ? `${status}\n${literal(mailHeader(m))}\nThe full text (${m.body.length} characters) is in the ${n} message${n > 1 ? 's' : ''} above.`
@@ -104,7 +92,7 @@ export async function proposeMail(m: OutgoingMail): Promise<number | null> {
   for (const part of parts) fitsCard(literal(part));
   // A newer draft to the same people about the same thing replaces the old card.
   const key = (x: OutgoingMail) => `${[...x.to].sort().join(',')}|${x.subject.replace(/^(re|aw|fwd?|wg):\s*/i, '').toLowerCase()}`;
-  const open = db().prepare("SELECT id FROM cards WHERE status IN ('open', 'editing') AND created_at > ?").all(Date.now() - 7 * 86_400_000) as Array<{ id: number }>;
+  const open = getDb().prepare("SELECT id FROM cards WHERE status IN ('open', 'editing') AND created_at > ?").all(Date.now() - 7 * 86_400_000) as Array<{ id: number }>;
   for (const { id } of open) {
     const c = getCard(id);
     if (c?.payload.kind === 'mail' && key(c.payload.mail) === key(m)) {
@@ -112,22 +100,22 @@ export async function proposeMail(m: OutgoingMail): Promise<number | null> {
       if (c.messageId) await deps.edit(c.messageId, mailCardText(c.payload.mail, '✉️ *Replaced by a newer draft below*')).catch(() => {});
     }
   }
-  const info = db().prepare('INSERT INTO cards (payload, created_at) VALUES (?, ?)').run(JSON.stringify({ kind: 'mail', mail: m } satisfies MailPayload), Date.now());
+  const info = getDb().prepare('INSERT INTO cards (payload, created_at) VALUES (?, ?)').run(JSON.stringify({ kind: 'mail', mail: m } satisfies MailPayload), Date.now());
   const id = Number(info.lastInsertRowid);
   for (const [i, part] of parts.entries()) await deps.send(`✉️ *Draft #${id}* — part ${i + 1}/${parts.length}\n${literal(part)}`);
   const messageId = await deps.sendButtons(mailCardText(m), mailButtons(id));
-  db().prepare('UPDATE cards SET message_id = ? WHERE id = ?').run(messageId, id);
+  getDb().prepare('UPDATE cards SET message_id = ? WHERE id = ?').run(messageId, id);
   logAudit('mail_card', `#${id} to=${m.to.join(',')}`);
   return id;
 }
 
 // --- Invites ------------------------------------------------------------------
 
-export function slotLabel(d: Date): string {
+function slotLabel(d: Date): string {
   return d.toLocaleString('en-GB', { weekday: 'short', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
 }
 
-export function inviteCardText(p: Omit<InvitePayload, 'kind'>): string {
+function inviteCardText(p: Omit<InvitePayload, 'kind'>): string {
   const details = `${p.title} (${p.minutes} min)\nWith: ${p.to.join(', ')}${p.location ? `\nWhere: ${p.location}` : ''}${p.note ? `\n\n${p.note}` : ''}`;
   return `📅 *Invite*\n${literal(details)}\nPick a time — I send the invitation and add it to your calendar:`;
 }
@@ -140,10 +128,10 @@ const inviteButtons = (id: number, slots: string[]): Button[][] => [
 export async function proposeInvite(p: Omit<InvitePayload, 'kind'>): Promise<number | null> {
   if (!deps) return null;
   fitsCard(inviteCardText(p));
-  const info = db().prepare('INSERT INTO cards (payload, created_at) VALUES (?, ?)').run(JSON.stringify({ kind: 'invite', ...p } satisfies InvitePayload), Date.now());
+  const info = getDb().prepare('INSERT INTO cards (payload, created_at) VALUES (?, ?)').run(JSON.stringify({ kind: 'invite', ...p } satisfies InvitePayload), Date.now());
   const id = Number(info.lastInsertRowid);
   const messageId = await deps.sendButtons(inviteCardText(p), inviteButtons(id, p.slots));
-  db().prepare('UPDATE cards SET message_id = ? WHERE id = ?').run(messageId, id);
+  getDb().prepare('UPDATE cards SET message_id = ? WHERE id = ?').run(messageId, id);
   logAudit('invite_card', `#${id} to=${p.to.join(',')}`);
   return id;
 }

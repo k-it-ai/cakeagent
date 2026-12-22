@@ -15,7 +15,7 @@ import type { Button, RunState } from './types.js';
 import { MAX_CARD_TEXT, waitForOwner, toolText, type ToolText } from './types.js';
 import { cardLine, literal } from './security.js';
 
-export type Decision = 'approved' | 'rejected' | 'timeout';
+type Decision = 'approved' | 'rejected' | 'timeout';
 
 export interface ApprovalRequest {
   /** One line: what will happen ("Send email to anna@example.com"). */
@@ -26,7 +26,7 @@ export interface ApprovalRequest {
   reason?: string;
 }
 
-export interface ApprovalNotifier {
+interface ApprovalNotifier {
   send(text: string, buttons: Button[][]): Promise<number>;
   edit(messageId: number, text: string): Promise<void>;
 }
@@ -40,7 +40,7 @@ interface Pending {
 }
 
 /** Extra buttons that also save a rule (see rules.ts): ♾ Always / 🚫 Never. */
-export interface RuleButtons {
+interface RuleButtons {
   // Both return why the rule was not saved, or null.
   /** Shown only when this call may be allowed for good. */
   always?: () => string | null;
@@ -152,8 +152,6 @@ export function resolveApproval(data: string): boolean {
   const m = /^ap:([0-9a-f]{12}):([ynab])$/.exec(data);
   if (!m) return false;
   const k = m[2];
-  // "Always" only where the card offered it; anything else counts as Approve.
-  if (k === 'a' && !pending.get(m[1]!)?.rule?.always) return settle(m[1]!, 'approved');
   return settle(m[1]!, k === 'y' || k === 'a' ? 'approved' : 'rejected', k === 'a' ? 'always' : k === 'b' ? 'never' : undefined);
 }
 

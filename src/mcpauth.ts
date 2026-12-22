@@ -18,11 +18,11 @@ import type { FetchLike } from '@modelcontextprotocol/sdk/shared/transport.js';
 import { safeFetch } from './security.js';
 import { vaultDelete, vaultGet, vaultSet } from './vault.js';
 
-export const REDIRECT_URL = 'http://127.0.0.1:53683/callback';
+const REDIRECT_URL = 'http://127.0.0.1:53683/callback';
 const SIGN_IN_MS = 15 * 60_000;
 
 /** Every request to a hosted server goes through the SSRF guard. Long-lived streams carry their own signal. */
-export const mcpFetch: FetchLike = (url, init) =>
+const mcpFetch: FetchLike = (url, init) =>
   safeFetch(String(url), init ?? {}, 5, init?.signal ? 0 : 30_000);
 
 export type Transport = 'streamable-http' | 'sse';
@@ -96,7 +96,7 @@ async function countTools(url: string, kind: Transport, server: string, fetch?: 
   try { return (await client.listTools()).tools.length; } finally { await client.close().catch(() => {}); }
 }
 
-export type StartResult = { connected: number } | { link: string; host: string };
+type StartResult = { connected: number } | { link: string; host: string };
 
 /** Connect, or return the provider's sign-in link when the server asks for one. `fetch` only for tests. */
 export async function startSignIn(server: string, url: string, kind: Transport, fetch?: FetchLike): Promise<StartResult> {

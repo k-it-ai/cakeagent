@@ -1,5 +1,5 @@
 import Database from 'better-sqlite3';
-import { readFileSync, writeFileSync, existsSync, mkdirSync, renameSync, unlinkSync, openSync, fstatSync, closeSync, constants } from 'node:fs';
+import { writeFileSync, existsSync, mkdirSync, renameSync, unlinkSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
 import type { IncomingMessage, ScheduledTask, CakeSettings } from './types.js';
@@ -7,7 +7,7 @@ import {
   CakeSettingsSchema, DEFAULT_SETTINGS, normalizeSettings, redactSecrets,
   MAX_SKILL_BYTES,
 } from './types.js';
-import { isPathInside, canonicalPath, readFileNoFollow } from './security.js';
+import { isPathInside, canonicalPath, readBytesNoFollow, readFileNoFollow } from './security.js';
 import { log } from './logger.js';
 
 let db: Database.Database;
@@ -74,6 +74,53 @@ export function initDb(dir: string): void {
     CREATE TABLE IF NOT EXISTS message_seq (
       id INTEGER PRIMARY KEY AUTOINCREMENT
     );
+
+    -- Tables of the feature modules.
+    CREATE TABLE IF NOT EXISTS tasks (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      kind TEXT NOT NULL, title TEXT NOT NULL, who TEXT, due TEXT, source TEXT,
+      status TEXT NOT NULL DEFAULT 'open', created_at INTEGER NOT NULL, done_at INTEGER);
+    CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status, due);
+    CREATE TABLE IF NOT EXISTS cards (
+      id INTEGER PRIMARY KEY AUTOINCREMENT, payload TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'open',
+      message_id INTEGER, created_at INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS price_watches (
+      id INTEGER PRIMARY KEY AUTOINCREMENT, item TEXT NOT NULL, url TEXT NOT NULL, target REAL, currency TEXT,
+      last_price REAL, lowest REAL, notified_price REAL, schedule_id INTEGER, created_at INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS mail_routines (
+      id INTEGER PRIMARY KEY AUTOINCREMENT, sender TEXT NOT NULL, subject TEXT,
+      action TEXT NOT NULL, created_at INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS watch_rules (sender TEXT PRIMARY KEY, verdict TEXT NOT NULL, updated_at INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS watch_items (
+      id INTEGER PRIMARY KEY AUTOINCREMENT, source TEXT NOT NULL, ref TEXT NOT NULL,
+      sender TEXT, title TEXT NOT NULL, summary TEXT, importance TEXT NOT NULL,
+      status TEXT NOT NULL, created_at INTEGER NOT NULL, delivered_at INTEGER);
+    CREATE INDEX IF NOT EXISTS idx_watch_items_created ON watch_items(created_at);
+    CREATE TABLE IF NOT EXISTS calls (
+      id TEXT PRIMARY KEY, number TEXT NOT NULL, callee TEXT NOT NULL, goal TEXT NOT NULL,
+      status TEXT NOT NULL, ended_reason TEXT, summary TEXT, cost REAL, created_at INTEGER NOT NULL, ended_at INTEGER);
+    CREATE TABLE IF NOT EXISTS receipts (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      kind TEXT NOT NULL, vendor TEXT NOT NULL, date TEXT NOT NULL,
+      total REAL, currency TEXT, tax REAL, category TEXT NOT NULL,
+      payment_method TEXT, title TEXT, due_date TEXT, notes TEXT, items TEXT,
+      file_path TEXT NOT NULL, remote_path TEXT, created_at INTEGER NOT NULL,
+      remind INTEGER NOT NULL DEFAULT 0, paid_at INTEGER, reminded_at INTEGER,
+      warranty_until TEXT, warranty_noted INTEGER);
+    CREATE INDEX IF NOT EXISTS idx_receipts_date ON receipts(date);
+    CREATE TABLE IF NOT EXISTS usage_log (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      ts INTEGER NOT NULL,
+      lane TEXT NOT NULL,
+      label TEXT,
+      cost_usd REAL NOT NULL DEFAULT 0,
+      input_tokens INTEGER NOT NULL DEFAULT 0,
+      output_tokens INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX IF NOT EXISTS idx_usage_ts ON usage_log(ts);
+    CREATE TABLE IF NOT EXISTS vault (
+      name TEXT PRIMARY KEY, kind TEXT NOT NULL, iv BLOB NOT NULL, tag BLOB NOT NULL,
+      data BLOB NOT NULL, updated_at INTEGER NOT NULL);
   `);
 
   db.exec(`
@@ -126,33 +173,30 @@ export function hasFts(): boolean { return ftsAvailable; }
 /** Shared connection for feature modules that own their own tables. */
 export function getDb(): Database.Database { return db; }
 
+export const SKILL_NAME_RE = /^[a-zA-Z0-9_-]{1,100}$/;
+
 // --- Messages ---
 
-export function saveMessage(msg: IncomingMessage, content?: string): void {
+export function saveMessage(msg: IncomingMessage): void {
   const existing = db.prepare(`SELECT seq FROM messages WHERE id = ?`).get(msg.id) as { seq: number } | undefined;
   if (existing) {
-    // A message may be updated after it was first stored (e.g. reply context
-    // enrichment). Keep its original sequence so conversation order survives.
-    db.prepare(`UPDATE messages SET content = ? WHERE id = ?`).run(content ?? msg.text ?? '', msg.id);
+    // Replayed from the inbox after a crash: keep its original sequence.
+    db.prepare(`UPDATE messages SET content = ? WHERE id = ?`).run(msg.text ?? '', msg.id);
     return;
   }
   const seq = Number(db.prepare(`INSERT INTO message_seq DEFAULT VALUES`).run().lastInsertRowid);
   db.prepare(
     `INSERT INTO messages (id, chat_id, sender_id, sender_name, content, timestamp, seq)
      VALUES (?, ?, ?, ?, ?, ?, ?)`
-  ).run(msg.id, msg.chatId, msg.senderId, msg.senderName, content ?? msg.text ?? '', msg.timestamp, seq);
+  ).run(msg.id, msg.chatId, msg.senderId, msg.senderName, msg.text ?? '', msg.timestamp, seq);
 }
 
-export function saveOutgoing(chatId: string, content: string, timestamp: number): void {
+export function saveOutgoing(chatId: string, text: string, timestamp: number): void {
   const id = `out_${timestamp}_${Math.random().toString(36).slice(2, 8)}`;
-  const seq = Number(db.prepare(`INSERT INTO message_seq DEFAULT VALUES`).run().lastInsertRowid);
-  db.prepare(
-    `INSERT OR IGNORE INTO messages (id, chat_id, sender_id, sender_name, content, timestamp, seq)
-     VALUES (?, ?, 'assistant', 'assistant', ?, ?, ?)`
-  ).run(id, chatId, content, timestamp, seq);
+  saveMessage({ id, chatId, senderId: 'assistant', senderName: 'assistant', text, timestamp });
 }
 
-export interface StoredMessage {
+interface StoredMessage {
   rowId: number;
   sender_name: string;
   content: string;
@@ -273,8 +317,7 @@ export function getAllSchedules(): ScheduledTask[] {
 const SCHEDULE_COLUMNS: Record<string, string> = {
   task: 'task', scheduleType: 'schedule_type', scheduleValue: 'schedule_value',
   contextMode: 'context_mode', nextRun: 'next_run', status: 'status',
-  lastRun: 'last_run', lastError: 'last_error', recurring: 'recurring', system: 'system',
-  systemKey: 'system_key',
+  lastRun: 'last_run', lastError: 'last_error',
 };
 
 export function updateSchedule(id: number, fields: Partial<ScheduledTask>): void {
@@ -293,10 +336,6 @@ export function updateSchedule(id: number, fields: Partial<ScheduledTask>): void
 
 export function deleteSchedule(id: number): void {
   db.prepare(`DELETE FROM schedules WHERE id = ?`).run(id);
-}
-
-export function getMissedSchedules(now: string): ScheduledTask[] {
-  return db.prepare(`${SCHEDULE_SELECT} WHERE next_run < ? AND status = 'active'`).all(now) as ScheduledTask[];
 }
 
 export function getScheduleBySystemKey(systemKey: string): ScheduledTask | undefined {
@@ -331,7 +370,7 @@ export function logAudit(event: string, detail?: string): void {
   db.prepare(`INSERT INTO audit_log (event, detail) VALUES (?, ?)`).run(event, safeDetail);
 }
 
-function toSqlTimestamp(value: string): string {
+export function toSqlTimestamp(value: string): string {
   // audit_log.created_at is stored by SQLite as "YYYY-MM-DD HH:MM:SS" (UTC).
   // Accept ISO timestamps from callers and compare in the same format.
   return value.includes('T') ? value.slice(0, 19).replace('T', ' ') : value;
@@ -427,15 +466,14 @@ export function pruneOldData(retentionDays = 30): void {
   db.prepare(`DELETE FROM kv WHERE key LIKE 'usage:session:%'
     AND (CASE WHEN json_valid(value) THEN COALESCE(json_extract(value, '$.at'), 0) ELSE 0 END) < ?`).run(cutoff);
   db.prepare(`DELETE FROM kv WHERE (key LIKE 'ratelimit:notified:%' OR key LIKE 'budget:notified:%' OR key LIKE 'watch:cal:%') AND CAST(value AS INTEGER) < ?`).run(cutoff);
-  const has = (t: string) => !!db.prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?`).get(t);
   // /usage looks back a week; keep three months for the record.
-  if (has('usage_log')) db.prepare(`DELETE FROM usage_log WHERE ts < ?`).run(Date.now() - 90 * 86_400_000);
+  db.prepare(`DELETE FROM usage_log WHERE ts < ?`).run(Date.now() - 90 * 86_400_000);
   // Sent, discarded or expired draft and invite cards (they hold whole mails).
-  if (has('cards')) db.prepare(`DELETE FROM cards WHERE created_at < ? AND status NOT IN ('open', 'editing')`).run(cutoff);
-  if (has('cards')) db.prepare(`DELETE FROM cards WHERE created_at < ?`).run(Date.now() - 90 * 86_400_000);
+  db.prepare(`DELETE FROM cards WHERE created_at < ? AND status NOT IN ('open', 'editing')`).run(cutoff);
+  db.prepare(`DELETE FROM cards WHERE created_at < ?`).run(Date.now() - 90 * 86_400_000);
   // Notified mail (subjects and summaries) behind the digest and the 👍/👎 buttons.
-  if (has('watch_items')) db.prepare(`DELETE FROM watch_items WHERE created_at < ?`).run(Date.now() - 90 * 86_400_000);
-  if (has('tasks')) db.prepare(`DELETE FROM tasks WHERE status = 'done' AND done_at < ?`).run(Date.now() - 90 * 86_400_000);
+  db.prepare(`DELETE FROM watch_items WHERE created_at < ?`).run(Date.now() - 90 * 86_400_000);
+  db.prepare(`DELETE FROM tasks WHERE status = 'done' AND done_at < ?`).run(Date.now() - 90 * 86_400_000);
 }
 
 export function countActiveSchedules(): number {
@@ -466,7 +504,7 @@ export function loadSkillIndex(): Record<string, SkillMeta> {
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
     const out: Record<string, SkillMeta> = Object.create(null) as Record<string, SkillMeta>;
     for (const [name, value] of Object.entries(raw as Record<string, unknown>)) {
-      if (!/^[a-zA-Z0-9_-]{1,100}$/.test(name)) continue;
+      if (!SKILL_NAME_RE.test(name)) continue;
       if (['__proto__', 'prototype', 'constructor'].includes(name)) continue;
       if (!value || typeof value !== 'object' || Array.isArray(value)) continue;
       const meta = value as Record<string, unknown>;
@@ -515,29 +553,19 @@ export function loadSkillSummaries(): string {
 }
 
 export function readSkill(name: string): string | null {
-  if (!/^[a-zA-Z0-9_-]{1,100}$/.test(name)) return null;
+  if (!SKILL_NAME_RE.test(name)) return null;
   const skillsDir = resolveSkillsDir();
   const mdPath = join(skillsDir, `${name}.md`);
   const real = canonicalPath(mdPath);
   // A symlink inside skills/ must not turn read_skill into an arbitrary-file
   // reader (and host-side edits are possible even if the agent cannot write).
-  // O_NOFOLLOW also closes the race where the path is swapped to a symlink
-  // after canonicalPath ran.
+  // The read itself follows no link either, should the path be swapped after
+  // canonicalPath ran.
   if (!isPathInside(skillsDir, real)) return null;
-  let fd: number;
   try {
-    fd = openSync(real, constants.O_RDONLY | constants.O_NOFOLLOW);
+    return readBytesNoFollow(real, MAX_SKILL_BYTES).data.toString('utf-8');
   } catch {
     return null;
-  }
-  try {
-    const st = fstatSync(fd);
-    if (!st.isFile() || st.size > MAX_SKILL_BYTES) return null;
-    return readFileSync(fd, 'utf-8');
-  } catch {
-    return null;
-  } finally {
-    closeSync(fd);
   }
 }
 
@@ -561,7 +589,7 @@ export function setKv(key: string, value: string): void {
 export function hasRecentAuditEvent(event: string, sinceMs: number): boolean {
   // created_at is SQLite's "YYYY-MM-DD HH:MM:SS" (UTC, whole seconds): compare
   // in that format, with >= so an event in the cutoff second still counts.
-  const cutoff = new Date(Date.now() - sinceMs).toISOString().slice(0, 19).replace('T', ' ');
+  const cutoff = toSqlTimestamp(new Date(Date.now() - sinceMs).toISOString());
   const row = db.prepare(`SELECT 1 FROM audit_log WHERE event = ? AND created_at >= ? LIMIT 1`).get(event, cutoff);
   return !!row;
 }

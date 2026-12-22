@@ -5,10 +5,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { initDb } from '../src/store.js';
+import { connectorTools } from '../src/connectors/tools.js';
+import { createRunState } from '../src/types.js';
 import { pdfTextLayer, scanDocument } from '../src/scan.js';
 import { DOCS_PYTHON, KINDS, documentsGuide } from '../src/documents.js';
 
@@ -120,4 +122,26 @@ if not os.path.exists(SRC):
   const form = run('pdf_form', 'pdf');
   const fields = check(`from pypdf import PdfReader; f = PdfReader(${JSON.stringify(form)}).get_fields(); print(f['Name'].get('/V'), f['Accept'].get('/V'))`);
   assert.equal(fields, 'Alex Example /Yes');
+});
+
+test('drive_download: the file lands in a folder the agent user can open', { skip: spawnSync('rclone', ['version']).error ? 'rclone not installed' : false }, async () => {
+  const data = join(dir, 'drive-data'), cloud = join(dir, 'cloud');
+  mkdirSync(join(data, 'rclone'), { recursive: true });
+  mkdirSync(cloud);
+  writeFileSync(join(data, 'rclone', 'rclone.conf'), `[test]\ntype = alias\nremote = ${cloud}\n`);
+  writeFileSync(join(cloud, 'offer.txt'), 'hello');
+  process.env.RCLONE_REMOTE = 'test';
+  process.env.CAKEAGENT_AGENT_USER = 'cakeagent-agent';
+  try {
+    const tools = connectorTools({ state: createRunState(), dataDir: data } as never);
+    const t = tools.find(x => x.name === 'drive_download')!;
+    const r = await t.handler({ path: 'offer.txt' } as never, undefined) as { content: Array<{ text: string }> };
+    const where = /^Downloaded into (.*)\.$/.exec(r.content[0]!.text)?.[1];
+    assert.ok(where, r.content[0]!.text);
+    assert.equal(readFileSync(join(where, 'offer.txt'), 'utf-8'), 'hello');
+    assert.equal(statSync(where).mode & 0o070, 0o070);
+  } finally {
+    delete process.env.RCLONE_REMOTE;
+    delete process.env.CAKEAGENT_AGENT_USER;
+  }
 });

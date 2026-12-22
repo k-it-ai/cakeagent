@@ -2,8 +2,8 @@ import { createServer, type IncomingHttpHeaders, type Server } from 'node:http';
 
 export interface Seen { method: string; url: string; headers: IncomingHttpHeaders; body: string }
 
-/** A stand-in provider: records requests; streams the given tool calls one by one, then a reply. */
-export function fakeProvider(toolCalls: Array<{ name: string; input: object }> = []): Promise<{ server: Server; port: number; seen: Seen[] }> {
+/** A stand-in provider: records requests; streams the given tool calls one by one, then a reply. Requests that match `hang` get no answer. */
+export function fakeProvider(toolCalls: Array<{ name: string; input: object }> = [], hang?: (body: string) => boolean): Promise<{ server: Server; port: number; seen: Seen[] }> {
   const seen: Seen[] = [];
   const server = createServer((req, res) => {
     let body = '';
@@ -11,6 +11,7 @@ export function fakeProvider(toolCalls: Array<{ name: string; input: object }> =
     req.on('end', () => {
       seen.push({ method: req.method!, url: req.url!, headers: req.headers, body });
       if (req.method === 'HEAD') { res.writeHead(200); res.end(); return; }
+      if (hang?.(body)) return;
       let j: { stream?: boolean; model?: string; messages?: Array<{ role: string; content: unknown }> } = {};
       try { j = JSON.parse(body); } catch { /* chunked test */ }
       if (!j.stream) {

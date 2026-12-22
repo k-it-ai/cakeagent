@@ -16,13 +16,13 @@ import { sanitizeMemory } from './types.js';
 
 export const TOPIC_RE = /^[a-z0-9][a-z0-9-]{0,39}$/;
 export const MAX_TOPIC_BYTES = 8 * 1024;
-export const MAX_PROFILE_BYTES = 2 * 1024;
+const MAX_PROFILE_BYTES = 2 * 1024;
 export const MAX_TOPICS = 80;
 const MAX_SUMMARY = 120;
 
-export interface TopicInfo { topic: string; summary: string; facts: number; updated: string; bytes: number }
+interface TopicInfo { topic: string; summary: string; facts: number; updated: string }
 
-export function memoryDir(dataDir: string): string {
+function memoryDir(dataDir: string): string {
   const dir = join(dataDir, 'memory');
   if (!existsSync(dir)) mkdirSync(dir, { recursive: true, mode: 0o700 });
   if (lstatSync(dir).isSymbolicLink()) throw new Error('data/memory is a symlink');
@@ -83,7 +83,6 @@ export function listTopics(dataDir: string): TopicInfo[] {
       summary,
       facts: body.split('\n').filter(l => l.trim().startsWith('- ')).length,
       updated: dates.length ? dates[dates.length - 1]!.slice(1, -1) : '',
-      bytes: Buffer.byteLength(raw, 'utf-8'),
     });
   }
   return out;
@@ -111,7 +110,7 @@ export function searchMemory(dataDir: string, query: string, limit = 30): string
   return hits;
 }
 
-export type WriteResult = { ok: true; message: string } | { ok: false; message: string };
+type WriteResult = { ok: true; message: string } | { ok: false; message: string };
 
 /** Append one or more facts to a topic. Creating a topic needs a summary. */
 export function remember(dataDir: string, topicRaw: string, fact: string, summary?: string, today = new Date()): WriteResult {

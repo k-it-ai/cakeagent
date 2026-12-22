@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { browserTools, looksLikeCard, readRegularFile, runArgs, stopBrowser, untrustedPage } from '../src/browser.js';
+import { browserTools, looksLikeCard, runArgs, stopBrowser, untrustedPage } from '../src/browser.js';
+import { readBytesNoFollow } from '../src/security.js';
 import { existsSync, mkdtempSync, writeFileSync, symlinkSync, rmSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
@@ -42,15 +43,15 @@ test('browser: a copied screenshot is read only if it is a small regular file (n
   const d = mkdtempSync(join(tmpdir(), 'cake-shot-'));
   try {
     writeFileSync(join(d, 'ok.png'), Buffer.from('89504e470d0a1a0a00', 'hex'));
-    assert.equal(readRegularFile(join(d, 'ok.png'), 100).length, 9);
+    assert.equal(readBytesNoFollow(join(d, 'ok.png'), 100).data.length, 9);
     writeFileSync(join(d, 'big.png'), Buffer.alloc(101));
-    assert.throws(() => readRegularFile(join(d, 'big.png'), 100), /too large/);
+    assert.throws(() => readBytesNoFollow(join(d, 'big.png'), 100), /too large/);
     symlinkSync(join(d, 'ok.png'), join(d, 'link.png'));
-    assert.throws(() => readRegularFile(join(d, 'link.png'), 100), /ELOOP/);
+    assert.throws(() => readBytesNoFollow(join(d, 'link.png'), 100), /ELOOP/);
     symlinkSync('/dev/zero', join(d, 'zero.png'));
-    assert.throws(() => readRegularFile(join(d, 'zero.png'), 100), /ELOOP/);
+    assert.throws(() => readBytesNoFollow(join(d, 'zero.png'), 100), /ELOOP/);
     execFileSync('mkfifo', [join(d, 'fifo.png')]);
-    assert.throws(() => readRegularFile(join(d, 'fifo.png'), 100), /not a file/);
+    assert.throws(() => readBytesNoFollow(join(d, 'fifo.png'), 100), /not a regular file/);
   } finally {
     rmSync(d, { recursive: true, force: true });
   }

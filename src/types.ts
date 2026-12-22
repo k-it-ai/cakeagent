@@ -52,7 +52,7 @@ export interface Channel {
   startTyping(chatId: string): void;
   stopTyping(): void;
   downloadFile(fileId: string): Promise<Buffer>;
-  sendSettingsKeyboard(chatId: string, settings: CakeSettings): Promise<number>;
+  sendSettingsKeyboard(chatId: string, settings: CakeSettings): Promise<void>;
   updateSettingsKeyboard(chatId: string, messageId: number, settings: CakeSettings): Promise<void>;
   answerCallback(callbackId: string, text?: string): Promise<void>;
   setCommands(commands: BotCommand[]): Promise<void>;
@@ -80,7 +80,7 @@ export interface TelegramUpdate {
   callbackQuery?: CallbackQuery;
 }
 
-export interface CallbackQuery {
+interface CallbackQuery {
   id: string;
   chatId: string;
   messageId: number;
@@ -119,44 +119,7 @@ export interface AgentRunParams {
 
 // === Settings ===
 
-export interface CakeSettings {
-  assistantName: string;
-  model: string;
-  thinkingLevel: string;
-  voiceReceive: boolean;
-  voiceSend: boolean;
-  voiceSttModel: string;
-  voiceTtsVoice: string;
-  rateLimitMax: number;
-  rateLimitWindow: number;
-  agentTimeoutMs: number;
-  morningCheckinCron: string;
-  dreamCron: string;
-  memoryExtractionEnabled: boolean;
-  memoryExtractionInterval: number;
-  // Usage guard: warn at usageWarnPercent of a subscription window or of the
-  // daily budget, pause background work at usagePausePercent. A daily budget
-  // of 0 means no budget (meant for an API key or OpenRouter; with a
-  // subscription it counts what the usage would have cost).
-  usageWarnPercent: number;
-  usagePausePercent: number;
-  dailyBudgetUsd: number;
-  // Language the assistant speaks on calls and in proactive messages (BCP 47,
-  // e.g. "en", "de", "de-AT").
-  language: string;
-  // Receipts: drive folder for filed originals ("" = keep them local only).
-  receiptsDriveFolder: string;
-  // Evening note (cron, "" = off).
-  eveningNoteCron: string;
-  // Watchers: push new important mail. Quiet hours ("22-7") deliver only
-  // urgent items; everything else waits for the morning.
-  watchMail: boolean;
-  autoFileInvoices: 'ask' | 'on' | 'off';
-  quietHours: string;
-  // Phone calls (Vapi): voice id and hard duration cap.
-  callVoice: string;
-  callMaxMinutes: number;
-}
+export type CakeSettings = z.infer<typeof CakeSettingsSchema>;
 
 export const DEFAULT_SETTINGS: CakeSettings = {
   assistantName: 'CakeAgent',
@@ -225,7 +188,7 @@ export const VALID_TTS_VOICE_RE = /^[a-z]{2,3}-[A-Z]{2,4}-\w+Neural$/;
 // Speech models the voice job can download (setup.sh pins a sha256 for each).
 export const STT_MODELS = new Set(['tiny', 'base', 'small', 'medium', 'large-v3-turbo', 'large-v3']);
 /** Vapi's active voices (docs.vapi.ai/providers/voice/vapi-voices); retired ones fail every call. */
-export const CALL_VOICES = ['Clara', 'Dan', 'Elliot', 'Emma', 'Godfrey', 'Gustavo', 'Jess', 'Kai', 'Layla', 'Leah', 'Leo',
+const CALL_VOICES = ['Clara', 'Dan', 'Elliot', 'Emma', 'Godfrey', 'Gustavo', 'Jess', 'Kai', 'Layla', 'Leah', 'Leo',
   'Mia', 'Naina', 'Neil', 'Nico', 'Rohan', 'Sagar', 'Savannah', 'Sid', 'Tara', 'Zac', 'Zoe'] as const;
 export const MAX_SKILL_BYTES = 50 * 1024;
 export const MAX_SCHEDULE_INTERVAL_MS = 365 * 24 * 60 * 60_000;
@@ -235,12 +198,12 @@ export const MAX_SCHEDULE_INTERVAL_MS = 365 * 24 * 60 * 60_000;
 // entire configuration to defaults.
 export const CakeSettingsSchema = z.object({
   assistantName: z.string().trim().min(1).max(100).regex(/^[^\r\n]+$/, 'must be a single line'),
-  model: z.string().refine(isValidModel, 'unsupported model'),
-  thinkingLevel: z.string().refine(v => VALID_THINKING_LEVELS.has(v), 'unsupported thinking level'),
+  model: z.string().refine(isValidModel, `valid: ${[...VALID_MODELS].join(', ')}, or with OpenRouter an id like vendor/model`),
+  thinkingLevel: z.string().refine(v => VALID_THINKING_LEVELS.has(v), `valid: ${[...VALID_THINKING_LEVELS].join(', ')}`),
   voiceReceive: z.boolean(),
   voiceSend: z.boolean(),
-  voiceSttModel: z.string().refine(v => STT_MODELS.has(v), 'unsupported STT model'),
-  voiceTtsVoice: z.string().regex(VALID_TTS_VOICE_RE, 'invalid TTS voice'),
+  voiceSttModel: z.string().refine(v => STT_MODELS.has(v), `valid: ${[...STT_MODELS].join(', ')}`),
+  voiceTtsVoice: z.string().regex(VALID_TTS_VOICE_RE, 'expected xx-XX-NameNeural (e.g. en-US-AriaNeural)'),
   rateLimitMax: z.number().int().min(1).max(10_000),
   rateLimitWindow: z.number().int().min(1_000).max(86_400_000),
   agentTimeoutMs: z.number().int().min(10_000).max(3_600_000),
@@ -248,15 +211,24 @@ export const CakeSettingsSchema = z.object({
   dreamCron: z.string().max(100),
   memoryExtractionEnabled: z.boolean(),
   memoryExtractionInterval: z.number().int().min(1).max(1000),
+  // Usage guard: warn at usageWarnPercent of a subscription window or of the
+  // daily budget, pause background work at usagePausePercent. A daily budget
+  // of 0 means no budget (meant for an API key or OpenRouter; with a
+  // subscription it counts what the usage would have cost).
   usageWarnPercent: z.number().int().min(10).max(100),
   usagePausePercent: z.number().int().min(10).max(100),
   dailyBudgetUsd: z.number().min(0).max(10_000),
+  // Language the assistant speaks on calls and in proactive messages (BCP 47).
   language: z.string().regex(/^[a-z]{2,3}(-[A-Z]{2})?$/, 'use a language code like "en" or "de-AT"'),
+  // Drive folder for filed originals ("" = keep them local only).
   receiptsDriveFolder: z.string().max(200).regex(/^(?!-)(?!.*\.\.)[^\x00-\x1f]*$/, 'invalid folder'),
+  // Cron, "" = off.
   eveningNoteCron: z.string().max(100),
   watchMail: z.boolean(),
   autoFileInvoices: z.enum(['ask', 'on', 'off']),
+  // Quiet hours deliver only urgent items; the rest waits for the morning.
   quietHours: z.string().regex(/^(|\d{1,2}-\d{1,2})$/, 'use "22-7" or "" for none'),
+  // Phone calls (Vapi).
   callVoice: z.enum(CALL_VOICES),
   callMaxMinutes: z.number().int().min(1).max(30),
 });
@@ -267,12 +239,11 @@ export function normalizeSettings(raw: unknown): { settings: CakeSettings; issue
     ? { ...(raw as Record<string, unknown>) }
     : {};
 
-  const settings = { ...DEFAULT_SETTINGS } as CakeSettings;
-  const shape = CakeSettingsSchema.shape as unknown as Record<string, z.ZodTypeAny>;
+  const settings: CakeSettings = { ...DEFAULT_SETTINGS };
   for (const key of Object.keys(DEFAULT_SETTINGS) as Array<keyof CakeSettings>) {
     const value = source[key];
     if (value === undefined || value === null) continue;
-    const result = shape[key]!.safeParse(value);
+    const result = CakeSettingsSchema.shape[key].safeParse(value);
     if (result.success) {
       (settings as unknown as Record<string, unknown>)[key] = result.data;
     } else {

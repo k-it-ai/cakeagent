@@ -175,12 +175,9 @@ for (const args of allowed) {
 
 test('helper: every root job runs without a terminal', async () => {
   const { readFileSync } = await import('node:fs');
-  const { JOBS } = await import('../src/jobs.js');
   const src = readFileSync(new URL('../setup.sh', import.meta.url), 'utf-8');
-  const ttyCheck = src.slice(0, src.indexOf('exec </dev/tty'));
-  for (const job of ['job', ...JOBS]) {
-    assert.ok(ttyCheck.includes(`[ "\${1:-}" != "${job}" ]`), `${job} must skip the tty redirect`);
-  }
+  // Only the install, which has no subcommand, reads from the terminal.
+  assert.match(src.slice(0, src.indexOf('exec </dev/tty')), /if \[ -z "\$\{1:-\}" \] && [^\n]*; then\n\s*$/);
   // A failing job must still write its result (no bare RC=$? under set -e).
   assert.match(src, /< \/dev\/null \|\| RC=\$\?/);
 });
