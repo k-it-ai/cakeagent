@@ -10,8 +10,8 @@ import {
   getPause, setPause, clearPause,
 } from './usage.js';
 import type { Lane, RateLimitInfo, UsageAlert } from './usage.js';
-import { safeUpdate, savePendingUpdate, takePendingUpdate, writeHealthMarker, whatsNew, whatsNewText } from './update.js';
-import { adminTools, jobTools, jobsAvailable, onJobDone, pendingJob, startJob, watchPendingJob } from './jobs.js';
+import { writeHealthMarker, whatsNew, whatsNewText } from './update.js';
+import { NO_JOBS, adminTools, jobTools, jobsAvailable, onJobDone, pendingJob, startJob, watchPendingJob } from './jobs.js';
 import { connectionTools } from './connectors/setup.js';
 import { driveReminder, driveSetupTools } from './connectors/drivesetup.js';
 import { backupConfigured, backupDue, backupReport, backupRunning, checkDue, lastBackup, lastCheck, runBackup, runBackupCheck } from './backup.js';
@@ -507,26 +507,6 @@ async function offerUpdate(chatId: string): Promise<void> {
   }
 }
 
-async function selfUpdate(chatId: string): Promise<void> {
-  try {
-    // The service runs with UMask=0077; code must stay readable by the agent
-    // user when the privilege split is on, so build steps use 022.
-    const r = await safeUpdate((cmd, args, o) =>
-      runCmd('sh', ['-c', 'umask 022 && exec "$0" "$@"', cmd, ...args], { timeout: o?.timeout }));
-    if (r.status !== 'updated') {
-      await telegram.send(chatId, r.message);
-      return;
-    }
-    // Start a fresh chat session: the old context predates the new code.
-    store.setSession('');
-    savePendingUpdate(config.dataDir, { chatId, before: r.before!, after: r.after!, message: r.message });
-    await telegram.send(chatId, `${r.message} Tests passed. Restarting…`);
-    restartSoon();
-  } catch (err) {
-    await telegram.send(chatId, `Update failed: ${(err as Error).message.slice(0, 200)}`).catch(() => {});
-  }
-}
-
 let voiceSetupInProgress = false;
 const VOICE_TOGGLE_KEY = 'voice:toggle';
 
@@ -687,19 +667,17 @@ async function handleChatCommand(cmd: string, chatId: string): Promise<boolean> 
         aside(offerUpdate(chatId), 'Update preview');
         return true;
       }
-      // Full update as a root job (code, installer, packages, health check,
-      // rollback) where the server has the job unit; else code only.
-      if (jobsAvailable()) {
-        try {
-          const r = await startJob('update', chatId, (c, t) => telegram.send(c, t));
-          await telegram.send(chatId, r === 'already running' ? 'An update is already running.' : 'Updating… I will restart and report back here.');
-        } catch (err) {
-          await telegram.send(chatId, `Could not start the update: ${(err as Error).message.slice(0, 200)}`);
-        }
+      // A root job: code, installer, packages, tests, health check, rollback.
+      if (!jobsAvailable()) {
+        await telegram.send(chatId, NO_JOBS);
         return true;
       }
-      await telegram.send(chatId, 'Updating...');
-      await selfUpdate(chatId);
+      try {
+        const r = await startJob('update', chatId, (c, t) => telegram.send(c, t));
+        await telegram.send(chatId, r === 'already running' ? 'An update is already running.' : 'Updating… I will restart and report back here.');
+      } catch (err) {
+        await telegram.send(chatId, `Could not start the update: ${(err as Error).message.slice(0, 200)}`);
+      }
       return true;
     }
     case 'restart':
@@ -1454,8 +1432,6 @@ async function main() {
     try { writeHealthMarker(config.dataDir); } catch (err) {
       log.warn({ context: 'update', err: (err as Error).message }, 'Health marker not written');
     }
-    const pending = takePendingUpdate(config.dataDir);
-    if (pending) telegram.send(pending.chatId, `✅ Back up. ${pending.message}`).catch(() => {});
   }, 20_000).unref();
   // A root job (update, privsep) may have restarted us: report it when done.
   onJobDone('voice', async (ok, chatId) => {

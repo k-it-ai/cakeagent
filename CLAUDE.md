@@ -45,7 +45,7 @@ src/persona.ts      — SVG avatar check + render, set_persona
 src/backup.ts       — Nightly restic backup, monthly test read (check --read-data-subset=N/12), /backup
 src/restore.ts      — setup_backup / restore_backup tools; restore into data/.restore, vault re-encryption, swap, restart
 src/jobs.ts         — admin_command (one root-helper call per card) + root jobs (cakeagent-job@<name>: update, browser, privsep, cloudtools, voice): server_job tool, status polling, onJobDone follow-ups
-src/update.ts       — Safe update: signed tags (optional), tests, rollback, health marker
+src/update.ts       — /update preview (target: signed tag or branch, commit list), health marker; the update itself is the root job
 src/privsep.ts      — Privilege split (on by default): spawn Claude Code as cakeagent-agent via sudo
 src/mcpproxy.ts     — Hosted MCP servers always, local ones under privsep (as cakeagent-mcp via sudo): relayed in-process (McpServer per run, pooled clients)
 src/mcpauth.ts      — Hosted MCP sign-in: OAuth with PKCE, loopback redirect pasted/shared back (oauth_reply), client + tokens in the vault

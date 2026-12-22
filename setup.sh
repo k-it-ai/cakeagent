@@ -1485,9 +1485,8 @@ echo "   [3] OpenRouter key — pay per use, one key for many providers (openrou
 echo ""
 read -rp "   Choose [1/2/3]: " AUTH_CHOICE
 
-# Values are written double-quoted into a root-owned EnvironmentFile. Refuse
-# characters that would end the quoting or be expanded.
-env_safe() { [[ "$1" =~ ^[^[:cntrl:]\"\\\$\`]*$ ]]; }
+# Values are written double-quoted into a root-owned EnvironmentFile. The key
+# patterns below let through no character that would end the quoting.
 
 AUTH_LINES=()
 case "$AUTH_CHOICE" in
@@ -1531,53 +1530,9 @@ ask_yes() { local a; read -rp "   $1 [y/N]: " a; [[ "$a" =~ ^[Yy] ]]; }
 EXTRA_LINES=()
 
 echo ""
-echo "8️⃣  Optional features (each can be added later by asking me):"
+echo "8️⃣  Optional features (each can be added later by asking me)."
+echo "   Mail and calendar: just say \"connect my mail\" in the chat."
 echo ""
-
-# --- Mail + calendar ---------------------------------------------------------
-if ask_yes "Connect your email (read, sort, draft; send only after you approve)?"; then
-  read -rp "   Email address: " MAIL_ADDRESS
-  DOMAIN="${MAIL_ADDRESS##*@}"
-  case "$DOMAIN" in
-    gmail.com|googlemail.com) IMAP=imap.gmail.com; SMTP=smtp.gmail.com
-      echo "   Gmail: create an app password at myaccount.google.com/apppasswords (needs 2-step verification)." ;;
-    icloud.com|me.com|mac.com) IMAP=imap.mail.me.com; SMTP=smtp.mail.me.com
-      echo "   iCloud: create an app-specific password at account.apple.com → Sign-In and Security." ;;
-    outlook.com|hotmail.com|live.com)
-      IMAP=""; SMTP=""
-      echo "   Outlook.com no longer allows passwords for IMAP (OAuth only). Skipping;"
-      echo "   ask me later to connect Outlook through its MCP integration." ;;
-    *) read -rp "   IMAP server (e.g. imap.fastmail.com): " IMAP
-       read -rp "   SMTP server (e.g. smtp.fastmail.com): " SMTP ;;
-  esac
-  if [ -n "$IMAP" ]; then
-    read -rsp "   App password: " MAIL_PASSWORD; echo ""
-    MAIL_PASSWORD="${MAIL_PASSWORD// /}"
-    if env_safe "$MAIL_ADDRESS$IMAP$SMTP$MAIL_PASSWORD" && [[ "$IMAP" =~ ^[A-Za-z0-9.-]+$ ]] && [[ "$SMTP" =~ ^[A-Za-z0-9.-]+$ ]]; then
-      EXTRA_LINES+=("MAIL_ADDRESS=${MAIL_ADDRESS}" "MAIL_IMAP_HOST=${IMAP}" "MAIL_SMTP_HOST=${SMTP}" "MAIL_PASSWORD=${MAIL_PASSWORD}")
-      # iCloud accepts SMTP only on 587 (STARTTLS); the default is 465.
-      [ "$SMTP" = "smtp.mail.me.com" ] && EXTRA_LINES+=("MAIL_SMTP_PORT=587")
-      echo "   ✅ Mail saved (tested on start)"
-      case "$DOMAIN" in
-        icloud.com|me.com|mac.com)
-          if ask_yes "Also connect iCloud Calendar with the same app password?"; then
-            EXTRA_LINES+=("CALDAV_URL=https://caldav.icloud.com" "CALDAV_USERNAME=${MAIL_ADDRESS}" "CALDAV_PASSWORD=${MAIL_PASSWORD}")
-          fi ;;
-        gmail.com|googlemail.com)
-          echo "   Google Calendar/Drive: ask me later to 'connect Google Calendar' (uses Google's MCP)." ;;
-        *)
-          if ask_yes "Connect a CalDAV calendar too?"; then
-            read -rp "   CalDAV URL: " CALDAV_URL
-            if [[ "$CALDAV_URL" =~ ^https://[A-Za-z0-9./_-]+$ ]]; then
-              EXTRA_LINES+=("CALDAV_URL=${CALDAV_URL}" "CALDAV_USERNAME=${MAIL_ADDRESS}" "CALDAV_PASSWORD=${MAIL_PASSWORD}")
-            else echo "   ⚠️  Not an https URL — skipped"; fi
-          fi ;;
-      esac
-    else
-      echo "   ⚠️  Unsupported characters — skipped. Add MAIL_* to .env by hand."
-    fi
-  fi
-fi
 
 # --- Files + backup (rclone / restic) ---------------------------------------
 # The sign-in happens in the chat (a link for Google/Dropbox/OneDrive, Apple ID

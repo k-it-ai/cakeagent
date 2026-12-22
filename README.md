@@ -62,8 +62,7 @@ The setup script:
 5. Asks for your **Telegram bot token** — [get one from @BotFather](https://t.me/BotFather)
 6. Asks for your **Telegram user ID** — [get it from @userinfobot](https://t.me/userinfobot)
 7. Asks for **Claude authentication** (see below)
-8. Offers the optional features — each is a yes/no question you can skip, and each can also be set up later in the chat:
-   - **Mail and calendar** — IMAP/SMTP and CalDAV with an app password (Gmail, iCloud, Fastmail, any provider)
+8. Offers the optional features — each is a yes/no question you can skip, and each can also be set up later in the chat (mail and calendar are connected there: "connect my mail"):
    - **Cloud drive and encrypted backup** — installs rclone and restic; the agent connects the drive with you in the chat
    - **Phone calls** — Vapi, set up in the chat
    - **Browser** — isolated Chromium in Podman
