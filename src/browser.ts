@@ -79,9 +79,7 @@ export function runArgs(): string[] {
     '-e', `EGRESS_BLOCK=${hostAddresses().join(',')}`,
     '--read-only', '--tmpfs', '/tmp:rw,size=512m', '--tmpfs', '/home/browser:rw,size=512m,mode=0700,U',
     '--cap-drop=ALL', '--security-opt=no-new-privileges', '--userns=keep-id:uid=1001,gid=1001',
-    // The service's own memory limit (MemoryMax) counts the browser in; when
-    // it is reached, the browser goes first, not the bot.
-    '--oom-score-adj=800', '--shm-size=256m',
+    '--shm-size=256m',
     '--network=slirp4netns:allow_host_loopback=false',
     IMAGE,
   ];

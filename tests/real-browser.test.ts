@@ -64,7 +64,11 @@ test('browser container: starts locked down, Chromium works, private targets are
     ab('open', `data:text/html,${encodeURIComponent(page)}`);
     const refs = Object.fromEntries([...ab('snapshot', '-i').matchAll(/textbox "([A-Z]+)".*?ref=(e\d+)/g)].map(m => [m[1], `@${m[2]}`]));
     assert.deepEqual(Object.keys(refs).sort(), ['FOREIGN', 'OWN', 'SAME', 'SHADOW']);
+    assert.equal(await ownField('@e99999'), false, 'no such field');
     for (const [name, ref] of Object.entries(refs)) assert.equal(await ownField(ref), name !== 'FOREIGN', name);
+    // When the service's memory limit is reached, web pages go before the bot (0).
+    const adj = sh('for p in /proc/[0-9]*; do grep -qa -- --type=[r]enderer $p/cmdline 2>/dev/null && cat $p/oom_score_adj; done; true').trim().split('\n').map(Number);
+    assert.ok(adj.length > 0 && adj.every(n => n > 0), String(adj));
     ab('open', 'http://192.168.1.1/');
     assert.match(ab('get', 'text', 'body'), /Blocked by CakeAgent/);
   } finally {

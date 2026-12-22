@@ -13,7 +13,8 @@ Restart=always
 RestartSec=10
 TimeoutStopSec=30
 # Bot, agent and browser together leave the server room to breathe. At the
-# limit the browser goes first (runArgs in src/browser.ts); the bot stays up.
+# limit web pages go first (Chromium marks its page processes for it), and the
+# bot stays up. Container limits (podman --memory) have no effect in here.
 MemoryMax=75%
 OOMPolicy=continue
 # Hangs: an in-process watchdog (src/watchdog.ts) kills the process when its

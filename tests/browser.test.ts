@@ -16,7 +16,7 @@ test('browser: card numbers are recognised (Luhn), ordinary numbers are not', ()
 
 test('browser: container runs locked down', () => {
   const a = runArgs().join(' ');
-  for (const flag of ['--read-only', '--cap-drop=ALL', '--security-opt=no-new-privileges', 'allow_host_loopback=false', '--oom-score-adj=800', '--rm']) {
+  for (const flag of ['--read-only', '--cap-drop=ALL', '--security-opt=no-new-privileges', 'allow_host_loopback=false', '--rm']) {
     assert.ok(a.includes(flag), flag);
   }
   assert.ok(!a.includes('-v ') && !a.includes('--volume') && !a.includes('--privileged'));
