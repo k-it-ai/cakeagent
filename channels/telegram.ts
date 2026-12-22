@@ -1,7 +1,7 @@
 import type { Channel, TelegramUpdate, BotCommand, CakeSettings, Button, SendOptions } from '../src/types.js';
 import { MAIL_ALERT_ICON, MAX_CARD_TEXT } from '../src/types.js';
-import { closeSync, constants, fstatSync, openSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
-import { createHash } from 'node:crypto';
+import { closeSync, constants, fstatSync, linkSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash, randomUUID } from 'node:crypto';
 import { basename, extname } from 'node:path';
 import { log } from '../src/logger.js';
 import { MODELS } from '../src/provider.js';
@@ -13,36 +13,50 @@ import { MODELS } from '../src/provider.js';
 export function acquireTelegramLock(token: string, dir = '/tmp'): () => void {
   const hash = createHash('sha256').update(token).digest('hex').slice(0, 32);
   const lockPath = `${dir}/cakeagent-${hash}.lock`;
-  const create = (): number | null => {
+  const own = `${lockPath}.${randomUUID()}`;
+  // Linked into place complete with its PID: it fails if the lock exists, and
+  // nobody ever sees a lock without an owner.
+  const create = (): boolean => {
     try {
-      // O_EXCL | O_CREAT fails atomically if the file already exists.
-      return openSync(lockPath, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY, 0o600);
+      writeFileSync(own, `${process.pid}\n`, { mode: 0o600, flag: 'wx' });
+      linkSync(own, lockPath);
+      return true;
     } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === 'EEXIST') return null;
-      throw new Error(`Failed to acquire Telegram lock: ${(err as Error).message}`);
+      if ((err as NodeJS.ErrnoException).code === 'EEXIST') return false;
+      throw new Error(`Failed to acquire Telegram lock: ${(err as Error).message}`, { cause: err });
+    } finally {
+      rmSync(own, { force: true });
     }
+  };
+  const holder = (path: string): number => {
+    try { return parseInt(readFileSync(path, 'utf-8').trim(), 10); } catch { return NaN; }
   };
   // EPERM: the process exists but belongs to someone else (still alive).
   const alive = (pid: number) => {
     try { process.kill(pid, 0); return true; } catch (err) { return (err as NodeJS.ErrnoException).code === 'EPERM'; }
   };
-  let fd = create();
-  if (fd === null) {
-    let pid = NaN;
-    try { pid = parseInt(readFileSync(lockPath, 'utf-8').trim(), 10); } catch { /* unreadable: stale */ }
+  const refuseLive = (pid: number) => {
     if (pid > 0 && pid !== process.pid && alive(pid)) {
       throw new Error(`Another CakeAgent instance is already running for this bot token (PID ${pid}).`);
     }
-    try { unlinkSync(lockPath); } catch { /* already gone */ }
-    fd = create();
-    if (fd === null) throw new Error('Another CakeAgent instance is starting for this bot token.');
-  }
-  writeFileSync(fd, `${process.pid}\n`, { encoding: 'utf-8' });
-  const held = fd;
-  return () => {
-    try { closeSync(held); } catch { /* ignore */ }
-    try { unlinkSync(lockPath); } catch { /* ignore */ }
   };
+  if (!create()) {
+    refuseLive(holder(lockPath));
+    // Stale. Moved aside rather than deleted: if another start has replaced it
+    // since the check, what was moved is that one's live lock, and it goes back.
+    const aside = `${own}.old`;
+    try { renameSync(lockPath, aside); } catch { /* already gone */ }
+    try {
+      refuseLive(holder(aside));
+    } catch (err) {
+      try { linkSync(aside, lockPath); } catch { /* a third start took it */ }
+      throw err;
+    } finally {
+      rmSync(aside, { force: true });
+    }
+    if (!create()) throw new Error('Another CakeAgent instance is starting for this bot token.');
+  }
+  return () => { rmSync(lockPath, { force: true }); };
 }
 
 function combineSignal(signal: AbortSignal | undefined, timeoutMs: number): AbortSignal {

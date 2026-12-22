@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { browserTools, looksLikeCard, readRegularFile, runArgs, stopBrowser, untrustedPage } from '../src/browser.js';
-import { mkdtempSync, writeFileSync, symlinkSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, writeFileSync, symlinkSync, rmSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -16,7 +16,7 @@ test('browser: card numbers are recognised (Luhn), ordinary numbers are not', ()
 
 test('browser: container runs locked down', () => {
   const a = runArgs().join(' ');
-  for (const flag of ['--read-only', '--cap-drop=ALL', '--security-opt=no-new-privileges', 'allow_host_loopback=false', '--pids-limit=512', '--rm']) {
+  for (const flag of ['--read-only', '--cap-drop=ALL', '--security-opt=no-new-privileges', 'allow_host_loopback=false', '--oom-score-adj=800', '--rm']) {
     assert.ok(a.includes(flag), flag);
   }
   assert.ok(!a.includes('-v ') && !a.includes('--volume') && !a.includes('--privileged'));
@@ -70,7 +70,11 @@ test('browser: no screenshot of a page where a stored password was typed', async
 case "$*" in
   *"image inspect"*) echo 99 ;;
   *"get url"*) cat "${url}" ;;
+  *" focus "*) for last; do :; done; echo "$last" > "${dir}/focus" ;;
+  *" eval "*) grep -q @frame "${dir}/focus" || echo marked > "${dir}/mark" ;;
+  *"get attr"*data-ca-*) [ -e "${dir}/mark" ] && echo 1; rm -f "${dir}/mark" ;;
   *"get attr"*) echo password ;;
+  *" fill "*) echo "$*" >> "${dir}/filled" ;;
   cp*) for last; do :; done; printf '\\211PNG\\r\\n\\032\\n' > "$last" ;;
 esac
 `, { mode: 0o755 });
@@ -81,10 +85,25 @@ esac
   const call = async (args: object) => ((await browse.handler(args as never, {})) as { content: Array<{ text: string }> }).content[0]!.text;
   writeFileSync(url, 'https://shop.example/login?x=1');
   assert.match(await call({ action: 'screenshot' }), /Screenshot saved/);
+  // A field inside another website's frame never gets the password.
+  assert.match(await call({ action: 'fill_secret', ref: '@frame1', text: 'login:shop.example' }), /embedded frame from another website/);
+  assert.match(await call({ action: 'handoff', ref: '@frame1', text: 'the code from your phone' }), /not available here|embedded frame/);
+  assert.ok(!existsSync(join(dir, 'filled')));
   assert.equal(await call({ action: 'fill_secret', ref: '@e1', text: 'login:shop.example' }), 'Filled.');
   assert.match(await call({ action: 'screenshot' }), /No screenshot/);
   writeFileSync(url, 'https://shop.example/account');
   assert.match(await call({ action: 'screenshot' }), /Screenshot saved/);
   writeFileSync(url, 'https://shop.example/login#again');
   assert.match(await call({ action: 'screenshot' }), /No screenshot/, 'going back does not help');
+
+  // While the owner browses in the chat, a background task does not take the browser away.
+  const task = createRunState();
+  task.scheduleId = 7;
+  const inTask = async (args: object) => ((await browserTools(task, dir)[0]!.handler(args as never, {})) as { content: Array<{ text: string }> }).content[0]!.text;
+  assert.match(await inTask({ action: 'url' }), /owner is using the browser/);
+  assert.equal(await call({ action: 'close' }), 'Browser closed; cookies and downloads are gone.');
+  assert.doesNotMatch(await inTask({ action: 'url' }), /owner is using/);
+  const next = createRunState();
+  next.scheduleId = 8;
+  assert.doesNotMatch(((await browserTools(next, dir)[0]!.handler({ action: 'url' } as never, {})) as { content: Array<{ text: string }> }).content[0]!.text, /using the browser/, 'the next task gets it at once');
 });

@@ -26,6 +26,8 @@ import type { RunState } from '../types.js';
 import { toolText as text } from '../types.js';
 
 export const REMOTE = 'cloud';
+/** A new sign-in is built and tested under this name; the old one stays until it works. */
+export const NEW_REMOTE = 'cloud_new';
 const AUTH_PORT = 53682;
 const OAUTH_PROVIDERS = ['drive', 'dropbox', 'onedrive'] as const;
 const PROVIDERS = [...OAUTH_PROVIDERS, 'iclouddrive', 'webdav'] as const;
@@ -100,6 +102,23 @@ export function remoteSection(name: string, fields: Array<[string, string]>): st
   return `[${name}]\n${fields.map(([k, v]) => `${k} = ${v}`).join('\n')}\n`;
 }
 
+/** rclone.conf without `to`'s old section and with `from`'s section named `to`; null if `from` is missing. */
+export function swapSections(conf: string, from: string, to: string): string | null {
+  const sections = conf.split(/^(?=\[[^\]\n]+\][ \t]*$)/m);
+  const is = (s: string, name: string) => s.startsWith(`[${name}]`);
+  if (!sections.some(s => is(s, from))) return null;
+  return sections.filter(s => !is(s, to))
+    .map(s => is(s, from) ? `[${to}]${s.slice(from.length + 2)}` : s).join('');
+}
+
+/** Put the tested new connection in place of the old one, in one atomic write. */
+function promote(dataDir: string): void {
+  const file = rcloneConfPath(dataDir);
+  const next = swapSections(readFileSync(file, 'utf-8'), NEW_REMOTE, REMOTE);
+  if (next === null) throw new Error('the new connection is missing in rclone.conf');
+  writeAtomic(file, next);
+}
+
 /** Append a section (the remote was deleted before), written atomically, mode 600. */
 function writeRemote(dataDir: string, section: string): void {
   const file = rcloneConfPath(dataDir);
@@ -159,7 +178,7 @@ function cancelPending(): void {
 
 async function startOauth(dataDir: string, provider: Provider): Promise<string> {
   cancelPending();
-  const child = spawn('rclone', ['config', 'create', REMOTE, provider, 'config_is_local=true', '--non-interactive'], { env: rcloneEnv(dataDir) });
+  const child = spawn('rclone', ['config', 'create', NEW_REMOTE, provider, 'config_is_local=true', '--non-interactive'], { env: rcloneEnv(dataDir) });
   let stdout = '', stderr = '';
   child.stdout.on('data', d => { stdout += d; });
   const output = new Promise<{ stdout: string; stderr: string }>(resolve => child.on('close', () => resolve({ stdout, stderr })));
@@ -181,7 +200,7 @@ async function startOauth(dataDir: string, provider: Provider): Promise<string> 
 /** Answer rclone's follow-up questions with defaults where safe; stop at one that needs the owner. */
 async function settle(dataDir: string, q: RcloneQuestion | null): Promise<RcloneQuestion | null> {
   for (let i = 0; i < 10 && q && q.Option && canAutoAnswer(q); i++) {
-    const r = await run(dataDir, ['config', 'update', REMOTE, '--continue', '--state', q.State, '--result', q.Option.DefaultStr!, '--non-interactive']);
+    const r = await run(dataDir, ['config', 'update', NEW_REMOTE, '--continue', '--state', q.State, '--result', q.Option.DefaultStr!, '--non-interactive']);
     q = parseQuestion(r.stdout);
   }
   return q;
@@ -198,10 +217,11 @@ async function finishIfDone(dataDir: string, q: RcloneQuestion | null, provider:
   }
   lastQuestion = null;
   try {
-    await run(dataDir, ['lsjson', '--max-depth', '1', '--', `${REMOTE}:`], undefined, 120_000);
+    await run(dataDir, ['lsjson', '--max-depth', '1', '--', `${NEW_REMOTE}:`], undefined, 120_000);
   } catch (err) {
-    return `Connected, but listing the drive failed: ${(err as Error).message}`;
+    return `Signed in, but listing the drive failed: ${(err as Error).message}.${configValue('RCLONE_REMOTE') ? ' The earlier connection stays in use.' : ''}`;
   }
+  promote(dataDir);
   const readOnly = starting?.provider === 'iclouddrive' && starting.service === 'photos';
   setConfig('RCLONE_REMOTE', REMOTE);
   setConfig('RCLONE_PROVIDER', starting?.provider ?? provider);
@@ -239,22 +259,24 @@ export function driveSetupTools(state: RunState, dataDir: string): Array<SdkMcpT
       },
       async (a) => {
         mkdirSync(join(dataDir, 'rclone'), { recursive: true, mode: 0o700 });
+        // Leftovers of an unfinished sign-in. The connection in use is untouched.
+        const dropNew = () => run(dataDir, ['config', 'delete', NEW_REMOTE]).catch(() => {});
         try {
           switch (a.action) {
             case 'cancel':
-              cancelPending(); lastQuestion = null;
-              return text('Cancelled.');
+              cancelPending(); lastQuestion = null; starting = null;
+              await dropNew();
+              return text(`Cancelled.${configValue('RCLONE_REMOTE') ? ' The earlier connection stays in use.' : ''}`);
             case 'start': {
               if (!a.provider) return text('Which provider?');
               const v = await run(dataDir, ['version']).then(r => r.stdout.split('\n')[0], () => '');
               if (!v) return text('rclone is not installed: run server_job "cloudtools" first (the owner confirms).');
               if (a.provider === 'iclouddrive' && !versionAtLeast(v, [1, 69])) return text(`iCloud needs rclone 1.69+ (installed: ${v}). Run server_job "cloudtools" first.`);
               starting = { provider: a.provider, service: a.service ?? 'drive' };
-              // The old connection goes only right before the new one is
-              // written: a refused or incomplete start keeps it working.
-              const dropOld = () => run(dataDir, ['config', 'delete', REMOTE]).catch(() => {});
+              lastQuestion = null;
               if ((OAUTH_PROVIDERS as readonly string[]).includes(a.provider)) {
-                await dropOld();
+                cancelPending();
+                await dropNew();
                 const link = await startOauth(dataDir, a.provider);
                 return text(`Send the owner this sign-in link for ${LABEL[a.provider]}:\n${link}\n` +
                   'Tell them: open it, allow access; the browser then shows an error page ("cannot connect") — that is expected. ' +
@@ -281,11 +303,11 @@ export function driveSetupTools(state: RunState, dataDir: string): Array<SdkMcpT
               if (ok !== 'approved') return text('Not approved. Nothing saved.');
               const obscured = (await run(dataDir, ['obscure', '-'], pass)).stdout.trim();
               fields.push([a.provider === 'iclouddrive' ? 'password' : 'pass', obscured]);
-              await dropOld();
-              writeRemote(dataDir, remoteSection(REMOTE, fields));
+              await dropNew();
+              writeRemote(dataDir, remoteSection(NEW_REMOTE, fields));
               // Re-saving one plain setting runs the provider's login (iCloud: sign in, then Apple's code).
               const touch = a.provider === 'iclouddrive' ? `service=${a.service ?? 'drive'}` : `vendor=${a.vendor ?? 'other'}`;
-              const r = await run(dataDir, ['config', 'update', REMOTE, touch, '--non-interactive'], undefined, 120_000);
+              const r = await run(dataDir, ['config', 'update', NEW_REMOTE, touch, '--non-interactive'], undefined, 120_000);
               return text(await finishIfDone(dataDir, await settle(dataDir, parseQuestion(r.stdout)), a.provider));
             }
             case 'finish': {
@@ -303,7 +325,7 @@ export function driveSetupTools(state: RunState, dataDir: string): Array<SdkMcpT
             }
             case 'answer': {
               if (!lastQuestion || a.value === undefined) return text('Nothing to answer.');
-              const r = await run(dataDir, ['config', 'update', REMOTE, '--continue', '--state', lastQuestion.state, '--result', a.value, '--non-interactive'], undefined, 120_000);
+              const r = await run(dataDir, ['config', 'update', NEW_REMOTE, '--continue', '--state', lastQuestion.state, '--result', a.value, '--non-interactive'], undefined, 120_000);
               return text(await finishIfDone(dataDir, await settle(dataDir, parseQuestion(r.stdout)), 'answer'));
             }
           }

@@ -44,6 +44,8 @@ function fakeTelegram() {
         return;
       }
       calls.push({ method, body });
+      // Downloading a voice message takes a while.
+      if (method === 'getFile') { setTimeout(() => reply({ file_path: 'voice/x.oga' }), 3000); return; }
       if (method === 'sendMessage') return reply({ message_id: nextMessage++, chat: { id: Number(body.chat_id) } });
       return reply(true);
     });
@@ -106,7 +108,7 @@ test('orchestrator: boots, answers the owner, ignores strangers, shuts down clea
   mkdirSync(join(dir, 'data/memory'), { recursive: true, mode: 0o700 });
   writeFileSync(join(dir, 'data/memory/profile.md'), '> Owner basics\n- Name: Alex (2026-12-01)\n', { mode: 0o600 });
   cpSync(join(REPO, 'workspace/CLAUDE.md'), join(dir, 'workspace/CLAUDE.md'));
-  writeFileSync(join(dir, '.env'), `TELEGRAM_BOT_TOKEN=${token}\nTELEGRAM_CHAT_ID=${OWNER}\nDATA_DIR=./data\nWORKSPACE_DIR=./workspace\n`);
+  writeFileSync(join(dir, '.env'), `TELEGRAM_BOT_TOKEN=${token}\nTELEGRAM_CHAT_ID=${OWNER}\nDATA_DIR=./data\n`);
 
   // A world-readable .env is refused before anything else happens.
   chmodSync(join(dir, '.env'), 0o644);
@@ -116,18 +118,24 @@ test('orchestrator: boots, answers the owner, ignores strangers, shuts down clea
   assert.match(refused.output(), /\.env must be 0600/);
   assert.equal(tg.calls.length, 0);
 
-  // So is a workspace that contains the data folder.
+  // So is a data folder inside the workspace.
   chmodSync(join(dir, '.env'), 0o600);
   const envText = readFileSync(join(dir, '.env'), 'utf-8');
-  writeFileSync(join(dir, '.env'), envText.replace('WORKSPACE_DIR=./workspace', 'WORKSPACE_DIR=.'));
+  writeFileSync(join(dir, '.env'), envText.replace('DATA_DIR=./data', 'DATA_DIR=./workspace/data'));
   const nested = boot(dir, port);
   assert.equal(await new Promise<number | null>(r => nested.child.on('exit', r)), 1);
   assert.match(nested.output(), /must be separate folders/);
+  // And a mistyped user name, which would turn the privilege split off.
+  writeFileSync(join(dir, '.env'), `${envText}CAKEAGENT_AGENT_USER=cakeagent agent\n`);
+  const typo = boot(dir, port);
+  assert.equal(await new Promise<number | null>(r => typo.child.on('exit', r)), 1);
+  assert.match(typo.output(), /CAKEAGENT_AGENT_USER is not a valid user name/);
   writeFileSync(join(dir, '.env'), envText);
   // This start follows a restore.
   const store = await import('../src/store.js');
   store.initDb(join(dir, 'data'));
   store.setKv('restore:done', JSON.stringify({ snapshot: 'abc123', time: '2026-12-01T03:00:00Z' }));
+  store.saveSettings({ ...store.loadSettings(), voiceReceive: true });
   store.closeDb();
   const app = boot(dir, port);
   t.after(() => { if (app.child.exitCode === null) app.child.kill('SIGKILL'); });
@@ -207,9 +215,22 @@ test('orchestrator: boots, answers the owner, ignores strangers, shuts down clea
   db.close();
   assert.equal(tg.calls.filter(c => /^Background tasks are paused/.test(c.body.text ?? '')).length, paused);
 
+  // A voice message being taken in does not hold up commands, and a shutdown
+  // in the middle still stores it.
+  const stops = () => tg.calls.filter(c => c.method === 'sendMessage' && /^Nothing is running right now/.test(c.body.text)).length;
+  const before = stops();
+  tg.message(OWNER, undefined as never, OWNER, { voice: { file_id: 'v1', duration: 3 } });
+  await waitFor('voice download', () => tg.calls.find(c => c.method === 'getFile'));
+  tg.message(OWNER, '/stop');
+  await waitFor('/stop during a voice message', () => stops() > before, 2500);
+
   // Clean shutdown: exits 0 and releases the lock.
   app.child.kill('SIGTERM');
   const exit = await new Promise<number | null>(r => app.child.on('exit', r));
   assert.equal(exit, 0, app.output().slice(-2000));
   assert.ok(!existsSync(lockPath), 'lock released');
+  const after = new Database(join(dir, 'data/store.db'), { readonly: true });
+  assert.ok(after.prepare("SELECT 1 FROM messages WHERE content LIKE '[Voice message%'").get(), 'voice message kept');
+  assert.equal((after.prepare("SELECT value FROM kv WHERE key = 'inbox'").get() as { value: string }).value, '[]');
+  after.close();
 });

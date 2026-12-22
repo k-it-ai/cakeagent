@@ -102,7 +102,11 @@ test('calendar: lookups ask for the event calendars once per login', async () =>
     { url: 'x', data: 'BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:1\r\nDTSTART:20270104T090000Z\r\nSUMMARY:Dentist\r\nEND:VEVENT\r\nEND:VCALENDAR' },
   ] as never);
   resetCalendarClient();
+  const url = process.env.CALDAV_URL;
   try {
+    process.env.CALDAV_URL = 'http://dav.example/';
+    await assert.rejects(listEvents('2027-01-04T00:00:00Z', '2027-01-05T00:00:00Z'), /must start with https/);
+    process.env.CALDAV_URL = 'https://dav.example/';
     for (let i = 0; i < 2; i++) {
       const events = await listEvents('2027-01-04T00:00:00Z', '2027-01-05T00:00:00Z');
       assert.deepEqual(events.map(e => [e.calendar, e.summary]), [['Home', 'Dentist']]);
@@ -110,6 +114,7 @@ test('calendar: lookups ask for the event calendars once per login', async () =>
     assert.equal(discover.mock.callCount(), 1);
     assert.equal(objects.mock.callCount(), 2, 'the task list is not searched');
   } finally {
+    if (url === undefined) delete process.env.CALDAV_URL; else process.env.CALDAV_URL = url;
     mock.restoreAll();
     resetCalendarClient();
   }

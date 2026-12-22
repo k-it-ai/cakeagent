@@ -257,6 +257,8 @@ test('service file: containers can start in it', () => {
   assert.match(unit, /^BindPaths=-\/dev\/net\/tun$/m);
   // The build (setup.sh browser) and the service use the same runtime dir.
   assert.match(unit, /^RuntimeDirectory=cakeagent$/m);
+  assert.match(unit, /^MemoryMax=75%$/m);
+  assert.match(unit, /^OOMPolicy=continue$/m);
   assert.match(unit, /^Environment=XDG_RUNTIME_DIR=\/run\/cakeagent$/m);
   assert.match(readFileSync(SETUP, 'utf-8'), /RUNTIME_DIR="\/run\/\$SERVICE_NAME"/);
 });

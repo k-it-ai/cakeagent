@@ -212,6 +212,8 @@ function saveMcpEntry(name: string, entry: McpEntry): void {
   if (!cfg || typeof cfg !== 'object' || Array.isArray(cfg) ||
       (cfg.mcpServers != null && (typeof cfg.mcpServers !== 'object' || Array.isArray(cfg.mcpServers)))) cfg = {};
   cfg.mcpServers ??= {};
+  // "Notion" and "notion" are one integration: they share their sign-in and rules.
+  for (const k of Object.keys(cfg.mcpServers)) if (k.toLowerCase() === name.toLowerCase()) delete cfg.mcpServers[k];
   cfg.mcpServers[name] = entry;
   writeAtomic(MCP_JSON_PATH, JSON.stringify(cfg, null, 2));
 }
@@ -412,8 +414,6 @@ export function createTools(
           const updates: Partial<typeof task> = {};
           if (args.task !== undefined) {
             if (!args.task.trim()) return text('Task description cannot be empty.');
-            const denied = await confirmIfTainted(`Change scheduled task #${args.id}`, args.task);
-            if (denied) return denied;
             updates.task = args.task;
           }
           if (args.scheduleValue !== undefined) {
@@ -445,6 +445,13 @@ export function createTools(
             updates.nextRun = iso;
           }
           if (args.status !== undefined) updates.status = args.status;
+          const denied = await confirmIfTainted(`Change scheduled task #${args.id}`, [
+            updates.task ?? task.task,
+            updates.scheduleValue && `Schedule: ${updates.scheduleValue}`,
+            updates.nextRun && `Next run: ${updates.nextRun}`,
+            updates.status && `Status: ${updates.status}`,
+          ].filter(Boolean).join('\n'));
+          if (denied) return denied;
           store.updateSchedule(args.id, updates);
           store.logAudit('schedule_updated', `#${args.id}`);
           return text(`Updated schedule #${args.id}`);

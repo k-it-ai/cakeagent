@@ -38,7 +38,10 @@ export function resetCalendarClient(): void { cached = null; }
 
 async function client(): Promise<DAVClient> {
   if (cached && Date.now() - cached.at < 30 * 60_000) return cached.client;
-  const c = await login(configValue('CALDAV_URL') ?? '', configValue('CALDAV_USERNAME') ?? '', configValue('CALDAV_PASSWORD') ?? '');
+  const url = configValue('CALDAV_URL') ?? '';
+  // Set by hand in .env it was never checked; plain http would show the password to the network.
+  if (!/^(?:https:\/\/|http:\/\/(?:127\.0\.0\.1|localhost)[:/])/.test(url)) throw new Error('CALDAV_URL must start with https://');
+  const c = await login(url, configValue('CALDAV_USERNAME') ?? '', configValue('CALDAV_PASSWORD') ?? '');
   cached = { client: c, at: Date.now() };
   return c;
 }

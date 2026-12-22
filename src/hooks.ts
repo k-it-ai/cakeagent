@@ -8,7 +8,7 @@ import { neverAllow, ruleFor, setRule } from './rules.js';
 import { homedir } from 'node:os';
 import { agentUser } from './privsep.js';
 import { basename, join, resolve, isAbsolute } from 'node:path';
-import { readdirSync } from 'node:fs';
+import { lstatSync, readdirSync } from 'node:fs';
 
 // Normalize command for pattern matching. Quotes and backslashes are removed
 // (to defeat `b"a"sh`), and newlines are folded to spaces (to defeat
@@ -596,25 +596,71 @@ function allow() {
 
 const APPROVAL_HOOK_TIMEOUT_S = Math.ceil(DEFAULT_APPROVAL_TIMEOUT_MS / 1000) + 60;
 
-// Files written with Write/Edit after a run read outside content (absolute
-// paths, KV): a later run that reads or runs one is tainted as well.
+// Files a run wrote after it read outside content (absolute paths, KV; a new
+// folder counts with all it holds): a later run that reads or runs one is
+// tainted as well.
 const TAINTED_FILES = 'tainted_files';
 const MAX_TAINTED_FILES = 500;
 const taintedFiles = (): string[] => getKvJson<string[]>(TAINTED_FILES) ?? [];
 
-function noteWrittenFile(path: string, tainted: boolean): void {
+function noteWrittenFiles(paths: string[], tainted: boolean): void {
   const known = taintedFiles();
-  if (known.includes(path) === tainted) return;
-  setKv(TAINTED_FILES, JSON.stringify(tainted ? [...known, path].slice(-MAX_TAINTED_FILES) : known.filter(p => p !== path)));
+  if (paths.every(p => known.includes(p) === tainted)) return;
+  const others = known.filter(p => !paths.includes(p));
+  setKv(TAINTED_FILES, JSON.stringify(tainted ? [...others, ...paths].slice(-MAX_TAINTED_FILES) : others));
+}
+
+const isTaintedFile = (path: string, known = taintedFiles()): boolean => known.some(k => isPathInside(k, path));
+
+/** The paths a command names, as far as they can be read off it. */
+function namedPaths(command: string, baseDir: string): string[] {
+  const cmd = expandAllBraces(normalizeCommand(command));
+  const cdTargets = bashCdTargets(cmd, baseDir);
+  return [...new Set(bashTokens(cmd).flatMap(t => pathCandidates(t, baseDir, cdTargets)))];
 }
 
 /** The files a command names that were written after reading outside content. */
 function taintedFilesIn(command: string, baseDir: string): string[] {
-  const known = new Set(taintedFiles());
-  if (!known.size) return [];
-  const cmd = expandAllBraces(normalizeCommand(command));
-  const cdTargets = bashCdTargets(cmd, baseDir);
-  return [...new Set(bashTokens(cmd).flatMap(t => pathCandidates(t, baseDir, cdTargets)))].filter(p => known.has(p));
+  const known = taintedFiles();
+  return known.length ? namedPaths(command, baseDir).filter(p => isTaintedFile(p, known)) : [];
+}
+
+/** What a shell command left in the workspace since `since`: new folders (whole) and new or changed files. */
+export function changedSince(dir: string, since: number, budget = { left: 20_000 }): string[] {
+  const out: string[] = [];
+  let entries: string[] = [];
+  try { entries = readdirSync(dir); } catch { return out; }
+  for (const name of entries) {
+    if (budget.left-- <= 0) break;
+    const path = join(dir, name);
+    try {
+      const st = lstatSync(path);
+      if (st.birthtimeMs >= since || (!st.isDirectory() && st.ctimeMs >= since)) out.push(path);
+      else if (st.isDirectory()) {
+        // Many changes in one folder count as the folder: the list of marks is
+        // limited, and a flood must not push older ones out.
+        const inside = changedSince(path, since, budget);
+        out.push(...(inside.length > 20 ? [path] : inside));
+      }
+    } catch { /* gone again */ }
+  }
+  return out;
+}
+
+const NETWORK_CODE = /\b(?:requests\.\w|urllib|httpx|aiohttp|axios|fetch\s*\(|https?\.(?:get|request|client)|socket\.|curl\s|wget\s|imaplib|paramiko|Net::HTTP)/;
+const INLINE_CODE = /\b(?:python[\d.]*|node|deno|bun|ruby|perl|php|(?:ba|da|z)?sh)\b[^\n;|&]*(?:\s-[a-zA-Z]*[ce]\b|\s--eval\b|<<)/;
+const SCRIPT_FILE = /\.(?:py|js|mjs|cjs|ts|sh|bash|rb|pl|php)$/;
+
+/** A command that runs code which goes to the network itself (a script file, inline after -c/-e, or a heredoc). */
+export function runsNetworkCode(command: string, baseDir: string): boolean {
+  if (isSimpleReadCommand(command)) return false;
+  if (INLINE_CODE.test(command) && NETWORK_CODE.test(command)) return true;
+  let paths: string[];
+  try { paths = namedPaths(command, baseDir); } catch { return true; }  // a glob too broad to list
+  return paths.some(p => {
+    if (!SCRIPT_FILE.test(p) || !isPathInside(canonicalPath(baseDir), p)) return false;
+    try { return lstatSync(p).size < 1_000_000 && NETWORK_CODE.test(readFileNoFollow(p).text); } catch { return false; }
+  });
 }
 
 /** What the card adds to a command: those files as they are now. */
@@ -622,7 +668,10 @@ function shownFiles(paths: string[], room: number): string {
   let out = '';
   for (const p of paths) {
     let body: string;
-    try { body = readFileNoFollow(p).text; } catch { continue; }
+    try { body = readFileNoFollow(p).text; } catch {
+      out += `\n\n— ${basename(p)}: written after I read outside content; I can't show it here.`;
+      continue;
+    }
     const part = `\n\n— ${basename(p)}:\n${body}`;
     out += out.length + part.length <= room ? part
       : `\n\n— ${basename(p)} (${body.length} characters, too long to show): written after I read outside content.`;
@@ -647,7 +696,7 @@ export function readsOutsideFile(
     const p = input.file_path ?? input.path;
     if (!p) return false;
     const real = canonicalPath(resolve(baseDir, p));
-    return outside(real) || taintedFiles().includes(real);
+    return outside(real) || isTaintedFile(real);
   }
   if (toolName === 'Bash') {
     const cmd = normalizeCommand(input.command ?? '');
@@ -665,6 +714,21 @@ export function createHooks(state: RunState, workspaceDir = './workspace', dataD
   const baseDir = resolve(workspaceDir);
   const sensitive = sensitivePaths(dataDir);
   const protectedFiles = protectedPaths(dataDir);
+  // Start of the oldest shell command that is still running.
+  let bashSince = 0, bashRunning = 0;
+
+  const findSource = (toolName: string, ti: { file_path?: string; path?: string; command?: string }, input: HookInput): void => {
+    // Integrations describe their own tools: a search that returns one is their text.
+    const external = toolName === 'ToolSearch' && 'tool_response' in input &&
+      /mcp__(?!cakeagent__)/.test(JSON.stringify(input.tool_response) ?? '');
+    const source = taintSource(external ? 'mcp__external__' : toolName)
+      ?? (toolName === 'Bash' && (fetchesFromNetwork(ti.command ?? '') || runsNetworkCode(ti.command ?? '', baseDir)) ? 'the web' : null)
+      ?? (readsOutsideFile(toolName, ti, dataDir, baseDir) ? 'a downloaded file' : null);
+    if (source) {
+      state.tainted = source;
+      logAudit('run_tainted', `${toolName} (${source})`);
+    }
+  };
 
   // Taint rule: remember that this run has read outside content.
   const noteTaint = [{
@@ -676,19 +740,17 @@ export function createHooks(state: RunState, workspaceDir = './workspace', dataD
         const path = canonicalPath(resolve(baseDir, ti.file_path ?? ti.notebook_path ?? ''));
         // Only a clean Write that went through replaces the whole file.
         const replaced = toolName === 'Write' && input.hook_event_name === 'PostToolUse';
-        if (state.tainted || replaced) noteWrittenFile(path, !!state.tainted);
+        if (state.tainted || replaced) noteWrittenFiles([path], !!state.tainted);
         return {};
       }
-      if (state.tainted) return {};   // first source wins; skip the path checks
-      // Integrations describe their own tools: a search that returns one is their text.
-      const external = toolName === 'ToolSearch' && 'tool_response' in input &&
-        /mcp__(?!cakeagent__)/.test(JSON.stringify(input.tool_response) ?? '');
-      const source = taintSource(external ? 'mcp__external__' : toolName)
-        ?? (toolName === 'Bash' && fetchesFromNetwork(ti.command ?? '') ? 'the web' : null)
-        ?? (readsOutsideFile(toolName, ti, dataDir, baseDir) ? 'a downloaded file' : null);
-      if (source) {
-        state.tainted = source;
-        logAudit('run_tainted', `${toolName} (${source})`);
+      if (!state.tainted) findSource(toolName, ti, input);   // first source wins
+      if (toolName === 'Bash' && bashRunning > 0) {
+        // Also after the command that brought the outside content in (curl -o).
+        // The slack covers file systems with coarse timestamps.
+        if (state.tainted && !isSimpleReadCommand(ti.command ?? '')) {
+          noteWrittenFiles(changedSince(canonicalPath(baseDir), bashSince - 50).slice(-MAX_TAINTED_FILES), true);
+        }
+        bashRunning--;
       }
       return {};
     }],
@@ -755,6 +817,7 @@ export function createHooks(state: RunState, workspaceDir = './workspace', dataD
             }
             if (shownFiles(scripts, room) !== files) return deny('The script changed while the owner was deciding. Ask again.');
           }
+          if (bashRunning++ === 0) bashSince = Date.now();
           logAudit('bash_allowed', command.slice(0, 200));
           return allow();
         }],
@@ -807,30 +870,17 @@ export function createHooks(state: RunState, workspaceDir = './workspace', dataD
         }],
       },
       {
-        matcher: '^Grep$',
+        matcher: '^(Grep|Glob)$',
         hooks: [async (input: HookInput) => {
           const ti = 'tool_input' in input ? input.tool_input as { path?: string; pattern?: string; glob?: string } : null;
           const searchPath = ti?.path ?? '';
-          const glob = ti?.glob ?? ti?.pattern ?? '';
+          // Grep's pattern is text to look for (`total$`), not a file name.
+          const grep = 'tool_name' in input && input.tool_name === 'Grep';
+          const glob = (grep ? ti?.glob : ti?.pattern) ?? '';
           if (resolvedPathBlocked(searchPath, sensitive, baseDir) ||
               !searchRootAllowed(searchPath, baseDir, dataDir) ||
               isSensitiveGlob(glob) || isUnsafeGlob(glob)) {
-            logAudit('grep_denied', `${searchPath} ${glob}`.trim());
-            return deny('Search root is restricted to the workspace and the download/tmp folders');
-          }
-          return allow();
-        }],
-      },
-      {
-        matcher: '^Glob$',
-        hooks: [async (input: HookInput) => {
-          const ti = 'tool_input' in input ? input.tool_input as { path?: string; pattern?: string } : null;
-          const searchPath = ti?.path ?? '';
-          const glob = ti?.pattern ?? '';
-          if (resolvedPathBlocked(searchPath, sensitive, baseDir) ||
-              !searchRootAllowed(searchPath, baseDir, dataDir) ||
-              isSensitiveGlob(glob) || isUnsafeGlob(glob)) {
-            logAudit('glob_denied', `${searchPath} ${glob}`.trim());
+            logAudit(grep ? 'grep_denied' : 'glob_denied', `${searchPath} ${glob}`.trim());
             return deny('Search root is restricted to the workspace and the download/tmp folders');
           }
           return allow();

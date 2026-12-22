@@ -197,3 +197,29 @@ test('integrations: "always allow" ends when the integration is replaced or remo
   await (await toolIn('remove_tool', true)).call({ name: 'swap' });
   assert.deepEqual(allows(), ['swap:update_page=block']);
 });
+
+test('update_schedule: a tainted run changes nothing about a task without the owner', async () => {
+  const store = await import('../src/store.js');
+  const id = store.addSchedule({ chatId: '1', task: 'Water the plants', scheduleType: 'cron', scheduleValue: '0 9 * * *',
+    contextMode: 'isolated', nextRun: new Date(Date.now() + 86_400_000).toISOString(), status: 'active', recurring: true, system: false, systemKey: null } as never);
+  const before = store.getScheduleById(id);
+  for (const change of [{ status: 'paused' }, { scheduleValue: '* * * * *' }, { nextRun: '2030-01-01T00:00:00Z' }, { task: 'Pay the bill' }]) {
+    const t = await toolIn('update_schedule', false, 'an incoming mail');
+    assert.match(await t.call({ id, ...change }), /did not approve/);
+    assert.equal(t.cards(), 1);
+  }
+  assert.deepEqual(store.getScheduleById(id), before);
+  const plain = await toolIn('update_schedule', false);
+  await plain.call({ id, status: 'paused' });
+  assert.equal(plain.cards(), 0);
+  assert.equal(store.getScheduleById(id)!.status, 'paused');
+});
+
+test('install_tool: a name that differs only in case replaces the entry', async () => {
+  await resetLimits();
+  const install = await installTool(true);
+  await install({ name: 'Wiki', command: 'npx', args: ['-y', '@example/one'] });
+  await install({ name: 'wiki', command: 'npx', args: ['-y', '@example/two'] });
+  const names = Object.keys(JSON.parse(readFileSync(join(dir, '.mcp.json'), 'utf-8')).mcpServers);
+  assert.deepEqual(names.filter(n => n.toLowerCase() === 'wiki'), ['wiki']);
+});

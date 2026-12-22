@@ -143,6 +143,15 @@ test('agent run: loads workspace/CLAUDE.md, but no settings, hooks or extra tool
     assert.ok(!existsSync(planted), 'a planted hook does not run');
     const names = req.tools.map(t => t.name);
     assert.ok(names.includes('Bash'));
+    // A small internal job gets its own short instructions; a session that is
+    // gone gets the prompt for a new one.
+    const before = p.seen.length;
+    await runAgent({ prompt: 'SHORT', newSessionPrompt: 'WITH_MEMORY', sessionId: '6f1c2f0e-3d1c-4a55-9b1e-0c6f5a1d2e3f' }, {
+      picoServer: createSdkMcpServer({ name: 'cakeagent', tools: [] }), hooks: {}, settings: DEFAULT_SETTINGS, workspaceDir: workspace, allowedTools: [], internal: true,
+    });
+    const job = p.seen.slice(before).filter(s => s.method === 'POST').map(s => s.body).join('\n');
+    assert.ok(job.includes('WITH_MEMORY') && !job.includes('SHORT'));
+    assert.ok(job.includes('one small internal job') && !job.includes('WORKSPACE_RULES'));
     for (const n of ['CronCreate', 'Skill', 'ScheduleWakeup', 'Workflow', 'AskUserQuestion', 'WebFetch']) assert.ok(!names.includes(n) && !body.includes(`\\n${n}\\n`), n);
   } finally {
     for (const k of Object.keys(process.env)) if (!(k in saved)) delete process.env[k];
