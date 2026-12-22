@@ -8,10 +8,10 @@
 import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-export const ALLOWED_SIGNERS = '/etc/cakeagent/allowed_signers';
-export const UPSTREAM_FILE = '/etc/cakeagent/upstream';
+const ALLOWED_SIGNERS = '/etc/cakeagent/allowed_signers';
+const UPSTREAM_FILE = '/etc/cakeagent/upstream';
 
-export interface Source { url: string; branch: string }
+interface Source { url: string; branch: string }
 
 /**
  * Where `setup.sh update` takes releases from ("<https url> [branch]",
@@ -27,7 +27,7 @@ export function readUpstream(file = UPSTREAM_FILE): Source | null {
 
 export type Run = (cmd: string, args: string[], opts?: { timeout?: number }) => Promise<string>;
 
-export interface UpdateResult { status: 'up-to-date' | 'updated' | 'refused' | 'failed'; message: string; before?: string; after?: string }
+interface UpdateResult { status: 'up-to-date' | 'updated' | 'refused' | 'failed'; message: string; before?: string; after?: string }
 
 /** Newest tag first, by version order. Only `v1.2.3`-style names. */
 export function sortVersionTags(tags: string[]): string[] {
@@ -144,7 +144,7 @@ export async function safeUpdate(run: Run, opts: { signersFile?: string; upstrea
 }
 
 // After a restart the new process reports the finished update once it is up.
-export interface PendingUpdate { chatId: string; before: string; after: string; message: string }
+interface PendingUpdate { chatId: string; before: string; after: string; message: string }
 
 export function savePendingUpdate(dataDir: string, p: PendingUpdate): void {
   writeFileSync(join(dataDir, 'update-pending.json'), JSON.stringify(p), { mode: 0o600 });

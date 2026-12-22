@@ -12,12 +12,12 @@ import { tool } from '@anthropic-ai/claude-agent-sdk';
 import type { SdkMcpToolDefinition } from '@anthropic-ai/claude-agent-sdk';
 import * as z from 'zod';
 import { copyFileSync, existsSync, mkdirSync, unlinkSync } from 'node:fs';
-import { ensureSharedDir, sharedMode, writeNewFile } from './security.js';
+import { writeShared } from './security.js';
 import { ownerOkIfTainted } from './approvals.js';
 import { extname, join } from 'node:path';
 import { getDb, getKv, setKv, logAudit, loadSettings } from './store.js';
 import type { Button, RunState } from './types.js';
-import { addTask, realDate } from './tasks.js';
+import { addTask, isoDay, realDate } from './tasks.js';
 import { driveWritable, driveUpload, safeRemotePath } from './connectors/drive.js';
 import { log } from './logger.js';
 import type { ScanOutcome } from './scan.js';
@@ -53,24 +53,6 @@ export interface Receipt {
   warrantyUntil: string | null;
 }
 
-let ready = false;
-function db() {
-  const d = getDb();
-  if (!ready) {
-    d.exec(`CREATE TABLE IF NOT EXISTS receipts (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      kind TEXT NOT NULL, vendor TEXT NOT NULL, date TEXT NOT NULL,
-      total REAL, currency TEXT, tax REAL, category TEXT NOT NULL,
-      payment_method TEXT, title TEXT, due_date TEXT, notes TEXT, items TEXT,
-      file_path TEXT NOT NULL, remote_path TEXT, created_at INTEGER NOT NULL,
-      remind INTEGER NOT NULL DEFAULT 0, paid_at INTEGER, reminded_at INTEGER,
-      warranty_until TEXT, warranty_noted INTEGER)`);
-    d.exec('CREATE INDEX IF NOT EXISTS idx_receipts_date ON receipts(date)');
-    ready = true;
-  }
-  return d;
-}
-
 const ROW = `id, kind, vendor, date, total, currency, tax, category, payment_method AS paymentMethod, title,
   due_date AS dueDate, notes, items, file_path AS filePath, remote_path AS remotePath, created_at AS createdAt,
   remind, paid_at AS paidAt, warranty_until AS warrantyUntil`;
@@ -88,11 +70,11 @@ export function receiptFileName(r: { date: string; vendor: string; total: number
 
 export function findDuplicate(vendor: string, date: string, total: number | null): Receipt | null {
   if (total === null) return null;
-  return (db().prepare(`SELECT ${ROW} FROM receipts WHERE lower(vendor) = lower(?) AND date = ? AND total = ? LIMIT 1`)
+  return (getDb().prepare(`SELECT ${ROW} FROM receipts WHERE lower(vendor) = lower(?) AND date = ? AND total = ? LIMIT 1`)
     .get(vendor, date, total) as Receipt | undefined) ?? null;
 }
 
-export interface FileReceiptInput {
+interface FileReceiptInput {
   kind: typeof DOC_KINDS[number];
   sourcePath: string; // already validated by the caller
   vendor: string;
@@ -119,7 +101,7 @@ export function fileReceipt(dataDir: string, raw: FileReceiptInput): Receipt {
   let target = join(dir, base + ext);
   for (let i = 2; existsSync(target); i++) target = join(dir, `${base}_${i}${ext}`);
   copyFileSync(input.sourcePath, target);
-  const info = db().prepare(`INSERT INTO receipts
+  const info = getDb().prepare(`INSERT INTO receipts
     (kind, vendor, date, total, currency, tax, category, payment_method, title, due_date, notes, items, file_path, created_at, warranty_until)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
     input.kind, input.vendor.trim(), input.date, input.total ?? null, input.currency ?? null,
@@ -130,7 +112,7 @@ export function fileReceipt(dataDir: string, raw: FileReceiptInput): Receipt {
 }
 
 export function getReceipt(id: number): Receipt | null {
-  return (db().prepare(`SELECT ${ROW} FROM receipts WHERE id = ?`).get(id) as Receipt | undefined) ?? null;
+  return (getDb().prepare(`SELECT ${ROW} FROM receipts WHERE id = ?`).get(id) as Receipt | undefined) ?? null;
 }
 
 export function listReceipts(f: { from?: string; to?: string; category?: string; vendor?: string; kind?: string; limit?: number }): Receipt[] {
@@ -141,7 +123,7 @@ export function listReceipts(f: { from?: string; to?: string; category?: string;
   if (f.category) { where.push('category = ?'); args.push(f.category); }
   if (f.vendor) { where.push('lower(vendor) LIKE ?'); args.push(`%${f.vendor.toLowerCase()}%`); }
   if (f.kind) { where.push('kind = ?'); args.push(f.kind); }
-  return db().prepare(`SELECT ${ROW} FROM receipts ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
+  return getDb().prepare(`SELECT ${ROW} FROM receipts ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
     ORDER BY date DESC, id DESC LIMIT ?`).all(...args, f.limit ?? 500) as Receipt[];
 }
 
@@ -182,7 +164,7 @@ export function toCsv(rows: Receipt[]): string {
 export function deleteReceipt(id: number): Receipt | null {
   const r = getReceipt(id);
   if (!r) return null;
-  db().prepare('DELETE FROM receipts WHERE id = ?').run(id);
+  getDb().prepare('DELETE FROM receipts WHERE id = ?').run(id);
   try { unlinkSync(r.filePath); } catch { /* already gone */ }
   return r;
 }
@@ -206,7 +188,7 @@ let cardSender: CardSender | null = null;
 export function initReceiptCards(send: CardSender | null): void { cardSender = send; }
 
 /** EU legal guarantee is two years; other periods can be set by the agent. */
-export const WARRANTY_MONTHS = 24;
+const WARRANTY_MONTHS = 24;
 
 export function addMonths(date: string, months: number): string {
   const d = new Date(`${date}T12:00:00Z`);
@@ -251,7 +233,7 @@ export function handleReceiptButton(data: string): { text: string; buttons?: But
   const m = /^rc:(\d{1,9}):([rpwut])$/.exec(data);
   const r = m ? getReceipt(Number(m[1])) : null;
   if (!m || !r) return { text: 'This receipt is no longer in the archive.' };
-  const d = db();
+  const d = getDb();
   switch (m[2]) {
     case 'r': d.prepare('UPDATE receipts SET remind = 1 - remind, reminded_at = NULL WHERE id = ?').run(r.id); break;
     case 'p': d.prepare('UPDATE receipts SET paid_at = ? WHERE id = ?').run(Date.now(), r.id); break;
@@ -277,11 +259,10 @@ export function handleReceiptButton(data: string): { text: string; buttons?: But
  */
 export function receiptReminders(now = new Date()): Array<{ text: string; buttons: Button[][] }> {
   if (now.getHours() < 9 || now.getHours() >= 21) return [];
-  const iso = (t: Date) => `${t.getFullYear()}-${String(t.getMonth() + 1).padStart(2, '0')}-${String(t.getDate()).padStart(2, '0')}`;
-  const today = iso(now);
-  const tomorrow = iso(new Date(now.getTime() + 86400_000));
-  const in30 = iso(new Date(now.getTime() + 30 * 86400_000));
-  const d = db();
+  const today = isoDay(now);
+  const tomorrow = isoDay(new Date(now.getTime() + 86400_000));
+  const in30 = isoDay(new Date(now.getTime() + 30 * 86400_000));
+  const d = getDb();
   const out: Array<{ text: string; buttons: Button[][] }> = [];
   const due = d.prepare(`SELECT ${ROW} FROM receipts WHERE remind = 1 AND paid_at IS NULL AND reminded_at IS NULL
     AND due_date IS NOT NULL AND due_date <= ? LIMIT 10`).all(tomorrow) as Receipt[];
@@ -300,7 +281,7 @@ export function receiptReminders(now = new Date()): Array<{ text: string; button
   return out;
 }
 
-export type FileResult = { ok: true; receipt: Receipt; message: string; carded: boolean } | { ok: false; duplicate?: boolean; message: string };
+type FileResult = { ok: true; receipt: Receipt; message: string; carded: boolean } | { ok: false; duplicate?: boolean; message: string };
 
 /** Validate, check for duplicates, archive, and copy to the cloud folder. */
 export function fileChecked(dataDir: string, a: FileReceiptInput, allowDuplicate: boolean): FileResult {
@@ -433,10 +414,7 @@ export function receiptTools(ctx: {
       async (a) => {
         if (!realDate(a.from) || !realDate(a.to)) return text('Dates must be YYYY-MM-DD.');
         const rows = listReceipts({ ...a, limit: 100_000 });
-        const dir = join(dataDir, 'tmp');
-        ensureSharedDir(dir);
-        const path = join(dir, `receipts_${a.from}_${a.to}${a.category ? `_${a.category}` : ''}.csv`);
-        writeNewFile(path, toCsv(rows), sharedMode('file'));
+        const path = writeShared(join(dataDir, 'tmp'), `receipts_${a.from}_${a.to}${a.category ? `_${a.category}` : ''}.csv`, toCsv(rows));
         return text(`Wrote ${rows.length} rows to ${path}.\n${totals(rows)}`);
       },
     ),

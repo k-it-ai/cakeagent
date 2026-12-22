@@ -1,19 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# For interactive install (curl | bash), redirect stdin from tty
-# Skip for non-interactive modes (update, uninstall, install-config, remove-config, certbot, harden-sshd,
-# systemctl, apt, apt-get, nft, iptables, ip6tables, ufw, firewall-cmd, fail2ban-client, netfilter-persistent)
-if [ "${1:-}" != "update" ] && [ "${1:-}" != "uninstall" ] && [ "${1:-}" != "browser" ] && [ "${1:-}" != "privsep" ] && [ "${1:-}" != "secret" ] && \
-   [ "${1:-}" != "job" ] && [ "${1:-}" != "run-job" ] && [ "${1:-}" != "cloudtools" ] && [ "${1:-}" != "voice" ] && \
-   [ "${1:-}" != "install-config" ] && [ "${1:-}" != "remove-config" ] && \
-   [ "${1:-}" != "certbot" ] && [ "${1:-}" != "harden-sshd" ] && \
-   [ "${1:-}" != "systemctl" ] && [ "${1:-}" != "apt" ] && [ "${1:-}" != "apt-get" ] && \
-   [ "${1:-}" != "nft" ] && [ "${1:-}" != "iptables" ] && [ "${1:-}" != "ip6tables" ] && \
-   [ "${1:-}" != "ufw" ] && [ "${1:-}" != "firewall-cmd" ] && \
-   [ "${1:-}" != "fail2ban-client" ] && [ "${1:-}" != "netfilter-persistent" ] && \
-   [ ! -t 0 ] && [ -e /dev/tty ] && (: </dev/tty) 2>/dev/null; then
-  # Only when a terminal can really be opened (not in services or jobs).
+# The install itself (no subcommand) asks questions: under curl | bash they are
+# read from the terminal, if one can really be opened (not in services or jobs).
+if [ -z "${1:-}" ] && [ ! -t 0 ] && [ -e /dev/tty ] && (: </dev/tty) 2>/dev/null; then
   exec </dev/tty
 fi
 
@@ -149,7 +139,6 @@ TimeoutStartSec=1800
 UNIT
   systemctl daemon-reload 2>/dev/null || true
 }
-# Exact names only: "update browser" must not pass as a substring.
 # Refuse with a reason (to stderr) and stop.
 deny() { echo "Denied: $*" >&2; exit 1; }
 
@@ -163,6 +152,7 @@ render_unit() {  # SRC NODE_BIN NODE_DIR
       "$1"
 }
 
+# Exact names only: "update browser" must not pass as a substring.
 valid_job() { local j; for j in $JOBS; do [ "${1:-}" = "$j" ] && return 0; done; return 1; }
 
 # apt-get install that also works on a fresh server: a new machine (or an
@@ -320,8 +310,6 @@ record_upstream() {
   chown root:root "$UPSTREAM_FILE"; chmod 0644 "$UPSTREAM_FILE"
 }
 
-# --- Shared: validate a target path for install-config / remove-config ---
-# Writes error to stderr and returns 1 on failure, 0 on success.
 # A symlinked parent (for example a sites-enabled link to /etc/ssh) must not
 # redirect a write or removal: the resolved path is checked as well.
 validate_resolved_target() {
@@ -332,6 +320,8 @@ validate_resolved_target() {
   fi
 }
 
+# --- Shared: validate a target path for install-config / remove-config ---
+# Writes error to stderr and returns 1 on failure, 0 on success.
 validate_config_path() {
   local target="$1"
 
@@ -560,7 +550,6 @@ HARDENING
   exit 0
 fi
 
-# --- Browser (human/root only: installs Podman and builds the container) ---
 # sudo setup.sh run-job <name> — called by the bot; starts the job unit.
 if [ "${1:-}" = "run-job" ]; then
   JOB="${2:-}"
@@ -634,6 +623,7 @@ if [ "${1:-}" = "voice" ]; then
   exit 0
 fi
 
+# --- Browser (human/root only: installs Podman and builds the container) ---
 if [ "${1:-}" = "browser" ]; then
   echo "🍰 Setting up the isolated browser..."
   apt_install podman uidmap slirp4netns
@@ -774,11 +764,6 @@ if [ "${1:-}" = "privsep" ]; then
   exit 0
 fi
 
-# --- Update (pulls code, builds, tests, restarts, health-checks, rolls back) ---
-# Signed releases: if /etc/cakeagent/allowed_signers exists (one line per
-# trusted key, e.g. "me@example.com ssh-ed25519 AAAA…"), only the newest v*
-# tag with a valid SSH signature from that file is installed. Otherwise the
-# tracked branch is followed.
 # Copy of the database taken while the service is stopped, right before the
 # new version starts; put back if that version does not come up (it may have
 # changed the schema). Runs as the service user, so a symlink planted in data/
@@ -803,6 +788,11 @@ db_restore() {
   done
 }
 # <<< dbsnap
+# --- Update (pulls code, builds, tests, restarts, health-checks, rolls back) ---
+# Signed releases: if /etc/cakeagent/allowed_signers exists (one line per
+# trusted key, e.g. "me@example.com ssh-ed25519 AAAA…"), only the newest v*
+# tag with a valid SSH signature from that file is installed. Otherwise the
+# tracked branch is followed.
 ALLOWED_SIGNERS="/etc/cakeagent/allowed_signers"
 if [ "${1:-}" = "update" ]; then
   echo "🍰 Updating CakeAgent..."
@@ -1642,9 +1632,8 @@ fi
 
 echo "9️⃣  Starting service..."
 
-NODE_PATH_DIR=$(dirname "$(command -v node)")
 NODE_BIN=$(command -v node)
-render_unit "$INSTALL_DIR/cakeagent.service" "$NODE_BIN" "$NODE_PATH_DIR" | sudo tee "/etc/systemd/system/${SERVICE_NAME}.service" > /dev/null
+render_unit "$INSTALL_DIR/cakeagent.service" "$NODE_BIN" "$NODE_DIR" | sudo tee "/etc/systemd/system/${SERVICE_NAME}.service" > /dev/null
 
 sudo systemctl daemon-reload
 sudo systemctl enable "$SERVICE_NAME"

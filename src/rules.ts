@@ -16,17 +16,17 @@
 import { tool } from '@anthropic-ai/claude-agent-sdk';
 import type { SdkMcpToolDefinition } from '@anthropic-ai/claude-agent-sdk';
 import * as z from 'zod';
-import { getKv, logAudit, setKv } from './store.js';
+import { getKvJson, logAudit, setKv } from './store.js';
 import { requestApproval } from './approvals.js';
 import type { RunState } from './types.js';
 import { toolText as text } from './types.js';
 
-export type RuleAction = 'allow' | 'ask' | 'block';
-export interface Rule { target: string; action: RuleAction }
+type RuleAction = 'allow' | 'ask' | 'block';
+interface Rule { target: string; action: RuleAction }
 
 const KEY = 'approval_rules';
 export const MAX_RULES = 40;
-export const TARGET_RE = /^[A-Za-z0-9_-]{1,64}(:[A-Za-z0-9_.-]{1,96})?$/;
+const TARGET_RE = /^[A-Za-z0-9_-]{1,64}(:[A-Za-z0-9_.-]{1,96})?$/;
 
 /** Tool names that may never run without a card. Word parts, any case. */
 const NEVER_ALLOW = /(^|[_.-])(pay|payment|purchase|buy|checkout|order|transfer|withdraw|trade|refund|charge|delete|remove|destroy|drop|purge|wipe|erase|trash|send|post|publish|share|invite|forward|reply|email|mail|sms|call|message|password|secret|token|credential|permission|grant|admin|role|member)(s|es)?($|[_.-])/i;
@@ -38,15 +38,11 @@ export function neverAllow(toolName: string): boolean {
 }
 
 export function loadRules(): Rule[] {
-  try {
-    const raw = JSON.parse(getKv(KEY) ?? '[]') as unknown;
-    if (!Array.isArray(raw)) return [];
-    return raw.filter((r): r is Rule => !!r && typeof r === 'object' &&
-      typeof (r as Rule).target === 'string' && TARGET_RE.test((r as Rule).target) &&
-      ['allow', 'ask', 'block'].includes((r as Rule).action)).slice(0, MAX_RULES);
-  } catch {
-    return [];
-  }
+  const raw = getKvJson<unknown>(KEY);
+  if (!Array.isArray(raw)) return [];
+  return raw.filter((r): r is Rule => !!r && typeof r === 'object' &&
+    typeof (r as Rule).target === 'string' && TARGET_RE.test((r as Rule).target) &&
+    ['allow', 'ask', 'block'].includes((r as Rule).action)).slice(0, MAX_RULES);
 }
 
 function saveRules(rules: Rule[]): void {

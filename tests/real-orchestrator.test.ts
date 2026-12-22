@@ -1,7 +1,7 @@
 // End-to-end: boots the real orchestrator (src/index.ts) against a local fake
-// of the Telegram Bot API and drives it like the owner would. No model is
-// called: only commands and buttons are sent, and every fetch other than
-// Telegram is refused by the preload.
+// of the Telegram Bot API and drives it like the owner would. The first test
+// calls no model (only commands and buttons), the second one a local stand-in;
+// every other fetch is refused by the preload.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import Database from 'better-sqlite3';
@@ -12,6 +12,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { randomBytes, createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import { fakeProvider } from './fake-provider.js';
 
 const REPO = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const OWNER = '4242';
@@ -78,6 +79,7 @@ const base = 'http://127.0.0.1:${port}';
 const real = globalThis.fetch;
 globalThis.fetch = (input, init) => {
   const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+  if (url.startsWith('http://127.0.0.1:')) return real(input, init);
   if (url.startsWith('https://api.telegram.org/')) return real(base + url.slice('https://api.telegram.org'.length), init);
   return Promise.reject(new Error('blocked in test: ' + url));
 };
@@ -233,4 +235,47 @@ test('orchestrator: boots, answers the owner, ignores strangers, shuts down clea
   assert.ok(after.prepare("SELECT 1 FROM messages WHERE content LIKE '[Voice message%'").get(), 'voice message kept');
   assert.equal((after.prepare("SELECT value FROM kv WHERE key = 'inbox'").get() as { value: string }).value, '[]');
   after.close();
+});
+
+test('orchestrator: the memory update after an answer holds up nothing, and /stop ends it', { timeout: 90_000 }, async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'cake-e2e-'));
+  const tg = fakeTelegram();
+  await new Promise<void>(r => tg.server.listen(0, '127.0.0.1', r));
+  // The model answers chats at once and never answers the memory run.
+  const extraction = (body: string) => body.includes('You are a memory extraction agent');
+  const model = await fakeProvider([], extraction);
+  t.after(() => { for (const s of [tg.server, model.server]) { s.closeAllConnections(); s.close(); } rmSync(dir, { recursive: true, force: true }); });
+
+  mkdirSync(join(dir, 'workspace'), { recursive: true });
+  mkdirSync(join(dir, 'data/memory'), { recursive: true, mode: 0o700 });
+  writeFileSync(join(dir, 'data/memory/profile.md'), '> Owner basics\n- Name: Alex (2026-12-01)\n', { mode: 0o600 });
+  cpSync(join(REPO, 'workspace/CLAUDE.md'), join(dir, 'workspace/CLAUDE.md'));
+  writeFileSync(join(dir, '.env'), `TELEGRAM_BOT_TOKEN=123456:${randomBytes(16).toString('hex')}\nTELEGRAM_CHAT_ID=${OWNER}\nDATA_DIR=./data\n` +
+    `ANTHROPIC_API_KEY=k\nANTHROPIC_BASE_URL=http://127.0.0.1:${model.port}\n`, { mode: 0o600 });
+  const store = await import('../src/store.js');
+  store.initDb(join(dir, 'data'));
+  store.saveSettings({ ...store.loadSettings(), memoryExtractionInterval: 1 });
+  store.closeDb();
+
+  const app = boot(dir, (tg.server.address() as { port: number }).port);
+  t.after(() => { if (app.child.exitCode === null) app.child.kill('SIGKILL'); });
+  const sent = (re: RegExp) => tg.calls.filter(c => c.method === 'sendMessage' && re.test(c.body.text ?? '')).length;
+  const wait = (what: string, fn: () => boolean) => waitFor(what, fn, 25_000).catch(e => { throw new Error(`${e.message}\n${app.output().slice(-3000)}`); });
+  await wait('boot', () => tg.calls.some(c => c.method === 'setMyCommands'));
+  tg.message(OWNER, 'hi');
+  await wait('first answer', () => sent(/^hello$/) === 1);
+  await wait('memory run', () => model.seen.some(s => extraction(s.body)));
+  tg.message(OWNER, 'and again');
+  await wait('second answer, memory run still open', () => sent(/^hello$/) === 2);
+  const db = new Database(join(dir, 'data/store.db'), { readonly: true });
+  await wait('end of the second chat run', () => (db.prepare("SELECT value FROM kv WHERE key = 'extraction:turns:main'").get() as { value: string }).value === '2');
+  db.close();
+  tg.message(OWNER, '/stop');
+  await wait('/stop', () => sent(/^Stopped \(/) === 1);
+  // The second answer queued its own update: it starts once the first has ended.
+  await wait('next memory run', () => model.seen.filter(s => extraction(s.body)).length >= 2);
+
+  app.child.kill('SIGTERM');
+  assert.equal(await new Promise<number | null>(r => app.child.on('exit', r)), 0, app.output().slice(-2000));
+  assert.doesNotMatch(app.output(), /Memory extraction failed/);
 });

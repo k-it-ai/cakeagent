@@ -18,7 +18,7 @@ export function normalizeCommand(cmd: string): string {
 }
 
 const PROJECT_ROOT = resolve(process.cwd());
-const ESCAPED_ROOT = PROJECT_ROOT.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const ESCAPED_ROOT = escapeRegExp(PROJECT_ROOT);
 const DEFAULT_DATA_DIR = resolve(process.env.DATA_DIR || join(PROJECT_ROOT, 'data'));
 const HELPER_DIR = '/usr/local/lib/cakeagent';
 
@@ -278,10 +278,7 @@ function searchRootAllowed(searchPath: string, baseDir: string, dataDir: string)
 // simple `cd` chains.
 function findBashPathAccess(cmd: string, baseDir: string, dataDir: string): RegExp | null {
   const writes = commandWrites(cmd);
-  const patterns = writes ? protectedPaths(dataDir) : [
-    ...sensitivePaths(dataDir),
-    new RegExp(`^${escapeRegExp(canonicalPath(resolve(dataDir)))}/memory\\.md$`),
-  ];
+  const patterns = writes ? protectedPaths(dataDir) : sensitivePaths(dataDir);
   // Recursive readers must not start at the installation root (it holds .env
   // and data/) or at any folder above it or above the data folder.
   const tops = writes ? [] : [PROJECT_ROOT, canonicalPath(resolve(dataDir))];
@@ -507,12 +504,9 @@ function sensitivePaths(dataDir: string): RegExp[] {
   const data = escapeRegExp(canonicalPath(resolve(dataDir)));
   return [
     ...SENSITIVE_BASE_PATHS,
-    new RegExp(`^${data}/settings\\.json$`),
-    new RegExp(`^${data}/store\\.db(?:-wal|-shm)?$`),
     new RegExp(`^${data}/skills(?:/|$)`),
-    // Bash can recurse over a directory and bypass exact-file patterns. Deny
-    // the data root (except downloads/tmp) so `grep -r data` cannot read the
-    // settings, database or memory.
+    // The whole data folder except downloads/tmp: settings, database, memory,
+    // and the folder itself, so `grep -r data` cannot read them either.
     new RegExp(`^${data}(?:/(?!downloads(?:/|$)|tmp(?:/|$)).*)?$`),
     /^\/etc$/,
   ];
@@ -522,21 +516,16 @@ function sensitivePaths(dataDir: string): RegExp[] {
 // to this project root so a user project inside the workspace remains
 // editable — only CakeAgent's own source is off-limits.
 function protectedPaths(dataDir: string): RegExp[] {
-  const data = escapeRegExp(canonicalPath(resolve(dataDir)));
   return [
     ...sensitivePaths(dataDir),
     ...SELF_PROTECTED_PATHS,
     /(^|\/)CLAUDE\.md$/i,
-    /(^|\/)\.claude(\/|$)/,
     /(^|\/)skills\/index\.json$/,
-    new RegExp(`^${data}/skills/.+\\.md$`),
-    new RegExp(`^${data}/memory\\.md$`),
 
     // Critical /etc/ paths — individual entries (replaces the blanket /etc/ block
     // so a project's own etc/ folder stays editable; the real /etc is root's).
-    /\/etc\/(shadow|passwd|group|gshadow)(-|$)/,
+    // The account files and /etc/ssh are sensitive to read already.
     /\/etc\/sudoers(\.d)?(\/|$)/,
-    /\/etc\/ssh(\/|$)/,
     /\/etc\/pam\.d(\/|$)/,
     /\/etc\/security(\/|$)/,
     /\/etc\/ld\.so\.(preload|conf(\.d)?)(\/|$)/,
@@ -626,7 +615,7 @@ function taintedFilesIn(command: string, baseDir: string): string[] {
 }
 
 /** What a shell command left in the workspace since `since`: new folders (whole) and new or changed files. */
-export function changedSince(dir: string, since: number, budget = { left: 20_000 }): string[] {
+function changedSince(dir: string, since: number, budget = { left: 20_000 }): string[] {
   const out: string[] = [];
   let entries: string[] = [];
   try { entries = readdirSync(dir); } catch { return out; }
@@ -652,7 +641,7 @@ const INLINE_CODE = /\b(?:python[\d.]*|node|deno|bun|ruby|perl|php|(?:ba|da|z)?s
 const SCRIPT_FILE = /\.(?:py|js|mjs|cjs|ts|sh|bash|rb|pl|php)$/;
 
 /** A command that runs code which goes to the network itself (a script file, inline after -c/-e, or a heredoc). */
-export function runsNetworkCode(command: string, baseDir: string): boolean {
+function runsNetworkCode(command: string, baseDir: string): boolean {
   if (isSimpleReadCommand(command)) return false;
   if (INLINE_CODE.test(command) && NETWORK_CODE.test(command)) return true;
   let paths: string[];

@@ -43,7 +43,7 @@ When user asks to connect to a service: search MCP registry AND skills.sh in par
 - Use `once` for one-time reminders, `interval` for simple repeats in ms.
 - For cron tasks, `nextRun` is auto-computed — you don't need to calculate it.
 - **Context mode defaults**: recurring tasks → `chat` (runs with chat history); one-shot → `isolated` (fresh session). You can override with `contextMode`.
-- System tasks (morning check-in, dream) run automatically. Don't recreate them.
+- System tasks (morning check-in, evening note, dream) run automatically. Don't recreate them.
 
 ## Tasks & Follow-ups
 - One list for open loops: `task_add` with kind `todo` (something to do), `waiting` (waiting on someone: a reply, an offer, a refund) or `promised` (the owner promised someone something). `task_list`, `task_done`, `task_update`. The owner sees it with `/tasks` (✓ and 💤 buttons).

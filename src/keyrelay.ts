@@ -13,7 +13,7 @@ import { randomBytes } from 'node:crypto';
 import { detectProvider } from './provider.js';
 import { log } from './logger.js';
 
-export interface Upstream {
+interface Upstream {
   envName: 'ANTHROPIC_API_KEY' | 'ANTHROPIC_AUTH_TOKEN' | 'CLAUDE_CODE_OAUTH_TOKEN';
   header: 'x-api-key' | 'authorization';
   secret: string;
@@ -23,7 +23,7 @@ export interface Upstream {
 }
 
 /** Every variable that may hold a model credential: never handed to Claude Code as is. */
-export const CREDENTIAL_ENV = ['ANTHROPIC_API_KEY', 'CLAUDE_CODE_OAUTH_TOKEN', 'ANTHROPIC_AUTH_TOKEN'] as const;
+const CREDENTIAL_ENV = ['ANTHROPIC_API_KEY', 'CLAUDE_CODE_OAUTH_TOKEN', 'ANTHROPIC_AUTH_TOKEN'] as const;
 
 /**
  * Where the real key goes, or null when there is no key in the environment to

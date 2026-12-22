@@ -27,7 +27,7 @@ import type { SdkMcpToolDefinition } from '@anthropic-ai/claude-agent-sdk';
 import * as z from 'zod';
 import { MAIL_ALERT_ICON, toolText as text } from './types.js';
 
-export type Importance = 'urgent' | 'important' | 'normal' | 'low';
+type Importance = 'urgent' | 'important' | 'normal' | 'low';
 
 export interface MailCandidate {
   uid: number;
@@ -39,7 +39,7 @@ export interface MailCandidate {
   docParts?: DocPart[];
 }
 
-export interface TriageResult { uid: number; importance: Importance; summary: string; invoice?: boolean }
+interface TriageResult { uid: number; importance: Importance; summary: string; invoice?: boolean }
 
 export interface WatcherDeps {
   send(text: string, opts?: { silent?: boolean }): Promise<void>;
@@ -56,53 +56,37 @@ export interface WatcherDeps {
 
 // --- Storage ------------------------------------------------------------------
 
-let ready = false;
-function db() {
-  const d = getDb();
-  if (!ready) {
-    d.exec(`
-      CREATE TABLE IF NOT EXISTS watch_rules (sender TEXT PRIMARY KEY, verdict TEXT NOT NULL, updated_at INTEGER NOT NULL);
-      CREATE TABLE IF NOT EXISTS watch_items (
-        id INTEGER PRIMARY KEY AUTOINCREMENT, source TEXT NOT NULL, ref TEXT NOT NULL,
-        sender TEXT, title TEXT NOT NULL, summary TEXT, importance TEXT NOT NULL,
-        status TEXT NOT NULL, created_at INTEGER NOT NULL, delivered_at INTEGER);
-      CREATE INDEX IF NOT EXISTS idx_watch_items_created ON watch_items(created_at);`);
-    ready = true;
-  }
-  return d;
-}
-
 export function ruleFor(sender: string): 'important' | 'ignore' | null {
-  const row = db().prepare('SELECT verdict FROM watch_rules WHERE sender = ?').get(sender.toLowerCase()) as { verdict: string } | undefined;
+  const row = getDb().prepare('SELECT verdict FROM watch_rules WHERE sender = ?').get(sender.toLowerCase()) as { verdict: string } | undefined;
   return (row?.verdict as 'important' | 'ignore') ?? null;
 }
 
 export function setRule(sender: string, verdict: 'important' | 'ignore'): void {
-  db().prepare(`INSERT INTO watch_rules (sender, verdict, updated_at) VALUES (?, ?, ?)
+  getDb().prepare(`INSERT INTO watch_rules (sender, verdict, updated_at) VALUES (?, ?, ?)
     ON CONFLICT(sender) DO UPDATE SET verdict = excluded.verdict, updated_at = excluded.updated_at`)
     .run(sender.toLowerCase(), verdict, Date.now());
 }
 
 function addItem(i: { source: string; ref: string; sender?: string; title: string; summary?: string; importance: Importance; status: string }): number {
-  const r = db().prepare(`INSERT INTO watch_items (source, ref, sender, title, summary, importance, status, created_at, delivered_at)
+  const r = getDb().prepare(`INSERT INTO watch_items (source, ref, sender, title, summary, importance, status, created_at, delivered_at)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(i.source, i.ref, i.sender ?? null, i.title.slice(0, 300), i.summary?.slice(0, 500) ?? null,
     i.importance, i.status, Date.now(), i.status === 'pushed' ? Date.now() : null);
   return Number(r.lastInsertRowid);
 }
 
 function getItem(id: number) {
-  return db().prepare('SELECT id, source, ref, sender, title, importance, status FROM watch_items WHERE id = ?').get(id) as
+  return getDb().prepare('SELECT id, source, ref, sender, title, importance, status FROM watch_items WHERE id = ?').get(id) as
     { id: number; source: string; ref: string; sender: string | null; title: string; importance: Importance; status: string } | undefined;
 }
 
 /** Items not pushed individually (held or digest) since a time — for morning/evening notes. */
 export function digestSince(sinceMs: number): string {
-  const rows = db().prepare(`SELECT id, sender, title, summary, importance, status FROM watch_items
+  const rows = getDb().prepare(`SELECT id, sender, title, summary, importance, status FROM watch_items
     WHERE created_at >= ? AND status IN ('held', 'digest') ORDER BY
     CASE importance WHEN 'urgent' THEN 0 WHEN 'important' THEN 1 WHEN 'normal' THEN 2 ELSE 3 END, id DESC LIMIT 60`)
     .all(sinceMs) as Array<{ id: number; sender: string | null; title: string; summary: string | null; importance: Importance; status: string }>;
   if (!rows.length) return 'Nothing new waiting.';
-  db().prepare(`UPDATE watch_items SET status = 'digested', delivered_at = ? WHERE created_at >= ? AND status = 'held'`).run(Date.now(), sinceMs);
+  getDb().prepare(`UPDATE watch_items SET status = 'digested', delivered_at = ? WHERE created_at >= ? AND status = 'held'`).run(Date.now(), sinceMs);
   const low = rows.filter(r => r.importance === 'low').length;
   const lines = rows.filter(r => r.importance !== 'low').map(r =>
     `- [${r.importance}] ${r.sender ?? ''} — ${r.title}${r.summary ? `: ${r.summary}` : ''}`);
@@ -394,7 +378,7 @@ export function watchTools(state: RunState): Array<SdkMcpToolDefinition<any>> { 
       { sender: z.string().regex(/^[^\s@]+@[^\s@]+$/).describe('Email address'), verdict: z.enum(['important', 'ignore', 'clear']) },
       async (a) => {
         if (!await ownerOkIfTainted(state, `Mail from ${a.sender}: ${a.verdict}`, 'Changes which mail you are told about, from now on.')) return text('Not done: the owner did not approve.');
-        if (a.verdict === 'clear') db().prepare('DELETE FROM watch_rules WHERE sender = ?').run(a.sender.toLowerCase());
+        if (a.verdict === 'clear') getDb().prepare('DELETE FROM watch_rules WHERE sender = ?').run(a.sender.toLowerCase());
         else setRule(a.sender, a.verdict);
         logAudit('watch_rule', `${a.sender} ${a.verdict}`);
         return text(`OK: ${a.sender} → ${a.verdict}.`);

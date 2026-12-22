@@ -8,7 +8,7 @@
 // or ?. All times are interpreted in the process's local timezone — "0 9 * * *"
 // means 9am wherever the server is running.
 
-export type CronFields = {
+type CronFields = {
   minute: number[];
   hour: number[];
   dayOfMonth: number[];

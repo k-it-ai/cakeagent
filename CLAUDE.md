@@ -22,11 +22,11 @@ src/agent.ts        — Agent SDK wrapper: query(), session resume, streaming
 src/tools.ts        — In-process MCP server: core tools (schedule/skills/MCP/memory/search/audit/web_fetch) + feature tools via extraTools
 src/cron.ts         — 5-field cron parser + @nicknames + cronToHuman()
 src/hooks.ts        — Security hooks: 7 PreToolUse matcher groups + PostToolUse/PostToolUseFailure (taint) + SubagentStart + PreCompact
-src/store.ts        — SQLite CRUD (messages, schedules, KV, audit, skills); monotonic message_seq
+src/store.ts        — SQLite: every table of every module is created in initDb; CRUD (messages, schedules, KV, audit, skills); monotonic message_seq
 src/voice.ts        — STT (whisper-cli) + TTS (edge-tts); temp files in a private 0700 folder per job
 src/types.ts        — Shared types + validation constants
-src/security.ts     — URL/IP validation, canonicalPath, safeFetch helpers
-src/scheduler.ts    — Extracted advanceScheduledTask for recurring/interval/cron
+src/security.ts     — URL/IP validation, canonicalPath, safeFetch/readLimited, no-follow file reads, writeShared (files the agent may read)
+src/scheduler.ts    — nextRunOf (one place for cron/interval/once), advanceScheduledTask
 src/provider.ts     — Auth provider detection (subscription / API key / OpenRouter), model ids, child env
 src/keyrelay.ts     — Loopback model-key relay: per-run token for Claude Code, real key added in the orchestrator
 src/usage.ts        — Usage log, rate-limit windows, 80% warn / 90% pause, /usage report, lanes type
@@ -83,7 +83,7 @@ npm test             # Run test suite (tsx)
 - Two integration paths: MCP servers (runtime tools) and skills.sh (CLI-based, knowledge-driven)
 - Skills stored in `data/skills/`, loaded into prompt as `[SKILLS]` block (lazy summaries, `read_skill` on demand)
 - `[MEMORY]` and `[SKILLS]` go to the chat session only when new, changed or after a compaction (KV `chat_context_sent`)
-- Small internal jobs (mail triage, document scan, memory extraction) run with `internal: true`: a two-line system prompt instead of workspace/CLAUDE.md
+- Small internal jobs (mail triage, document scan, memory extraction) go through `internalRun` in index.ts (`internal: true`): a two-line system prompt instead of workspace/CLAUDE.md
 - The owner's messages are taken in one by one apart from the poll loop (`takeIn` in index.ts; noted in KV `inbox` until stored), so `/stop`, buttons and secrets never wait for a voice message
 - `acceptEdits` permission mode — never `bypassPermissions`
 - Claude Code loads no settings files (`settingSources: []`): workspace/CLAUDE.md is passed as the system prompt, its built-in tools are listed in `BUILTIN_TOOLS` (agent.ts)
@@ -93,11 +93,11 @@ npm test             # Run test suite (tsx)
 - Settings hot-reloaded from `data/settings.json` per invocation
 - Cron scheduling via `src/cron.ts` — 5-field cron expressions
 - System tasks (morning check-in, evening note, dream) created on first boot via `ensureSystemTasks()` in index.ts; prompts updated on code change
-- Auto memory extraction runs every N conversations — silent background agent call (memory tools only)
+- Auto memory extraction runs every N conversations — a silent background run (memory tools only), queued after the answer, never awaited by the chat; `/stop` ends it
 - Missed scheduled tasks recovered on startup (one-shot fire, recurring advance); invalid cron pauses
 - Task queue prevents dropped tasks when a lane is busy
 - Feature tools (mail, receipts, calls, browser, …) are registered only when configured in `.env`
-- Nightly backup (restic) and safe update (tests + rollback + health marker) run in the orchestrator, never in the agent
+- Nightly backup (restic) runs in the orchestrator, the safe update (tests, rollback, health marker) as a root job; neither in the agent
 - Chat setup: settings from the chat go to KV `config:<ENV>` (plain values) and the vault `secret.<name>` (passwords); `configValue()` reads .env first, then KV, then vault
 
 ## Security

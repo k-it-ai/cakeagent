@@ -25,20 +25,19 @@ import { secretTools, initSecretCapture, interceptSecret, cancelAllCaptures } fr
 import { initVoice, transcribeAudio, synthesizeSpeech, checkVoiceDeps, edgeTtsPath, EDGE_TTS_VERSION } from './voice.js';
 import { createTelegramChannel, acquireTelegramLock } from '../channels/telegram.js';
 import { log } from './logger.js';
-import { canonicalPath, ensureSharedDir, isPathInside, readFileNoFollow, sharedMode, untrustedBlock, writeNewFile } from './security.js';
+import { canonicalPath, isPathInside, readFileNoFollow, sharedMode, untrustedBlock, writeShared } from './security.js';
 import { agentUser } from './privsep.js';
 import { startWatchdog } from './watchdog.js';
 import { existsSync, writeFileSync, readFileSync, mkdirSync, chmodSync, lstatSync } from 'node:fs';
 import { execFile } from 'node:child_process';
 import { join, resolve } from 'node:path';
-import type { RunState, TelegramUpdate, CakeSettings, IncomingMessage, ScheduledTask, Config } from './types.js';
+import type { BotCommand, Button, RunState, TelegramUpdate, CakeSettings, IncomingMessage, ScheduledTask, Config } from './types.js';
 import { heldMs, endOwnerWaits, discardPending } from './types.js';
 import {
   DEFAULT_SETTINGS, VALID_MODELS, VALID_THINKING_LEVELS, INJECTION_PATTERNS,
   createRunState, redactSecrets,
 } from './types.js';
-import { parseCronExpression, computeNextCronRun } from './cron.js';
-import { advanceScheduledTask } from './scheduler.js';
+import { advanceScheduledTask, nextRunOf } from './scheduler.js';
 import { buildIndex } from './memory.js';
 import { initVault } from './vault.js';
 import { connectorTools } from './connectors/tools.js';
@@ -245,25 +244,28 @@ const telegram = createTelegramChannel(config.telegramBotToken, config.telegramC
   save: (o) => store.setKv('tg_offset', String(o)),
 });
 
-// The command menu in Telegram.
-telegram.setCommands([
-  { command: 'status', description: 'Show bot status' },
+const COMMANDS: BotCommand[] = [
+  { command: 'status', description: 'Bot status' },
   { command: 'usage', description: 'Usage and limits' },
-  { command: 'stop', description: 'Stop what I am doing right now' },
-  { command: 'pause', description: 'Pause background tasks' },
-  { command: 'resume', description: 'Resume background tasks' },
-  { command: 'backup', description: 'Backup status (or /backup now)' },
   { command: 'tasks', description: 'Your to-dos and open loops' },
   { command: 'activity', description: 'What I did today, what is coming up' },
   { command: 'memory', description: 'What I remember about you' },
   { command: 'rules', description: 'Your approval rules' },
-  { command: 'settings', description: 'Open settings menu' },
+  { command: 'stop', description: 'Stop what I am doing right now' },
+  { command: 'pause', description: 'Pause background tasks' },
+  { command: 'resume', description: 'Resume background tasks' },
+  { command: 'backup', description: 'Backup status; "/backup now" runs one, "/backup check" test-reads it' },
+  { command: 'settings', description: 'Settings menu' },
   { command: 'skills', description: 'Installed skills' },
-  { command: 'reset', description: 'Reset conversation session' },
-  { command: 'update', description: 'Pull latest code and restart' },
+  { command: 'reset', description: 'Start a new conversation (memory is kept)' },
+  { command: 'update', description: 'See what is new, then update' },
   { command: 'restart', description: 'Restart the bot' },
-  { command: 'help', description: 'Show available commands' },
-]).catch(err =>
+  { command: 'help', description: 'This list' },
+];
+const COMMANDS_HELP = `${COMMANDS.map(c => `/${c.command} — ${c.description}`).join('\n')}\n\nEverything else goes to the agent.`;
+
+// The command menu in Telegram.
+telegram.setCommands(COMMANDS).catch(err =>
   log.warn({ context: 'telegram', err: (err as Error).message }, 'Could not update command menu'));
 
 // Approval cards go to the owner's chat, whichever run or task asked.
@@ -290,38 +292,34 @@ initSecretCapture({
 
 // --- System tasks + missed task recovery ---
 
+// The scheduler starts these, not a person: each run gets only the tools its
+// prompt needs, so a malicious memory entry cannot turn the nightly
+// maintenance run into an unrestricted shell session.
 const SYSTEM_TASKS: Array<{
   key: string;
   settingsField: 'morningCheckinCron' | 'dreamCron' | 'eveningNoteCron';
   task: string;
+  tools: string[];
 }> = [
   {
     key: 'system:morning-checkin',
     settingsField: 'morningCheckinCron',
     task: 'Morning brief. Check watch_digest (sinceHours 14), today\'s calendar (calendar_list, if available), list_schedules and task_list. For each of today\'s meetings with other people, run one search_mail (the person or the meeting title), read_mail the latest match if it looks relevant, and add at most one line of prep: what is open or was last agreed. Send one short, friendly message with: today\'s appointments (with that prep line), tasks due today or overdue, things the owner is waiting on that have gone quiet (offer to send a polite nudge), mail that needs attention, and any deadlines. Skip empty sections. Be concise. Then, only if you have something genuinely useful for today or the weekend (from memory, calendar gaps, open tasks), call offer_ideas with 1–3 concrete ideas.',
+    tools: ['send_message', 'list_schedules', 'read_memory', 'search_memory', 'watch_digest', 'calendar_list', 'task_list', 'search_mail', 'read_mail', 'offer_ideas'],
   },
   {
     key: 'system:evening-note',
     settingsField: 'eveningNoteCron',
     task: 'Evening note. Be humble, warm and brief — a thoughtful friend, not a report. Open with a natural greeting such as "Good evening" and vary it from day to day. Look at watch_digest (sinceHours 12), tomorrow\'s calendar (calendar_list, if available), list_schedules, open tasks (task_list) and upcoming due dates (list_receipts). Mention only what is useful for tonight or tomorrow morning, at most one gentle suggestion. If there is nothing worth saying, send a short kind good-night line. Use send_message exactly once.',
+    tools: ['send_message', 'list_schedules', 'read_memory', 'search_memory', 'watch_digest', 'calendar_list', 'list_receipts', 'task_list'],
   },
   {
     key: 'system:dream',
     settingsField: 'dreamCron',
     task: 'Tidy memory. The [MEMORY] block lists the topics. For each topic that changed recently or looks messy: read_memory, then rewrite_memory with merged duplicates, corrected contradictions and outdated facts removed. Move misplaced facts to the right topic (e.g. sort "general" into topics). Keep "profile" short: name, how to address them, language, home city, key people. Only use send_message if you found something the owner should know.',
+    tools: ['update_memory', 'read_memory', 'search_memory', 'rewrite_memory', 'send_message'],
   },
 ];
-
-// System tasks are triggered by the scheduler, not by a person. Constrain them
-// to the tools their prompts actually need so a malicious memory entry cannot
-// turn the nightly maintenance run into an unrestricted shell session.
-const SYSTEM_TASK_ALLOWED_TOOLS: Record<string, string[]> = {
-  'system:morning-checkin': ['mcp__cakeagent__send_message', 'mcp__cakeagent__list_schedules', 'mcp__cakeagent__read_memory', 'mcp__cakeagent__search_memory',
-    'mcp__cakeagent__watch_digest', 'mcp__cakeagent__calendar_list', 'mcp__cakeagent__task_list', 'mcp__cakeagent__search_mail', 'mcp__cakeagent__read_mail', 'mcp__cakeagent__offer_ideas'],
-  'system:evening-note': ['mcp__cakeagent__send_message', 'mcp__cakeagent__list_schedules', 'mcp__cakeagent__read_memory', 'mcp__cakeagent__search_memory',
-    'mcp__cakeagent__watch_digest', 'mcp__cakeagent__calendar_list', 'mcp__cakeagent__list_receipts', 'mcp__cakeagent__task_list'],
-  'system:dream': ['mcp__cakeagent__update_memory', 'mcp__cakeagent__read_memory', 'mcp__cakeagent__search_memory', 'mcp__cakeagent__rewrite_memory', 'mcp__cakeagent__send_message'],
-};
 
 function ensureSystemTasks(chatId: string): void {
   const s = store.loadSettings();
@@ -330,11 +328,10 @@ function ensureSystemTasks(chatId: string): void {
     const cronExpr = s[def.settingsField];
     const existing = store.getScheduleBySystemKey(def.key);
 
-    const fields = cronExpr ? parseCronExpression(cronExpr) : null;
-    const next = fields ? computeNextCronRun(fields, new Date()) : null;
-    if (!next) {
+    const r = cronExpr ? nextRunOf('cron', cronExpr) : null;
+    if (!r || 'error' in r) {
       // Empty: switched off. Otherwise unusable: paused with the reason.
-      const problem = !cronExpr ? null : !fields ? 'invalid cron expression' : 'cron has no future occurrence';
+      const problem = r?.error;
       if (problem) log.warn({ context: 'system-tasks', key: def.key, cronExpr }, problem);
       if (existing && existing.status !== 'paused') {
         store.updateSchedule(existing.id, problem ? { status: 'paused', lastError: problem } : { status: 'paused' });
@@ -355,12 +352,12 @@ function ensureSystemTasks(chatId: string): void {
       // A new time or a task coming back from a pause starts from the next
       // occurrence, not from a stale time that would fire it at once.
       if (reactivated || updates.scheduleValue || !existing.nextRun || Number.isNaN(Date.parse(existing.nextRun))) {
-        updates.nextRun = next.toISOString();
+        updates.nextRun = r.next;
       }
       if (existing.lastError) updates.lastError = null;
       if (Object.keys(updates).length > 0) {
         store.updateSchedule(existing.id, updates);
-        log.info({ context: "system-tasks", key: def.key, cronExpr, nextRun: next.toISOString() }, "Updated/reactivated system task");
+        log.info({ context: "system-tasks", key: def.key, cronExpr, nextRun: r.next }, "Updated/reactivated system task");
       }
       continue;
     }
@@ -371,13 +368,13 @@ function ensureSystemTasks(chatId: string): void {
       scheduleType: 'cron',
       scheduleValue: cronExpr,
       contextMode: 'isolated',
-      nextRun: next.toISOString(),
+      nextRun: r.next,
       status: 'active',
       recurring: true,
       system: true,
       systemKey: def.key,
     });
-    log.info({ context: "system-tasks", key: def.key, cronExpr, nextRun: next.toISOString() }, "Created system task");
+    log.info({ context: "system-tasks", key: def.key, cronExpr, nextRun: r.next }, "Created system task");
   }
 }
 
@@ -387,7 +384,7 @@ const taskQueue: ScheduledTask[] = [];
 
 // Recover tasks missed while offline
 {
-  const missed = store.getMissedSchedules(new Date().toISOString());
+  const missed = store.getDueSchedules(new Date().toISOString());
   for (const task of missed) {
     if (task.recurring) {
       // Silently advance to the next future occurrence; an unusable
@@ -406,14 +403,6 @@ const taskQueue: ScheduledTask[] = [];
 
 const startTime = Date.now();
 log.info({ context: "startup", model: settings.model, mainChat: config.telegramChatId }, "CakeAgent started");
-
-const COMMANDS_HELP =
-  '/status — Bot status\n/usage — Usage and limits\n/tasks — Your to-dos and open loops\n/activity — What I did today · /memory — What I remember\n/rules — Your approval rules\n' +
-  '/stop — Stop what I am doing right now\n/pause — Pause background tasks · /resume — Resume them\n' +
-  '/backup — Backup status · /backup now — Run one now · /backup check — Test-read it\n' +
-  '/settings — Settings menu\n/skills — Installed skills\n' +
-  '/reset — Reset session\n/update — See what is new, then update\n/restart — Restart bot\n' +
-  '/help — This message\n\nEverything else goes to the agent.';
 
 const memoryEmpty = !readMemoryForPrompt().trim();
 const isFreshInstall = memoryEmpty
@@ -503,6 +492,21 @@ function runCmd(cmd: string, args: string[], opts?: { env?: NodeJS.ProcessEnv; t
   });
 }
 
+/** Work the poll loop must not wait for: /stop and buttons are read meanwhile. */
+function aside(work: Promise<unknown>, what: string): void {
+  work.catch(err => log.error({ context: 'main', err: redactSecrets((err as Error).message) }, `${what} failed`));
+}
+
+async function offerUpdate(chatId: string): Promise<void> {
+  try {
+    const n = await whatsNew((c, a, o) => runCmd(c, a, { timeout: o?.timeout }));
+    if (!n.total) await telegram.send(chatId, whatsNewText(n));
+    else await telegram.sendButtons(chatId, whatsNewText(n), [[{ text: '⬆️ Update now', data: 'upd:go' }, { text: 'Later', data: 'upd:no' }]]);
+  } catch (err) {
+    await telegram.send(chatId, `Could not check for updates: ${redactSecrets((err as Error).message).slice(0, 200)}`);
+  }
+}
+
 async function selfUpdate(chatId: string): Promise<void> {
   try {
     // The service runs with UMask=0077; code must stay readable by the agent
@@ -542,9 +546,7 @@ async function installVoiceDeps(chatId: string, toggleKey: 'voiceReceive' | 'voi
         return;
       }
       store.setKv(VOICE_TOGGLE_KEY, toggleKey);
-      await startJob('voice', chatId);
-      store.logAudit('server_job', 'voice');
-      watchPendingJob((c, t) => telegram.send(c, t));
+      await startJob('voice', chatId, (c, t) => telegram.send(c, t));
       await telegram.send(chatId, 'Installing speech recognition on the server (a few minutes). I will tell you when it is ready.');
       return;
     }
@@ -581,11 +583,15 @@ async function installVoiceDeps(chatId: string, toggleKey: 'voiceReceive' | 'voi
 // wrong one.
 const ruleId = (target: string) => createHash('sha256').update(target).digest('hex').slice(0, 10);
 
+async function sendView(chatId: string, v: { text: string; buttons: Button[][] }): Promise<void> {
+  if (v.buttons.length) await telegram.sendButtons(chatId, v.text, v.buttons);
+  else await telegram.send(chatId, v.text);
+}
+
 async function sendRules(chatId: string): Promise<void> {
   const rules = loadRules();
   const buttons = rules.map((r, i) => [{ text: `🗑 ${r.action} ${r.target}`.slice(0, 60), data: `rl:${i}:${ruleId(r.target)}` }]);
-  if (buttons.length) await telegram.sendButtons(chatId, rulesText(rules), buttons);
-  else await telegram.send(chatId, rulesText(rules));
+  await sendView(chatId, { text: rulesText(rules), buttons });
 }
 
 function handleRuleButton(data: string): string {
@@ -621,9 +627,7 @@ async function handleChatCommand(cmd: string, chatId: string): Promise<boolean> 
       return true;
     }
     case 'memory': {
-      const v = memoryView(config.dataDir);
-      if (v.buttons.length) await telegram.sendButtons(chatId, v.text, v.buttons);
-      else await telegram.send(chatId, v.text);
+      await sendView(chatId, memoryView(config.dataDir));
       return true;
     }
     case 'activity': {
@@ -631,9 +635,7 @@ async function handleChatCommand(cmd: string, chatId: string): Promise<boolean> 
       return true;
     }
     case 'tasks': {
-      const v = tasksView();
-      if (v.buttons.length) await telegram.sendButtons(chatId, v.text, v.buttons);
-      else await telegram.send(chatId, v.text);
+      await sendView(chatId, tasksView());
       return true;
     }
     case 'stop': {
@@ -656,16 +658,13 @@ async function handleChatCommand(cmd: string, chatId: string): Promise<boolean> 
       if (/\bnow\b/i.test(cmd) && backupConfigured()) {
         if (backupRunning()) { await telegram.send(chatId, 'A backup is already running.'); return true; }
         await telegram.send(chatId, 'Backing up…');
-        // Not awaited: a backup can take minutes and must not hold the poll loop.
-        runBackup(process.cwd(), config.dataDir)
-          .then(r => telegram.send(chatId, r.ok ? `Backup done (snapshot ${r.snapshot ?? '?'}, ${r.seconds}s).` : `Backup failed: ${r.error}`))
-          .catch(err => log.error({ context: 'backup', err: (err as Error).message }, 'Backup crashed'));
+        aside(runBackup(process.cwd(), config.dataDir)
+          .then(r => telegram.send(chatId, r.ok ? `Backup done (snapshot ${r.snapshot ?? '?'}, ${r.seconds}s).` : `Backup failed: ${r.error}`)), 'Backup');
       } else if (/\bcheck\b/i.test(cmd) && backupConfigured()) {
         if (backupRunning()) { await telegram.send(chatId, 'A backup is already running.'); return true; }
         await telegram.send(chatId, 'Test-reading the backup…');
-        runBackupCheck(process.cwd(), config.dataDir)
-          .then(r => telegram.send(chatId, r.ok ? `Backup check passed (part ${r.subset} of the data read back, ${r.seconds}s).` : `Backup check FAILED: ${r.error}`))
-          .catch(err => log.error({ context: 'backup', err: (err as Error).message }, 'Backup check crashed'));
+        aside(runBackupCheck(process.cwd(), config.dataDir)
+          .then(r => telegram.send(chatId, r.ok ? `Backup check passed (part ${r.subset} of the data read back, ${r.seconds}s).` : `Backup check FAILED: ${r.error}`)), 'Backup check');
       } else {
         await telegram.send(chatId, backupReport());
       }
@@ -684,22 +683,16 @@ async function handleChatCommand(cmd: string, chatId: string): Promise<boolean> 
     case 'update': {
       // First what's new, then the owner's OK (button). "/update now" skips the preview.
       if (!/\bnow\b/i.test(cmd)) {
-        try {
-          const n = await whatsNew((c, a, o) => runCmd(c, a, { timeout: o?.timeout }));
-          if (!n.total) { await telegram.send(chatId, whatsNewText(n)); return true; }
-          await telegram.sendButtons(chatId, whatsNewText(n), [[{ text: '⬆️ Update now', data: 'upd:go' }, { text: 'Later', data: 'upd:no' }]]);
-        } catch (err) {
-          await telegram.send(chatId, `Could not check for updates: ${redactSecrets((err as Error).message).slice(0, 200)}`);
-        }
+        // Not awaited: asking the server for news can take a while.
+        aside(offerUpdate(chatId), 'Update preview');
         return true;
       }
       // Full update as a root job (code, installer, packages, health check,
       // rollback) where the server has the job unit; else code only.
       if (jobsAvailable()) {
         try {
-          const r = await startJob('update', chatId);
+          const r = await startJob('update', chatId, (c, t) => telegram.send(c, t));
           await telegram.send(chatId, r === 'already running' ? 'An update is already running.' : 'Updating… I will restart and report back here.');
-          watchPendingJob((c, t) => telegram.send(c, t));
         } catch (err) {
           await telegram.send(chatId, `Could not start the update: ${(err as Error).message.slice(0, 200)}`);
         }
@@ -947,9 +940,37 @@ async function flushRunState(state: RunState, chatId: string): Promise<void> {
   }
 }
 
+/**
+ * A small job of our own on the model: without the chat's instructions, with
+ * only these tools, and ended by /stop. What it queued (messages, schedules)
+ * is dropped.
+ */
+async function internalRun(label: string, tools: string[], prompt: string, settings: CakeSettings, readOnlyPath?: string): Promise<string> {
+  const run = makeRunContext(config.telegramChatId, tools);
+  run.state.label = label;
+  run.state.readOnlyPath = readOnlyPath;
+  const ctrl = beginRun('background', label);
+  try {
+    const { result } = await runAgent({ prompt }, {
+      picoServer: run.picoServer, hooks: run.hooks, settings, workspaceDir, allowedTools: tools, internal: true,
+      signal: ctrl.signal, ...usageDeps('background', label),
+    });
+    return result;
+  } finally {
+    activeRuns.delete(ctrl);
+  }
+}
+
 // --- Auto memory extraction (inspired by Claude Code's extract-memories service) ---
 
-async function extractMemory(chatId: string, currentSettings: CakeSettings): Promise<void> {
+// One at a time and never awaited by a chat run: the owner's next message must
+// not wait for it.
+let extracting: Promise<void> = Promise.resolve();
+function queueMemoryExtraction(): void {
+  extracting = extracting.then(() => extractMemory(config.telegramChatId));
+}
+
+async function extractMemory(chatId: string): Promise<void> {
   try {
     const memory = readMemoryForPrompt();
     // Other people's words (call and recording transcripts) are not facts
@@ -964,7 +985,6 @@ async function extractMemory(chatId: string, currentSettings: CakeSettings): Pro
     // settings, or schedule work. The hook enforces this independently of the
     // SDK's allowedTools handling.
     const memoryTools = ['mcp__cakeagent__update_memory', 'mcp__cakeagent__read_memory'];
-    const run = makeRunContext(chatId, memoryTools);
     const prompt = `You are a memory extraction agent. Review recent messages and extract new information.
 
 [CURRENT MEMORY]
@@ -981,23 +1001,10 @@ Instructions:
 3. Extract only truly new information — skip anything already captured.
 4. If nothing new, respond "Memory up to date." and do NOT call update_memory.`;
 
-    await runAgent(
-      { prompt },
-      {
-        picoServer: run.picoServer, hooks: run.hooks, settings: currentSettings, workspaceDir,
-        allowedTools: memoryTools, internal: true,
-        ...usageDeps('background', 'memory'),
-      },
-    );
-
-    // Discard extraction side effects — extraction is silent and must never
-    // send messages or create schedules.
-    discardPending(run.state);
-    run.state.pendingMemoryExtraction = undefined;
-
+    await internalRun('memory', memoryTools, prompt, store.loadSettings());
     store.logAudit('memory_extraction', 'done');
   } catch (err) {
-    log.error({ context: 'extraction', err: (err as Error).message }, 'Memory extraction failed');
+    if (!(err instanceof StoppedError)) log.error({ context: 'extraction', err: (err as Error).message }, 'Memory extraction failed');
   }
 }
 
@@ -1110,27 +1117,14 @@ async function processChat(): Promise<void> {
     // stranded until an unrelated message arrives.
     if (recent.length >= 50) moreMessagesQueued = true;
 
-    // PreCompact signalled that the SDK discarded messages — extract facts from
-    // what's left in the DB before the memory-extraction interval next fires,
-    // so nothing useful is silently lost across a compaction boundary.
-    if (run.state.pendingMemoryExtraction && currentSettings.memoryExtractionEnabled) {
-      log.info({ context: 'extraction' }, 'Running PreCompact-triggered extraction');
-      await extractMemory(chatId, currentSettings);
-    }
-
-    // Auto memory extraction — every N turns, extract new facts from conversation
+    // Extract new facts every N turns (unless this turn already wrote memory),
+    // and after a compaction: from what is left in the DB, before it is lost.
     if (currentSettings.memoryExtractionEnabled) {
       const turnCount = Number(store.getKv('extraction:turns:main') ?? '0') + 1;
       store.setKv('extraction:turns:main', String(turnCount));
-
-      if (turnCount % currentSettings.memoryExtractionInterval === 0) {
-        // Skip if agent already wrote to memory this turn (mutual exclusion)
-        const memoryWrittenThisTurn = store.hasRecentAuditEvent('memory_rewritten', 30_000) ||
-          store.hasRecentAuditEvent('memory_updated', 30_000);
-        if (!memoryWrittenThisTurn) {
-          log.info({ context: 'extraction', turnCount }, 'Running auto memory extraction');
-          await extractMemory(chatId, currentSettings);
-        }
+      if (run.state.pendingMemoryExtraction || (turnCount % currentSettings.memoryExtractionInterval === 0 &&
+          !store.hasRecentAuditEvent('memory_rewritten', 30_000) && !store.hasRecentAuditEvent('memory_updated', 30_000))) {
+        queueMemoryExtraction();
       }
     }
   } catch (err) {
@@ -1187,7 +1181,7 @@ async function executeScheduledTask(task: ScheduledTask): Promise<void> {
     // A price check needs only the page and the recorder. (The marker can only
     // narrow a run's tools, so a user task that starts with it gains nothing.)
     const constrainedTools = task.system
-      ? SYSTEM_TASK_ALLOWED_TOOLS[task.systemKey ?? ''] ?? SYSTEM_TASK_ALLOWED_TOOLS['system:dream']
+      ? (SYSTEM_TASKS.find(d => d.key === task.systemKey)?.tools ?? ['send_message']).map(t => `mcp__cakeagent__${t}`)
       : task.task.startsWith(PRICE_MARK) ? PRICE_WATCH_TOOLS : undefined;
     run = makeRunContext(task.chatId, constrainedTools);
     run.state.label = label;
@@ -1226,7 +1220,7 @@ async function executeScheduledTask(task: ScheduledTask): Promise<void> {
     // The chat session was compacted during this run (PreCompact): save the
     // facts from the recent chat before they are gone, as a chat run does.
     if (task.contextMode === 'chat' && run.state.pendingMemoryExtraction && currentSettings.memoryExtractionEnabled) {
-      await extractMemory(task.chatId, currentSettings);
+      queueMemoryExtraction();
     }
   } catch (err) {
     // Discard side effects from a failed run rather than leaking them later.
@@ -1318,67 +1312,44 @@ function maybeBackupCheck(): void {
 // Mail triage is a tool-less run on the fast model: the email text can only
 // influence a label, never an action.
 async function triageMail(items: MailCandidate[], s: CakeSettings) {
-  const run = makeRunContext(config.telegramChatId, []);
-  run.state.label = 'mail triage';
-  const ctrl = beginRun('background', 'mail triage');
   try {
     let profile = '';
     try { profile = buildIndex(config.dataDir).split('## Topics')[0]!.slice(0, 1200); } catch { /* none */ }
-    const { result } = await runAgent(
-      { prompt: triagePrompt(items, profile) },
-      {
-        picoServer: run.picoServer, hooks: run.hooks, workspaceDir, allowedTools: [], internal: true,
-        settings: { ...s, model: FAST_MODEL, thinkingLevel: 'off', agentTimeoutMs: 120_000 },
-        signal: ctrl.signal, ...usageDeps('background', 'mail triage'),
-      },
-    );
+    const result = await internalRun('mail triage', [], triagePrompt(items, profile),
+      { ...s, model: FAST_MODEL, thinkingLevel: 'off', agentTimeoutMs: 120_000 });
     return parseTriage(result, items.map(i => i.uid));
   } catch (err) {
     log.warn({ context: 'watch-mail', err: (err as Error).message }, 'Triage run failed');
     return [];
-  } finally {
-    activeRuns.delete(ctrl);
   }
 }
 
 // --- Document scanning (receipts, invoices, letters) ---
 // A constrained run: fast model first, strong model only when fields are
 // missing. Read is the only tool, and only for the one file.
-async function extractDocument(tier: ModelTier, prompt: string, readPath: string | null): Promise<string> {
-  const tools = readPath ? ['Read'] : [];
-  const run = makeRunContext(config.telegramChatId, tools);
-  run.state.label = 'document scan';
-  if (readPath) run.state.readOnlyPath = readPath;
-  const ctrl = beginRun('background', 'document scan');
-  try {
-    const s = store.loadSettings();
-    const { result } = await runAgent(
-      { prompt },
-      {
-        picoServer: run.picoServer, hooks: run.hooks, workspaceDir, allowedTools: tools, internal: true,
-        settings: { ...s, model: tier === 'fast' ? FAST_MODEL : DEFAULT_MODEL, thinkingLevel: 'off', agentTimeoutMs: 180_000 },
-        signal: ctrl.signal, ...usageDeps('background', 'document scan'),
-      },
-    );
-    return result;
-  } finally {
-    activeRuns.delete(ctrl);
-  }
+function extractDocument(tier: ModelTier, prompt: string, readPath: string | null): Promise<string> {
+  return internalRun('document scan', readPath ? ['Read'] : [], prompt,
+    { ...store.loadSettings(), model: tier === 'fast' ? FAST_MODEL : DEFAULT_MODEL, thinkingLevel: 'off', agentTimeoutMs: 180_000 }, readPath ?? undefined);
 }
 
+const downloadsDir = join(config.dataDir, 'downloads');
 const scanDeps = { extract: extractDocument, pdfText: pdfTextLayer, dataDir: config.dataDir };
 
 // Invoices that arrive by mail: asked once ("always / just this one / no"),
 // then filed silently in the background.
+// One after the other: each scan is a Claude Code process of its own.
+let filing: Promise<void> = Promise.resolve();
+function queueInvoice(m: MailCandidate): void {
+  filing = filing.then(() => fileInvoiceFromMail(m))
+    .catch(err => log.warn({ context: 'receipts', err: (err as Error).message }, 'Filing mail invoice failed'));
+}
+
 async function fileInvoiceFromMail(m: MailCandidate): Promise<void> {
-  const dir = join(config.dataDir, 'downloads');
-  ensureSharedDir(dir);
   for (const part of m.docParts ?? []) {
     const att = await downloadAttachment(m.uid, part.part);
     if (!att) continue;
     const ext = part.type === 'application/pdf' ? '.pdf' : part.type === 'image/png' ? '.png' : '.jpg';
-    const path = join(dir, `mail-${m.uid}-${part.part.replace(/[^0-9.]/g, '')}${ext}`);
-    writeNewFile(path, att.data, sharedMode('file'));
+    const path = writeShared(downloadsDir, `mail-${m.uid}-${part.part.replace(/[^0-9.]/g, '')}${ext}`, att.data);
     const r = await scanDocument(scanDeps, path);
     const from = displayName(m.from);
     if (r.status === 'filed' && !r.carded) await telegram.send(config.telegramChatId, `${confirmationLine(r.receipt!)}\n_Filed from mail (${from})._`, { silent: true });
@@ -1391,7 +1362,7 @@ function onInvoiceMail(m: MailCandidate, itemId: number): void {
   const mode = store.loadSettings().autoFileInvoices;
   if (mode === 'off' || getPause()) return;
   if (mode === 'on') {
-    fileInvoiceFromMail(m).catch(err => log.warn({ context: 'receipts', err: (err as Error).message }, 'Filing mail invoice failed'));
+    queueInvoice(m);
     return;
   }
   store.setKv(`inv:${itemId}`, JSON.stringify({ uid: m.uid, from: m.from, subject: m.subject, docParts: m.docParts }));
@@ -1412,8 +1383,7 @@ async function handleInvoiceChoice(data: string): Promise<string> {
   if (m[2] === 'a') store.saveSettings({ ...store.loadSettings(), autoFileInvoices: 'on' });
   if (raw) {
     store.setKv(`inv:${m[1]}`, '');
-    fileInvoiceFromMail(JSON.parse(raw) as MailCandidate)
-      .catch(err => log.warn({ context: 'receipts', err: (err as Error).message }, 'Filing mail invoice failed'));
+    queueInvoice(JSON.parse(raw) as MailCandidate);
   }
   return m[2] === 'a' ? 'Filing this one, and future invoices automatically.' : 'Filing this one.';
 }
@@ -1554,8 +1524,7 @@ async function handleUpdate(update: TelegramUpdate) {
       return;
     }
     if (cq.data.startsWith('fb:')) {
-      const answer = await handleFeedback(cq.data);
-      await telegram.answerCallback(cq.id, answer);
+      aside(handleFeedback(cq.data).then(answer => telegram.answerCallback(cq.id, answer)), 'Mail button');
       return;
     }
     if (cq.data.startsWith('rc:')) {
@@ -1584,9 +1553,10 @@ async function handleUpdate(update: TelegramUpdate) {
       return;
     }
     if (cq.data.startsWith('dr:') || cq.data.startsWith('iv:')) {
-      const r = await handleCardButton(cq.data, cq.messageId);
-      await telegram.answerCallback(cq.id, r.toast);
-      await telegram.editMessage(cq.chatId, cq.messageId, r.text, r.buttons);
+      aside(handleCardButton(cq.data, cq.messageId).then(async r => {
+        await telegram.answerCallback(cq.id, r.toast);
+        await telegram.editMessage(cq.chatId, cq.messageId, r.text, r.buttons);
+      }), 'Card button');
       return;
     }
     if (cq.data.startsWith('id:')) {
@@ -1597,14 +1567,14 @@ async function handleUpdate(update: TelegramUpdate) {
     if (cq.data.startsWith('mm:')) {
       const v = handleMemoryButton(config.dataDir, cq.data);
       await telegram.answerCallback(cq.id);
-      await telegram.editMessage(cq.chatId, cq.messageId, v.text, v.buttons.length ? v.buttons : undefined);
+      await telegram.editMessage(cq.chatId, cq.messageId, v.text, v.buttons);
       return;
     }
     if (cq.data.startsWith('tk:')) {
       const answer = handleTaskButton(cq.data);
       await telegram.answerCallback(cq.id, answer);
       const v = tasksView();
-      await telegram.editMessage(cq.chatId, cq.messageId, v.text, v.buttons.length ? v.buttons : undefined);
+      await telegram.editMessage(cq.chatId, cq.messageId, v.text, v.buttons);
       return;
     }
     if (cq.data.startsWith('rl:')) {
@@ -1666,7 +1636,7 @@ async function receive(msg: IncomingMessage): Promise<void> {
     if (!store.checkRateLimit(msg.senderId, currentSettings.rateLimitMax, currentSettings.rateLimitWindow)) return;
     const min = msg.audioSeconds ? Math.round(msg.audioSeconds / 60) : null;
     msg.text = `[Recording${min ? `, ${min} min` : ''} — transcribing in the background]`;
-    store.saveMessage(msg, msg.text);
+    store.saveMessage(msg);
     await telegram.send(msg.chatId, `🎙 Got it${min ? ` (${min} min)` : ''}. I'm transcribing it — that can take a few minutes. Then you get a summary, the action items and follow-up drafts.`);
     queueLongTranscription(msg);
     return;
@@ -1700,10 +1670,7 @@ async function receive(msg: IncomingMessage): Promise<void> {
       const rawExt = msg.photoFileId ? 'jpg' : (msg.documentName?.split('.').pop() ?? 'bin');
       const ext = rawExt.replace(/[^a-z0-9]/gi, '').slice(0, 8) || 'bin';
       const filename = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}.${ext}`;
-      const downloadDir = join(config.dataDir, 'downloads');
-      ensureSharedDir(downloadDir);
-      const filePath = join(downloadDir, filename);
-      writeNewFile(filePath, await telegram.downloadFile(fileId), sharedMode('file'));
+      const filePath = writeShared(downloadsDir, filename, await telegram.downloadFile(fileId));
       const label = msg.photoFileId ? 'Photo' : `Document: ${msg.documentName ?? 'file'}`;
       msg.text = `${msg.text ?? ''}\n[${label} saved to ${filePath} — use Read tool to view it]`.trim();
     } catch (err) {
@@ -1727,7 +1694,7 @@ async function receive(msg: IncomingMessage): Promise<void> {
 
   // Stored only now, with its transcript, download path and reply context: a
   // run started meanwhile must not answer (and move past) a bare placeholder.
-  store.saveMessage(msg, msg.text);
+  store.saveMessage(msg);
 
   // Debounce: batch rapid-fire messages before triggering agent
   scheduleAgentRun();
@@ -1786,11 +1753,8 @@ function queueLongTranscription(msg: IncomingMessage): void {
       await telegram.send(msg.chatId, `🎙 I could not transcribe the recording. ${problem}`);
       return;
     }
-    const dir = join(config.dataDir, 'downloads');
-    ensureSharedDir(dir);
     const stamp = new Date(msg.timestamp).toISOString().slice(0, 16).replace(/[-:T]/g, '').replace(/^(\d{8})(\d{4})$/, '$1-$2');
-    const path = join(dir, `recording-${stamp}.txt`);
-    writeNewFile(path, text + '\n', sharedMode('file'));
+    const path = writeShared(downloadsDir, `recording-${stamp}.txt`, text + '\n');
     const MAX = 40_000;
     const body = text.length > MAX ? `${text.slice(0, MAX)}\n…(cut — Read ${path} for the rest)` : text;
     const min = msg.audioSeconds ? `, ${Math.round(msg.audioSeconds / 60)} min` : '';

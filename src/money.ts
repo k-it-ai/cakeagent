@@ -21,7 +21,7 @@ import { toolText as text } from './types.js';
 
 // --- Subscription audit ------------------------------------------------------------
 
-export interface Recurring {
+interface Recurring {
   vendor: string;
   cadence: 'weekly' | 'monthly' | 'quarterly' | 'yearly';
   amount: number;
@@ -105,30 +105,19 @@ export const PRICE_MARK = '[PRICE WATCH]';
 export const PRICE_WATCH_TOOLS = ['mcp__cakeagent__web_fetch', 'mcp__cakeagent__browse', 'mcp__cakeagent__price_watch'];
 const MAX_WATCHES = 15;
 
-export interface PriceWatch {
+interface PriceWatch {
   id: number; item: string; url: string; target: number | null; currency: string | null;
   lastPrice: number | null; lowest: number | null; notifiedPrice: number | null; scheduleId: number | null; createdAt: number;
 }
 
-const ready = new WeakSet<object>();
-function db() {
-  const d = getDb();
-  if (!ready.has(d)) {
-    d.exec(`CREATE TABLE IF NOT EXISTS price_watches (
-      id INTEGER PRIMARY KEY AUTOINCREMENT, item TEXT NOT NULL, url TEXT NOT NULL, target REAL, currency TEXT,
-      last_price REAL, lowest REAL, notified_price REAL, schedule_id INTEGER, created_at INTEGER NOT NULL)`);
-    ready.add(d);
-  }
-  return d;
-}
 const ROW = `id, item, url, target, currency, last_price AS lastPrice, lowest, notified_price AS notifiedPrice,
   schedule_id AS scheduleId, created_at AS createdAt`;
 
 export function getWatch(id: number): PriceWatch | null {
-  return (db().prepare(`SELECT ${ROW} FROM price_watches WHERE id = ?`).get(id) as PriceWatch | undefined) ?? null;
+  return (getDb().prepare(`SELECT ${ROW} FROM price_watches WHERE id = ?`).get(id) as PriceWatch | undefined) ?? null;
 }
 export function listWatches(): PriceWatch[] {
-  return db().prepare(`SELECT ${ROW} FROM price_watches ORDER BY id`).all() as PriceWatch[];
+  return getDb().prepare(`SELECT ${ROW} FROM price_watches ORDER BY id`).all() as PriceWatch[];
 }
 
 function watchPrompt(w: PriceWatch): string {
@@ -146,7 +135,7 @@ export function addWatch(w: { item: string; url: string; target?: number; curren
   if (!safe.ok) return `That page cannot be watched: ${safe.reason}.`;
   if (!/^https?:\/\//i.test(w.url) || w.url.length > 500) return 'Give the full product page address (https://…).';
   if (listWatches().length >= MAX_WATCHES) return `There are already ${MAX_WATCHES} price watches. Remove one first.`;
-  const info = db().prepare('INSERT INTO price_watches (item, url, target, currency, created_at) VALUES (?, ?, ?, ?, ?)')
+  const info = getDb().prepare('INSERT INTO price_watches (item, url, target, currency, created_at) VALUES (?, ?, ?, ?, ?)')
     .run(item, w.url, w.target ?? null, w.currency?.toUpperCase().slice(0, 3) ?? null, now.getTime());
   const id = Number(info.lastInsertRowid);
   // Once a day at a random minute between 10 and 11, so many watches do not hit at once.
@@ -156,7 +145,7 @@ export function addWatch(w: { item: string; url: string; target?: number; curren
     chatId, task: watchPrompt(getWatch(id)!), scheduleType: 'cron', scheduleValue: cron,
     contextMode: 'isolated', nextRun: next.toISOString(), status: 'active', recurring: true, system: false, systemKey: null,
   });
-  db().prepare('UPDATE price_watches SET schedule_id = ? WHERE id = ?').run(scheduleId, id);
+  getDb().prepare('UPDATE price_watches SET schedule_id = ? WHERE id = ?').run(scheduleId, id);
   logAudit('price_watch_added', `#${id} ${w.url.slice(0, 200)}`);
   return getWatch(id)!;
 }
@@ -165,7 +154,7 @@ export function removeWatch(id: number): boolean {
   const w = getWatch(id);
   if (!w) return false;
   if (w.scheduleId) deleteSchedule(w.scheduleId);
-  db().prepare('DELETE FROM price_watches WHERE id = ?').run(id);
+  getDb().prepare('DELETE FROM price_watches WHERE id = ?').run(id);
   logAudit('price_watch_removed', `#${id}`);
   return true;
 }
@@ -192,7 +181,7 @@ export function recordPrice(id: number, price: number): string {
   } else if (price <= (notified ?? prev) * 0.95) {
     say = `down from ${(notified ?? prev).toFixed(2)}${cur}`; notified = price;
   }
-  db().prepare('UPDATE price_watches SET last_price = ?, lowest = ?, notified_price = ? WHERE id = ?').run(price, lowest, notified, id);
+  getDb().prepare('UPDATE price_watches SET last_price = ?, lowest = ?, notified_price = ? WHERE id = ?').run(price, lowest, notified, id);
   if (!say) return 'No news. Reply exactly [QUIET].';
   return `Tell the owner in one line: 💸 ${w.item} is now ${price.toFixed(2)}${cur} (${say}). ${w.url} — lowest seen ${lowest.toFixed(2)}${cur}.`;
 }

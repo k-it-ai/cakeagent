@@ -37,7 +37,7 @@ function rsvg(svgPath: string, pngPath: string): Promise<void> {
   });
 }
 
-export interface PersonaDeps {
+interface PersonaDeps {
   setName(name: string): Promise<void>;
   setPhoto(pngPath: string): Promise<void>;
   sendPhoto(pngPath: string, caption?: string): Promise<void>;
