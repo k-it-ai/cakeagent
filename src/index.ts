@@ -1427,7 +1427,7 @@ const abortController = new AbortController();
 /** Stop polling and exit; systemd starts the new code (Restart=always). */
 function restartSoon(): void {
   abortController.abort();
-  setTimeout(() => { inboxDone(20_000).then(() => process.exit(0)); }, 200);
+  setTimeout(() => { workDone(20_000).then(() => process.exit(0)); }, 200);
 }
 
 // A finished call comes back as a message in the main chat, so the agent can
@@ -1504,7 +1504,16 @@ function takeIn(msg: IncomingMessage): void {
       store.setKv(INBOX_KEY, JSON.stringify(waiting));
     });
 }
-const inboxDone = (ms: number) => Promise.race([inbox, new Promise<void>(r => setTimeout(r, ms))]);
+// Mail buttons, one after the other and apart from the poll loop: sending or
+// moving a mail takes seconds.
+let buttonWork: Promise<void> = Promise.resolve();
+function queueButton(work: () => Promise<void>): void {
+  buttonWork = buttonWork.then(work)
+    .catch(err => log.error({ context: 'main', err: redactSecrets((err as Error).message) }, 'Mail button failed'));
+}
+
+/** Before an exit: messages being taken in are stored, a mail being sent is sent. */
+const workDone = (ms: number) => Promise.race([Promise.all([inbox, buttonWork]), new Promise(r => setTimeout(r, ms))]);
 
 async function handleUpdate(update: TelegramUpdate) {
   if (update.type === 'callback_query' && update.callbackQuery) {
@@ -1524,7 +1533,7 @@ async function handleUpdate(update: TelegramUpdate) {
       return;
     }
     if (cq.data.startsWith('fb:')) {
-      aside(handleFeedback(cq.data).then(answer => telegram.answerCallback(cq.id, answer)), 'Mail button');
+      queueButton(async () => telegram.answerCallback(cq.id, await handleFeedback(cq.data)));
       return;
     }
     if (cq.data.startsWith('rc:')) {
@@ -1553,10 +1562,11 @@ async function handleUpdate(update: TelegramUpdate) {
       return;
     }
     if (cq.data.startsWith('dr:') || cq.data.startsWith('iv:')) {
-      aside(handleCardButton(cq.data, cq.messageId).then(async r => {
+      queueButton(async () => {
+        const r = await handleCardButton(cq.data, cq.messageId);
         await telegram.answerCallback(cq.id, r.toast);
         await telegram.editMessage(cq.chatId, cq.messageId, r.text, r.buttons);
-      }), 'Card button');
+      });
       return;
     }
     if (cq.data.startsWith('id:')) {
@@ -1775,7 +1785,7 @@ async function shutdown() {
   await stopBrowser().catch(() => {});
   await closeRelays().catch(() => {});
   abortController.abort();
-  await Promise.all([inboxDone(15_000), new Promise(r => setTimeout(r, 5000))]);
+  await Promise.all([workDone(15_000), new Promise(r => setTimeout(r, 5000))]);
   store.closeDb();
   try { releaseLock(); } catch { /* ignore */ }
   process.exit(0);

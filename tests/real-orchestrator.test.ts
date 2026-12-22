@@ -6,6 +6,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import Database from 'better-sqlite3';
 import { createServer, type Server } from 'node:http';
+import { createServer as createTcpServer } from 'node:net';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, chmodSync, existsSync, cpSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -237,6 +238,15 @@ test('orchestrator: boots, answers the owner, ignores strangers, shuts down clea
   after.close();
 });
 
+/** The folder of a bot that has run before (a fresh one starts the agent's intro run). */
+function existingInstall(dir: string, env: string): void {
+  mkdirSync(join(dir, 'workspace'), { recursive: true });
+  mkdirSync(join(dir, 'data/memory'), { recursive: true, mode: 0o700 });
+  writeFileSync(join(dir, 'data/memory/profile.md'), '> Owner basics\n- Name: Alex (2026-12-01)\n', { mode: 0o600 });
+  cpSync(join(REPO, 'workspace/CLAUDE.md'), join(dir, 'workspace/CLAUDE.md'));
+  writeFileSync(join(dir, '.env'), `TELEGRAM_BOT_TOKEN=123456:${randomBytes(16).toString('hex')}\nTELEGRAM_CHAT_ID=${OWNER}\nDATA_DIR=./data\n${env}`, { mode: 0o600 });
+}
+
 test('orchestrator: the memory update after an answer holds up nothing, and /stop ends it', { timeout: 90_000 }, async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'cake-e2e-'));
   const tg = fakeTelegram();
@@ -246,12 +256,7 @@ test('orchestrator: the memory update after an answer holds up nothing, and /sto
   const model = await fakeProvider([], extraction);
   t.after(() => { for (const s of [tg.server, model.server]) { s.closeAllConnections(); s.close(); } rmSync(dir, { recursive: true, force: true }); });
 
-  mkdirSync(join(dir, 'workspace'), { recursive: true });
-  mkdirSync(join(dir, 'data/memory'), { recursive: true, mode: 0o700 });
-  writeFileSync(join(dir, 'data/memory/profile.md'), '> Owner basics\n- Name: Alex (2026-12-01)\n', { mode: 0o600 });
-  cpSync(join(REPO, 'workspace/CLAUDE.md'), join(dir, 'workspace/CLAUDE.md'));
-  writeFileSync(join(dir, '.env'), `TELEGRAM_BOT_TOKEN=123456:${randomBytes(16).toString('hex')}\nTELEGRAM_CHAT_ID=${OWNER}\nDATA_DIR=./data\n` +
-    `ANTHROPIC_API_KEY=k\nANTHROPIC_BASE_URL=http://127.0.0.1:${model.port}\n`, { mode: 0o600 });
+  existingInstall(dir, `ANTHROPIC_API_KEY=k\nANTHROPIC_BASE_URL=http://127.0.0.1:${model.port}\n`);
   const store = await import('../src/store.js');
   store.initDb(join(dir, 'data'));
   store.saveSettings({ ...store.loadSettings(), memoryExtractionInterval: 1 });
@@ -278,4 +283,34 @@ test('orchestrator: the memory update after an answer holds up nothing, and /sto
   app.child.kill('SIGTERM');
   assert.equal(await new Promise<number | null>(r => app.child.on('exit', r)), 0, app.output().slice(-2000));
   assert.doesNotMatch(app.output(), /Memory extraction failed/);
+});
+
+test('orchestrator: /restart waits for a mail that is being sent', { timeout: 60_000 }, async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'cake-e2e-'));
+  const tg = fakeTelegram();
+  await new Promise<void>(r => tg.server.listen(0, '127.0.0.1', r));
+  // A mail server that takes 3 s and then hangs up: the send fails.
+  let connected = false;
+  const smtp = createTcpServer(c => { connected = true; c.on('error', () => {}); setTimeout(() => c.destroy(), 3000); });
+  await new Promise<void>(r => smtp.listen(0, '127.0.0.1', r));
+  t.after(() => { tg.server.closeAllConnections(); tg.server.close(); smtp.close(); rmSync(dir, { recursive: true, force: true }); });
+  existingInstall(dir, 'MAIL_ADDRESS=owner@example.test\nMAIL_PASSWORD=x\nMAIL_IMAP_HOST=127.0.0.1\nMAIL_IMAP_PORT=1\nMAIL_SMTP_HOST=127.0.0.1\n' +
+    `MAIL_SMTP_PORT=${(smtp.address() as { port: number }).port}\n`);
+  const store = await import('../src/store.js');
+  store.initDb(join(dir, 'data'));
+  const mail = { to: ['anna@friends.test'], subject: 'Hi', body: 'Hello' };
+  store.getDb().prepare('INSERT INTO cards (id, payload, message_id, created_at) VALUES (1, ?, 555, ?)').run(JSON.stringify({ kind: 'mail', mail }), Date.now());
+  store.closeDb();
+
+  const app = boot(dir, (tg.server.address() as { port: number }).port);
+  t.after(() => { if (app.child.exitCode === null) app.child.kill('SIGKILL'); });
+  await waitFor('boot', () => tg.calls.some(c => c.method === 'setMyCommands'), 30_000);
+  tg.button('dr:1:s', 555);
+  await waitFor('mail server connection', () => connected).catch(e => { throw new Error(`${e.message}\n${app.output().slice(-3000)}`); });
+  tg.message(OWNER, '/restart');
+  assert.equal(await new Promise<number | null>(r => app.child.on('exit', r)), 0);
+  const db = new Database(join(dir, 'data/store.db'), { readonly: true });
+  assert.equal((db.prepare('SELECT status FROM cards WHERE id = 1').get() as { status: string }).status, 'open', 'not stuck in "sending"');
+  db.close();
+  assert.ok(tg.calls.some(c => c.method === 'editMessageText' && /Not sent/.test(c.body.text)));
 });
