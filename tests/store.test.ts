@@ -5,7 +5,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import * as store from '../src/store.js';
 import type { IncomingMessage } from '../src/types.js';
-import { DEFAULT_SETTINGS } from '../src/types.js';
+import { DEFAULT_SETTINGS, normalizeSettings } from '../src/types.js';
+import { DEFAULT_MODEL, MODELS } from '../src/provider.js';
 
 const activeByTask = (task: string) => store.getAllSchedules().find(s => s.task === task && s.status === 'active');
 
@@ -335,4 +336,12 @@ test('store: prune drops old usage totals and notification markers', () => {
   assert.ok(store.getKv('usage:session:new'));
   assert.equal(store.getKv('budget:notified:1:warn'), null);
   assert.ok(store.getKv('ratelimit:notified:five_hour:9:warn'));
+});
+
+test('settings: a model saved by an earlier version becomes today\'s model of the same family', () => {
+  const model = (m: string) => normalizeSettings({ model: m }).settings.model;
+  assert.equal(model('claude-opus-5-5'), MODELS.opus);
+  assert.equal(model('claude-sonnet-4-6'), MODELS.sonnet);
+  assert.equal(model('openai/gpt-6-luna'), 'openai/gpt-6-luna');
+  assert.equal(model('nonsense'), DEFAULT_MODEL);
 });

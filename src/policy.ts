@@ -16,10 +16,20 @@ import type { ApprovalRequest } from './approvals.js';
 import { splitMcpName } from './security.js';
 import type { RunState } from './types.js';
 
-// Case-sensitive on purpose: with /i, [A-Z] would also match lowercase and
-// "getaway_send" would pass as a read. The first letter is lowercased before
-// the test, so "GetIssue" still counts.
-const READ_ONLY_VERB = /^(get|list|search|read|find|fetch|query|describe|show|lookup|check|count|view|download|export)(_|-|[A-Z]|$)/;
+// No "query": a tool of that name often runs any SQL it is given.
+const READ_VERB = /^(get|list|search|read|find|fetch|describe|show|lookup|check|count|view|download|export)$/;
+/** Words that change something wherever they stand in a tool's name. */
+const CHANGE_VERB = /^(add|append|apply|approve|assign|cancel|clear|create|delete|destroy|disable|edit|enable|erase|exec|execute|grant|insert|install|invite|modify|mutate|overwrite|patch|publish|purge|remove|rename|replace|reset|revoke|send|set|submit|uninstall|unsubscribe|update|upsert|write)$/;
+/** Also names of things (get_post, get_commit): they count after "and"/"or", or right after "list", where a thing would be plural. */
+const CHANGE_OR_THING = /^(archive|book|buy|call|close|commit|copy|deploy|drop|email|forward|import|lock|mark|merge|message|move|open|order|pay|post|purchase|push|put|reply|restart|restore|run|save|schedule|share|start|stop|sync|transfer|trash|upload)$/;
+
+/** Does a tool only read, going by its name? It starts with a reading verb and no other word changes something. */
+function readsOnly(name: string): boolean {
+  const words = name.replace(/([a-z0-9])([A-Z])/g, '$1 $2').toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+  if (!READ_VERB.test(words[0] ?? '') || /^check (in|out)\b/.test(words.join(' '))) return false;
+  return !words.slice(1).some((w, i) => CHANGE_VERB.test(w) ||
+    (CHANGE_OR_THING.test(w) && (/^(and|or|then)$/.test(words[i]!) || (i === 0 && words[0] === 'list'))));
+}
 
 /** Sender name of stored call results; recording transcripts start with RECORDING_MARK. */
 export const CALL_SENDER = 'Phone call';
@@ -118,8 +128,7 @@ export function mcpApproval(toolName: string, input: unknown, force = false): Ap
   if (!isExternalMcpTool(toolName)) return null;
   const { server, tool } = splitMcpName(toolName);
   // Gateways call their tools <service>__<action>: the action decides.
-  const action = tool.slice(tool.lastIndexOf('__') + 1).replace(/^_/, '');
-  if (!force && READ_ONLY_VERB.test(action.charAt(0).toLowerCase() + action.slice(1))) return null;
+  if (!force && readsOnly(tool.slice(tool.lastIndexOf('__') + 1))) return null;
   let detail = '';
   try { detail = JSON.stringify(input, null, 1); } catch { /* unprintable */ }
   return {

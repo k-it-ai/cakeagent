@@ -381,6 +381,10 @@ const BASH_DENY = [
   /\/dev\/(tcp|udp)\//,                // bash reverse shell
   /\bmkfifo\b/,                        // named pipe
 
+  // The cloud provider's internal address: it hands server data and access
+  // keys to any program that asks (web_fetch refuses it on its own).
+  /\b169\.254\.169\.254\b|\bmetadata\.google\.internal\b|\b100\.100\.100\.200\b|\bfd00:ec2::254\b/i,
+
   // Destructive operations
   /;\s*rm\s+-rf?\s/,                   // chained destructive rm
   // rm -rf / or rm -rf ~ or rm -rf $HOME (no catastrophic backtracking)

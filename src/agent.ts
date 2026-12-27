@@ -239,7 +239,9 @@ async function runOnce(
         thinking: deps.settings.thinkingLevel === 'off'
           ? { type: 'disabled' as const }
           : { type: 'adaptive' as const },
-        effort: deps.settings.thinkingLevel === 'off' ? undefined
+        // Claude always thinks a little; without an effort Claude Code turns
+        // "disabled" into medium, which is more than "low".
+        effort: deps.settings.thinkingLevel === 'off' ? 'low'
           : (deps.settings.thinkingLevel as 'low' | 'medium' | 'high'),
         permissionMode: 'acceptEdits',
         // Only reached for tools that are not pre-allowed: integrations the
