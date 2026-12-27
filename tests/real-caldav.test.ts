@@ -43,9 +43,10 @@ test('caldav: login test, add events, list them, free slots skip busy times, rem
   const { initDb } = await import('../src/store.js');
   initDb(dir);
   const cal = await import('../src/connectors/calendar.js');
+  const { testDav } = await import('../src/connectors/setup.js');
 
-  assert.equal(await cal.testCalendarLogin(url, 'owner', 'pw-123'), 1);
-  await assert.rejects(cal.testCalendarLogin(url, 'owner', 'wrong'));
+  assert.equal(await testDav('caldav', url, 'owner', 'pw-123'), 1);
+  await assert.rejects(testDav('caldav', url, 'owner', 'wrong'));
 
   // Next Monday 10:00–11:00 local time is busy; a title with ICS special characters.
   const monday = new Date(); monday.setHours(0, 0, 0, 0);
@@ -78,4 +79,34 @@ test('caldav: login test, add events, list them, free slots skip busy times, rem
   assert.equal(await checkCalendar(deps, at), 1);
   assert.equal(await checkCalendar(deps, at), 0);
   assert.match(sent[0]!, /In 40 min: Dentist/);
+
+  // An accepted invitation: saved, changed and removed by its uid; repeats count when looking for clashes.
+  const stamp = (d: Date) => d.toISOString().replace(/[-:]|\.\d+/g, '');
+  const file = (title: string, extra = '') => cal.parseMailedEvent(['BEGIN:VCALENDAR', 'METHOD:REQUEST', 'BEGIN:VEVENT', 'UID:invite/1@corp.example', `SUMMARY:${title}`,
+    `DTSTART:${stamp(busyStart)}`, `DTEND:${stamp(busyEnd)}`, ...(extra ? [extra] : []), 'ORGANIZER:mailto:bob@corp.example', 'ATTENDEE:mailto:owner@example.test', 'END:VEVENT', 'END:VCALENDAR'].join('\r\n'))!;
+  assert.deepEqual(await cal.overlapping(busyStart.getTime() + 60_000, busyEnd.getTime(), 'invite/1@corp.example'), ['Dentist; Dr. Weber, room 2\nbring card']);
+  assert.equal(await cal.saveIcs('invite/1@corp.example', file('Sync').ics), 'Personal');
+  await cal.saveIcs('invite/1@corp.example', file('Sync, moved', 'RRULE:FREQ=WEEKLY').ics);
+  const titles = async () => (await cal.listEvents(monday.toISOString(), dayEnd.toISOString())).map(e => e.summary).filter(t => t.startsWith('Sync'));
+  assert.deepEqual(await titles(), ['Sync, moved'], 'the newer version takes its place');
+  assert.deepEqual(await cal.overlapping(busyStart.getTime(), busyEnd.getTime(), 'other').then(l => l.length), 2);
+  assert.equal(await cal.removeIcs('invite/1@corp.example'), true);
+  assert.equal(await cal.removeIcs('invite/1@corp.example'), false);
+  assert.deepEqual(await titles(), []);
+
+  // The address book on the same server.
+  const base = new URL(url);
+  const auth = { Authorization: `Basic ${Buffer.from('owner:pw-123').toString('base64')}` };
+  const made = await fetch(new URL('/owner/people/', base), { method: 'MKCOL', headers: { ...auth, 'content-type': 'application/xml' },
+    body: '<?xml version="1.0"?><mkcol xmlns="DAV:" xmlns:C="urn:ietf:params:xml:ns:carddav"><set><prop><resourcetype><collection/><C:addressbook/></resourcetype><displayname>People</displayname></prop></set></mkcol>' });
+  assert.equal(made.status, 201);
+  const put = await fetch(new URL('/owner/people/anna.vcf', base), { method: 'PUT', headers: { ...auth, 'content-type': 'text/vcard' },
+    body: ['BEGIN:VCARD', 'VERSION:3.0', 'UID:anna', 'FN:Anna Müller', 'N:Müller;Anna;;;', 'EMAIL:anna@friends.test', 'BDAY:1990-05-04', 'END:VCARD', ''].join('\r\n') });
+  assert.equal(put.status, 201);
+  assert.equal(await testDav('carddav', url, 'owner', 'pw-123'), 1);
+  await assert.rejects(testDav('carddav', url, 'owner', 'wrong'));
+  Object.assign(process.env, { CARDDAV_URL: url, CARDDAV_USERNAME: 'owner', CARDDAV_PASSWORD: 'pw-123' });
+  const { listContacts, searchContacts } = await import('../src/connectors/contacts.js');
+  assert.deepEqual(searchContacts(await listContacts(), 'mueller')[0]?.emails, ['anna@friends.test']);
+  assert.equal(await testDav('caldav', url, 'owner', 'pw-123'), 1, 'an address book is not a calendar');
 });

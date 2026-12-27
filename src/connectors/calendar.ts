@@ -1,10 +1,11 @@
 // Calendar over CalDAV (iCloud, Fastmail, Nextcloud, …). Google Calendar
 // needs OAuth and is connected through its MCP server instead.
 
-import { DAVClient } from 'tsdav';
-import type { DAVCalendar } from 'tsdav';
-import { randomUUID } from 'node:crypto';
-import { configValue } from '../secrets.js';
+import type { DAVCalendar, DAVClient } from 'tsdav';
+import { createHash, randomUUID } from 'node:crypto';
+import { davClient, davConfigured, textLines, unescapeText } from './dav.js';
+import type { TextLine } from './dav.js';
+import { EMAIL_RE } from './mail.js';
 
 export interface CalendarEvent {
   calendar: string;
@@ -16,41 +17,14 @@ export interface CalendarEvent {
   location?: string;
 }
 
-export function calendarConfigured(env = process.env): boolean {
-  return !!(configValue('CALDAV_URL', env) && configValue('CALDAV_USERNAME', env) && configValue('CALDAV_PASSWORD', env));
-}
+export const calendarConfigured = (env = process.env) => davConfigured('caldav', env);
 
-async function login(serverUrl: string, username: string, password: string): Promise<DAVClient> {
-  const c = new DAVClient({ serverUrl, credentials: { username, password }, authMethod: 'Basic', defaultAccountType: 'caldav' });
-  await c.login();
-  return c;
-}
+const found = new WeakMap<DAVClient, DAVCalendar[]>();
 
-/** Log in once to check URL and password (used by the chat setup). */
-export async function testCalendarLogin(url: string, username: string, password: string): Promise<number> {
-  return (await (await login(url, username, password)).fetchCalendars()).filter(isEventCalendar).length;
-}
-
-let cached: { client: DAVClient; at: number; calendars?: DAVCalendar[] } | null = null;
-
-/** Drop the cached client after the settings change. */
-export function resetCalendarClient(): void { cached = null; }
-
-async function client(): Promise<DAVClient> {
-  if (cached && Date.now() - cached.at < 30 * 60_000) return cached.client;
-  const url = configValue('CALDAV_URL') ?? '';
-  // Set by hand in .env it was never checked; plain http would show the password to the network.
-  if (!/^(?:https:\/\/|http:\/\/(?:127\.0\.0\.1|localhost)[:/])/.test(url)) throw new Error('CALDAV_URL must start with https://');
-  const c = await login(url, configValue('CALDAV_USERNAME') ?? '', configValue('CALDAV_PASSWORD') ?? '');
-  cached = { client: c, at: Date.now() };
-  return c;
-}
-
-/** The event calendars, discovered once per client (30 min) instead of on every lookup. */
-async function eventCalendars(c: DAVClient): Promise<DAVCalendar[]> {
-  if (cached?.client === c && cached.calendars) return cached.calendars;
-  const cals = (await c.fetchCalendars()).filter(isEventCalendar);
-  if (cached?.client === c) cached.calendars = cals;
+/** The event calendars, looked up once per login instead of on every call. */
+export async function eventCalendars(c: DAVClient): Promise<DAVCalendar[]> {
+  const cals = found.get(c) ?? (await c.fetchCalendars()).filter(isEventCalendar);
+  found.set(c, cals);
   return cals;
 }
 
@@ -63,31 +37,28 @@ function calName(cal: DAVCalendar): string {
   return typeof cal.displayName === 'string' ? cal.displayName : cal.url;
 }
 
-/** Unfold lines (RFC 5545 §3.1) and return the property lines of each VEVENT. */
+/** The properties of each VEVENT; of a repeated one (ATTENDEE) only the first. */
 export function parseIcsEvents(ics: string): Array<Record<string, { value: string; params: string }>> {
-  const lines = ics.replace(/(?:\r\n|\r|\n)[ \t]/g, '').split(/\r\n|\r|\n/);
-  const events: Array<Record<string, { value: string; params: string }>> = [];
-  let cur: Record<string, { value: string; params: string }> | null = null;
-  let depth = 0; // skip nested VALARM
-  for (const line of lines) {
-    if (line === 'BEGIN:VEVENT') { cur = {}; depth = 0; continue; }
-    if (line === 'END:VEVENT') { if (cur) events.push(cur); cur = null; continue; }
-    if (!cur) continue;
-    if (line.startsWith('BEGIN:')) { depth++; continue; }
-    if (line.startsWith('END:')) { depth--; continue; }
-    if (depth > 0) continue;
-    const colon = line.indexOf(':');
-    if (colon < 0) continue;
-    const head = line.slice(0, colon);
-    const semi = head.indexOf(';');
-    const name = (semi < 0 ? head : head.slice(0, semi)).toUpperCase();
-    if (!(name in cur)) cur[name] = { value: unescapeText(line.slice(colon + 1)), params: semi < 0 ? '' : head.slice(semi + 1) };
-  }
-  return events;
+  return eventLines(textLines(ics)).map(lines => {
+    const ev: Record<string, { value: string; params: string }> = {};
+    for (const l of lines) ev[l.name] ??= { value: unescapeText(l.value), params: l.params };
+    return ev;
+  });
 }
 
-function unescapeText(v: string): string {
-  return v.replace(/\\n/gi, '\n').replace(/\\([,;\\])/g, '$1');
+/** The lines of each VEVENT without nested parts (VALARM). */
+function eventLines(lines: TextLine[]): TextLine[][] {
+  const events: TextLine[][] = [];
+  let cur: TextLine[] | null = null;
+  let depth = 0;
+  for (const l of lines) {
+    if (l.name === 'BEGIN' && l.value === 'VEVENT') { cur = []; depth = 0; }
+    else if (l.name === 'END' && l.value === 'VEVENT') { if (cur) events.push(cur); cur = null; }
+    else if (l.name === 'BEGIN') depth++;
+    else if (l.name === 'END') depth--;
+    else if (cur && depth === 0) cur.push(l);
+  }
+  return events;
 }
 
 function escapeText(v: string): string {
@@ -107,8 +78,45 @@ export function icsDate(value: string, params: string): { iso: string; allDay: b
   return { iso: tz && !z ? `${iso} (${tz})` : iso, allDay: false };
 }
 
+/**
+ * An event time as epoch ms (NaN if unusable): "…Z", a date, or a wall time
+ * with its zone, "2026-12-14T09:30:00 (Europe/Berlin)". A zone this system
+ * does not know (Outlook's "W. Europe Standard Time") or none is read as local.
+ */
+export function eventMs(v: string): number {
+  if (/^\d{4}-\d{2}-\d{2}$/.test(v)) return Date.parse(`${v}T00:00:00`);
+  const [, wall = v, zone] = /^(\S+) \((.+)\)$/.exec(v) ?? [];
+  if (zone) {
+    try {
+      const fmt = new Intl.DateTimeFormat('en-US', { timeZone: zone, hourCycle: 'h23', year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: 'numeric', second: 'numeric' });
+      const asUtc = Date.parse(`${wall}Z`);
+      const offset = (t: number) => {
+        const p = Object.fromEntries(fmt.formatToParts(t).map(x => [x.type, Number(x.value)]));
+        return Date.UTC(p.year!, p.month! - 1, p.day, p.hour, p.minute, p.second) - t;
+      };
+      // Twice: the first guess may lie on the other side of a clock change.
+      return asUtc - offset(asUtc - offset(asUtc));
+    } catch { /* unknown zone */ }
+  }
+  return Date.parse(wall);
+}
+
+/** "Mon, 4 Jan 2027, 10:00 – 11:00" in local time; an ICS all-day end is the day after. */
+export function timeLabel(start: string, end: string | undefined, allDay: boolean): string {
+  const day = (ms: number) => new Date(ms).toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' });
+  const time = (ms: number) => new Date(ms).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
+  const s = eventMs(start);
+  const e = end === undefined ? NaN : eventMs(end) - (allDay ? 43_200_000 : 0);
+  const sameDay = !(e > s) || day(e) === day(s);
+  if (allDay) return sameDay ? day(s) : `${day(s)} – ${day(e)}`;
+  const zone = / \((.+)\)$/.exec(start)?.[1];
+  let unknown = '';
+  if (zone) try { new Intl.DateTimeFormat('en-US', { timeZone: zone }); } catch { unknown = ` (${zone.slice(0, 60)})`; }
+  return `${day(s)}, ${time(s)}${e > s ? ` – ${sameDay ? '' : `${day(e)}, `}${time(e)}` : ''}${unknown}`;
+}
+
 export async function listEvents(fromIso: string, toIso: string): Promise<CalendarEvent[]> {
-  const c = await client();
+  const c = await davClient('caldav');
   const out: CalendarEvent[] = [];
   const cals = await eventCalendars(c);
   const fetched = await Promise.all(cals.map(cal => c.fetchCalendarObjects({ calendar: cal, timeRange: { start: fromIso, end: toIso }, expand: true })));
@@ -144,10 +152,11 @@ interface IcsEvent {
   invite?: { organizer: string; attendees: string[] };
 }
 
+const icsAddress = (a: string) => a.replace(/[\s<>(),;:"]/g, '');
+
 export function buildEventIcs(e: IcsEvent): string {
   const uid = e.uid ?? `${randomUUID()}@cakeagent`;
   const date = (d: Date) => d.toISOString().slice(0, 10).replace(/-/g, '');
-  const addr = (a: string) => a.replace(/[^\w.+@-]/g, '');
   const lines = [
     'BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//CakeAgent//EN', ...(e.invite ? ['METHOD:REQUEST'] : []), 'BEGIN:VEVENT',
     `UID:${uid}`, `DTSTAMP:${icsStamp(new Date())}`,
@@ -158,8 +167,8 @@ export function buildEventIcs(e: IcsEvent): string {
   if (e.location) lines.push(`LOCATION:${escapeText(e.location)}`);
   if (e.notes) lines.push(`DESCRIPTION:${escapeText(e.notes)}`);
   if (e.invite) {
-    lines.push('SEQUENCE:0', 'STATUS:CONFIRMED', `ORGANIZER:mailto:${addr(e.invite.organizer)}`);
-    for (const a of e.invite.attendees) lines.push(`ATTENDEE;ROLE=REQ-PARTICIPANT;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:${addr(a)}`);
+    lines.push('SEQUENCE:0', 'STATUS:CONFIRMED', `ORGANIZER:mailto:${icsAddress(e.invite.organizer)}`);
+    for (const a of e.invite.attendees) lines.push(`ATTENDEE;ROLE=REQ-PARTICIPANT;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:${icsAddress(a)}`);
   }
   lines.push('END:VEVENT', 'END:VCALENDAR');
   return lines.map(foldLine).join('\r\n') + '\r\n';
@@ -178,12 +187,11 @@ function foldLine(line: string): string {
   return parts.join('\r\n ');
 }
 
-/** Start/end of an event as epoch ms (TZID/floating times as local wall time). */
+/** Start/end of an event as epoch ms. */
 function eventRange(e: Pick<CalendarEvent, 'start' | 'end' | 'allDay'>): [number, number] | null {
-  const p = (v: string) => Date.parse(e.allDay ? `${v}T00:00:00` : v.replace(/ \(.+\)$/, ''));
-  const s = p(e.start);
+  const s = eventMs(e.start);
   if (!Number.isFinite(s)) return null;
-  const en = e.end ? p(e.end) : s + (e.allDay ? 86_400_000 : 3_600_000);
+  const en = e.end ? eventMs(e.end) : s + (e.allDay ? 86_400_000 : 3_600_000);
   return [s, Number.isFinite(en) && en > s ? en : s + 3_600_000];
 }
 
@@ -222,12 +230,109 @@ export function freeSlots(events: CalendarEvent[], o: { from: Date; to: Date; mi
 
 /** Add a personal event (no attendees: CalDAV servers would email invitations). */
 export async function addEvent(e: Omit<IcsEvent, 'invite'> & { calendar?: string }): Promise<string> {
-  const c = await client();
-  const cals = await eventCalendars(c);
-  const cal = (e.calendar && cals.find(x => calName(x).toLowerCase() === e.calendar!.toLowerCase())) || cals[0];
-  if (!cal) throw new Error('No calendar found');
   const uid = e.uid ?? `${randomUUID()}@cakeagent`;
-  const res = await c.createCalendarObject({ calendar: cal, filename: `${uid.split('@')[0]}.ics`, iCalString: buildEventIcs({ ...e, uid }) });
+  return saveIcs(uid, buildEventIcs({ ...e, uid }), e.calendar);
+}
+
+// The file name follows from the event's uid, so an updated invitation
+// replaces the event it changes and a cancelled one can be found again.
+const objectUrl = (cal: DAVCalendar, uid: string) =>
+  `${cal.url.replace(/\/?$/, '/')}${createHash('sha256').update(uid).digest('hex').slice(0, 32)}.ics`;
+
+/** Create the event, or replace the one saved here under this uid. Returns the calendar's name. */
+export async function saveIcs(uid: string, ics: string, calendar?: string): Promise<string> {
+  const c = await davClient('caldav');
+  const cals = await eventCalendars(c);
+  const cal = (calendar && cals.find(x => calName(x).toLowerCase() === calendar.toLowerCase())) || cals[0];
+  if (!cal) throw new Error('No calendar found');
+  const res = await c.updateCalendarObject({ calendarObject: { url: objectUrl(cal, uid), data: ics, etag: '' } });
   if (!res.ok) throw new Error(`Calendar server returned ${res.status}`);
   return calName(cal);
+}
+
+/** Remove an event saved with saveIcs. False when there is none. */
+export async function removeIcs(uid: string): Promise<boolean> {
+  const c = await davClient('caldav');
+  let removed = false;
+  for (const cal of await eventCalendars(c)) {
+    const res = await c.deleteCalendarObject({ calendarObject: { url: objectUrl(cal, uid), etag: '' } });
+    if (!res.ok && res.status !== 404 && res.status !== 410) throw new Error(`Calendar server returned ${res.status}`);
+    removed ||= res.ok;
+  }
+  return removed;
+}
+
+/** Titles of timed events that overlap this time (the event itself, by uid, left out). */
+export async function overlapping(startMs: number, endMs: number, uid: string): Promise<string[]> {
+  return (await listEvents(new Date(startMs).toISOString(), new Date(endMs).toISOString())).filter(e => {
+    const r = e.allDay || e.uid === uid ? null : eventRange(e);
+    return r !== null && r[0] < endMs && r[1] > startMs;
+  }).map(e => e.summary);
+}
+
+// --- Events that arrive by mail (iMIP) ------------------------------------------
+
+export interface MailedEvent {
+  /** request: an invitation, or a change of one. cancel: called off. publish: just an event, such as a train ticket. */
+  method: 'request' | 'cancel' | 'publish';
+  uid: string;
+  sequence: number;
+  organizer?: string;
+  title: string;
+  start: string;
+  end?: string;
+  allDay: boolean;
+  repeats: boolean;
+  location?: string;
+  notes?: string;
+  /** The event as it goes into the owner's calendar. */
+  ics: string;
+}
+
+// Organizer and guests stay out: the calendar server would send its own answers
+// to them. So do alarms and attachments. Zone, repeat rule and exceptions are
+// kept as the sender wrote them.
+const KEEP = /^(UID|DTSTAMP|DTSTART|DTEND|DURATION|RRULE|RDATE|EXDATE|SUMMARY|LOCATION|DESCRIPTION|STATUS|SEQUENCE|TRANSP|RECURRENCE-ID)$/;
+const MAX_ICS = 64 * 1024;
+
+/** Read a calendar file from a mail. Null when it is none we can act on (an answer, one date of a series). */
+export function parseMailedEvent(text: string): MailedEvent | null {
+  // eslint-disable-next-line no-control-regex
+  const lines = textLines(text.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, ''));
+  const method = (lines.find(l => l.name === 'METHOD')?.value ?? 'PUBLISH').trim().toLowerCase();
+  if (method !== 'request' && method !== 'cancel' && method !== 'publish') return null;
+  const first = parseIcsEvents(text)[0];
+  const uid = first?.UID?.value.slice(0, 500);
+  // One date of a series: saving or removing it here would hit the whole series.
+  if (!first?.DTSTART || !uid || first['RECURRENCE-ID']) return null;
+  const start = icsDate(first.DTSTART.value, first.DTSTART.params);
+  if (!Number.isFinite(eventMs(start.iso))) return null;
+  let inZone = false;
+  const zones = lines.filter(l => {
+    if (l.name === 'BEGIN' && l.value === 'VTIMEZONE') inZone = true;
+    const keep = inZone;
+    if (l.name === 'END' && l.value === 'VTIMEZONE') inZone = false;
+    return keep;
+  });
+  const events = eventLines(lines).filter(ev => ev.some(l => l.name === 'UID' && unescapeText(l.value).slice(0, 500) === uid));
+  const ics = ['BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//CakeAgent//EN',
+    ...zones.map(l => l.raw),
+    ...events.flatMap(ev => ['BEGIN:VEVENT', ...ev.filter(l => KEEP.test(l.name)).map(l => l.raw), 'END:VEVENT']),
+    'END:VCALENDAR'].map(foldLine).join('\r\n') + '\r\n';
+  if (ics.length > MAX_ICS) return null;
+  const organizer = first.ORGANIZER?.value.replace(/^mailto:/i, '').trim();
+  return {
+    method, uid, sequence: Number(first.SEQUENCE?.value) || 0, organizer: organizer && EMAIL_RE.test(organizer) ? organizer : undefined,
+    title: first.SUMMARY?.value || '(no title)', start: start.iso, allDay: start.allDay,
+    end: first.DTEND ? icsDate(first.DTEND.value, first.DTEND.params).iso : undefined,
+    repeats: !!(first.RRULE || first.RDATE), location: first.LOCATION?.value, notes: first.DESCRIPTION?.value, ics,
+  };
+}
+
+/** The owner's answer to an invitation (iMIP METHOD:REPLY). */
+export function buildReplyIcs(e: Pick<MailedEvent, 'uid' | 'sequence' | 'title'> & { organizer: string }, attendee: string, answer: 'ACCEPTED' | 'TENTATIVE' | 'DECLINED'): string {
+  return ['BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//CakeAgent//EN', 'METHOD:REPLY', 'BEGIN:VEVENT',
+    `UID:${escapeText(e.uid)}`, `DTSTAMP:${icsStamp(new Date())}`, `SEQUENCE:${e.sequence}`, `SUMMARY:${escapeText(e.title)}`,
+    `ORGANIZER:mailto:${icsAddress(e.organizer)}`, `ATTENDEE;PARTSTAT=${answer}:mailto:${icsAddress(attendee)}`,
+    'END:VEVENT', 'END:VCALENDAR'].map(foldLine).join('\r\n') + '\r\n';
 }

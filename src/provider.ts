@@ -17,7 +17,7 @@ export const FAST_MODEL = MODELS.haiku;
 
 export const VALID_MODELS = new Set<string>(Object.values(MODELS));
 
-/** A Claude id saved by an earlier version ("claude-opus-5-5") → today's model of that family. */
+/** A Claude id saved by an earlier version → today's model of that family. */
 export function currentModel(model: string): string {
   const family = /^claude-(haiku|sonnet|opus)-/.exec(model)?.[1] as keyof typeof MODELS | undefined;
   return family ? MODELS[family] : model;

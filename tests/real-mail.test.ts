@@ -7,7 +7,7 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, spawnSync, type ChildProcess } from 'node:child_process';
-import { chmodSync, chownSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { rmSync, chmodSync, chownSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import * as tls from 'node:tls';
 import { tmpdir } from 'node:os';
@@ -220,6 +220,34 @@ test('mail: login test, read, search, attachments, move, drafts, watcher, routin
   await until(() => batch() === 1);
   await w.flush();
   assert.deepEqual(routed, ['Invoice 2027-01']);
+
+  // An invitation: its calendar file is found, and the answer reaches the organizer as one.
+  const { initDrafts, handleCardButton, offerMailEvent } = await import('../src/drafts.js');
+  const eventCards: string[] = [];
+  initDrafts({
+    send: async () => {}, edit: async () => {}, sendButtons: async (t) => { eventCards.push(t); return 1; },
+    sendMail: mail.sendMail, addEvent: async () => '', ownerAddress: mail.ownerAddress, calendar: () => null,
+    calendarFile: async (uid, part) => (await mail.downloadAttachment(uid, part))!.data.toString('utf-8'),
+  });
+  (w as unknown as { deps: { onEvent: unknown } }).deps.onEvent = offerMailEvent;
+  const pushedBefore = pushed.length;
+  await mail.withImap(c => c.append('INBOX', raw({
+    From: 'Bob <bob@corp.test>', To: 'owner@example.test', Subject: 'Invitation: Sync', 'Message-ID': '<m7@corp.test>',
+    'MIME-Version': '1.0', 'Content-Type': 'multipart/alternative; boundary="b3"',
+  }, `--b3\nContent-Type: text/plain\n\nPlease join.\n--b3\nContent-Type: text/calendar; method=REQUEST; charset=utf-8\nContent-Transfer-Encoding: base64\n\n${Buffer.from(
+    ['BEGIN:VCALENDAR', 'METHOD:REQUEST', 'BEGIN:VEVENT', 'UID:sync-7', 'SUMMARY:Sync für alle', 'DTSTART:20301215T100000Z', 'DTEND:20301215T110000Z', 'ORGANIZER:mailto:bob@corp.test', 'END:VEVENT', 'END:VCALENDAR'].join('\r\n')).toString('base64')}\n--b3--\n`)));
+  await until(() => batch() === 1);
+  await w.flush();
+  assert.match(eventCards[0]!, /Invitation[\s\S]*Sync für alle/);
+  assert.equal(pushed.length, pushedBefore, 'the card takes the place of the alert');
+  const evId = (store.getDb().prepare("SELECT id FROM cards ORDER BY id DESC LIMIT 1").get() as { id: number }).id;
+  assert.match((await handleCardButton(`ev:${evId}:y`, 1)).toast, /Accepted, the organizer knows · no calendar connected/);
+  await until(() => existsSync(join(D, 'sent')) && readdirSync(join(D, 'sent')).some(f => f.endsWith('.eml')));
+  const replyFile = readdirSync(join(D, 'sent')).find(f => f.endsWith('.eml'))!;
+  const reply = readFileSync(join(D, 'sent', replyFile), 'utf-8');
+  assert.match(reply, /^To: bob@corp\.test/m);
+  assert.match(reply, /Content-Type: text\/calendar; charset=utf-8; method=REPLY/);
+  rmSync(join(D, 'sent', replyFile));
   await w.stop();
 
   // Sending: STARTTLS + login, then a calendar invitation.
@@ -244,7 +272,7 @@ test('mail: login test, read, search, attachments, move, drafts, watcher, routin
     const lock = await c.getMailboxLock('Sent');
     try { return (await c.search({ all: true }, { uid: true })) || []; } finally { lock.release(); }
   });
-  assert.equal(copies.length, 2);
+  assert.equal(copies.length, 3);
 
   // A wrong SMTP password is refused by the server.
   process.env.MAIL_PASSWORD = 'bad';

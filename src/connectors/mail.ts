@@ -157,6 +157,15 @@ export function documentParts(node: MessageStructureObject | undefined, out: Doc
   return out.slice(0, 5);
 }
 
+/** The calendar file of an invitation or booking (text/calendar, or an attached .ics). */
+export function calendarPart(node: MessageStructureObject | undefined): string | undefined {
+  if (!node) return undefined;
+  const name = node.dispositionParameters?.filename ?? node.parameters?.name ?? '';
+  if (/^(text\/calendar|application\/ics)$/i.test(node.type ?? '') || (!node.childNodes && /\.ics$/i.test(name))) return node.part ?? '1';
+  for (const c of node.childNodes ?? []) { const p = calendarPart(c); if (p) return p; }
+  return undefined;
+}
+
 function attachmentNames(node: MessageStructureObject | undefined, out: string[] = []): string[] {
   if (!node) return out;
   const name = node.dispositionParameters?.filename ?? node.parameters?.name;
@@ -255,7 +264,7 @@ export interface OutgoingMail {
   body: string;
   inReplyTo?: string;
   references?: string;
-  /** iCalendar text with METHOD:REQUEST: sent as a real invitation (iMIP). */
+  /** iCalendar text with its METHOD: sent as a real invitation, or as the answer to one (iMIP). */
   icalEvent?: string;
 }
 
@@ -275,7 +284,7 @@ function mailOptions(m: OutgoingMail) {
     text: m.body,
     inReplyTo: m.inReplyTo,
     references: m.references ? `${m.references} ${m.inReplyTo ?? ''}`.trim() : m.inReplyTo,
-    ...(m.icalEvent ? { icalEvent: { method: 'REQUEST', filename: 'invite.ics', content: m.icalEvent } } : {}),
+    ...(m.icalEvent ? { icalEvent: { method: /^METHOD:(\w+)/m.exec(m.icalEvent)?.[1] ?? 'REQUEST', filename: 'invite.ics', content: m.icalEvent } } : {}),
   };
 }
 

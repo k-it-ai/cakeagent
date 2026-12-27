@@ -96,3 +96,43 @@ test('watch_rule: after outside content, muting a sender needs the owner', async
   assert.equal(ruleFor('alerts@bank.example'), 'important');
   initApprovals(null);
 });
+
+test('triage: parcels and bookings come out checked, or not at all', () => {
+  const now = new Date('2026-12-14T12:00:00');
+  const one = (x: object) => parseTriage(JSON.stringify([{ uid: 7, importance: 'normal', summary: '', ...x }]), [7], now)[0]!;
+  assert.deepEqual(one({ parcel: { shop: ' Zalando\nSE ', status: 'shipped', tracking: '0034-0434 1610', eta: '2026-12-16' } }).parcel,
+    { shop: 'Zalando SE', status: 'shipped', tracking: '003404341610', eta: '2026-12-16' });
+  assert.deepEqual(one({ parcel: { shop: 'X', status: 'today', tracking: '12', eta: '2031-01-01' } }).parcel, { shop: 'X', status: 'today', tracking: undefined, eta: undefined });
+  for (const parcel of [null, 'x', { shop: 'X', status: 'lost' }, { status: 'shipped' }]) assert.equal(one({ parcel }).parcel, undefined);
+  assert.deepEqual(one({ booking: { title: 'Flight LH123', start: '2026-12-20T08:15', end: '2026-12-20T10:00', place: 'BER' } }).booking,
+    { title: 'Flight LH123', start: '2026-12-20T08:15', end: '2026-12-20T10:00', place: 'BER' });
+  assert.equal(one({ booking: { title: 'X', start: '2026-12-20T08:15', end: '2026-12-20' } }).booking!.end, undefined);
+  for (const start of ['2026-12-01', '2026-02-30', 'tomorrow', '2026-12-20T25:00', '2040-01-01']) assert.equal(one({ booking: { title: 'X', start } }).booking, undefined, start);
+});
+
+test('watcher: parcels go on the list, an event card replaces the alert, newsletters get a way out', async () => {
+  const { listTasks } = await import('../src/tasks.js');
+  const sent: Array<{ text: string; data: string[] }> = [];
+  const offered: Array<[number, string | undefined]> = [];
+  let sorted: number[] = [];
+  const w = new MailWatcher({
+    send: async () => {}, sendButtons: async (text, b) => { sent.push({ text, data: b.flat().map(x => x.data) }); return 1; },
+    triage: async (items) => { sorted = items.map(i => i.uid); return [
+      { uid: 21, importance: 'normal', summary: '', parcel: { shop: 'Zalando', status: 'shipped' } },
+      { uid: 22, importance: 'important', summary: '', booking: { title: 'Table for two', start: '2030-01-01T19:00' } },
+      { uid: 23, importance: 'important', summary: '' }, { uid: 24, importance: 'low', summary: '' }, { uid: 25, importance: 'important', summary: '' },
+    ]; },
+    isPaused: () => false, settings: () => ({ ...DEFAULT_SETTINGS, quietHours: '' }),
+    onEvent: async (m, booking) => { offered.push([m.uid, booking?.title]); if (m.uid === 23) throw new Error('unreadable'); return true; },
+  });
+  const mk = (uid: number, extra: object = {}) => ({ uid, from: `N <n${uid}@x.example>`, sender: `n${uid}@x.example`, subject: `subj${uid}`, snippet: '', headers: {}, ...extra });
+  (w as unknown as { batch: unknown[] }).batch.push(
+    mk(21, { sender: 'no-reply@zalando.example', subject: 'Dein Paket ist unterwegs', headers: { 'list-unsubscribe': '<https://z.example/u>' } }),
+    mk(22), mk(23, { calPart: '2' }), mk(24, { calPart: '2' }), mk(25, { subject: 'Your ticket', headers: { 'list-unsubscribe': '<mailto:leave@x.example>' } }));
+  await w.flush();
+  assert.ok(sorted.includes(21), 'a parcel mail from a no-reply sender is sorted, not dropped');
+  assert.ok(listTasks().some(t => t.kind === 'waiting' && t.title === 'Parcel from Zalando'));
+  assert.deepEqual(offered, [[22, 'Table for two'], [23, undefined]], 'none for junk');
+  assert.deepEqual(sent.map(s => s.text), ['📬 *N*: subj23', '📬 *N*: Your ticket'], 'a failed card falls back to the alert');
+  assert.match(sent[1]!.data[3]!, /^un:[0-9a-f]{16}:a$/);
+});

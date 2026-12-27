@@ -6,7 +6,8 @@ import { join } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { initDb, closeDb, getDb } from '../src/store.js';
 import { initVaultWithKey, vaultSet, vaultGet, vaultList, vaultDelete, validateAddress } from '../src/vault.js';
-import { parseIcsEvents, icsDate, buildEventIcs } from '../src/connectors/calendar.js';
+import { parseIcsEvents, icsDate, buildEventIcs, buildReplyIcs, eventMs, parseMailedEvent, timeLabel } from '../src/connectors/calendar.js';
+import { birthdaysBetween, contactLine, parseVcards, searchContacts } from '../src/connectors/contacts.js';
 import { safeRemotePath } from '../src/connectors/drive.js';
 import { EMAIL_RE } from '../src/connectors/mail.js';
 
@@ -91,7 +92,8 @@ test('mail: address check', () => {
 
 test('calendar: lookups ask for the event calendars once per login', async () => {
   const { DAVClient } = await import('tsdav');
-  const { listEvents, resetCalendarClient } = await import('../src/connectors/calendar.js');
+  const { listEvents } = await import('../src/connectors/calendar.js');
+  const { resetDavClient } = await import('../src/connectors/dav.js');
   const proto = DAVClient.prototype;
   mock.method(proto, 'login', async () => {});
   const discover = mock.method(proto, 'fetchCalendars', async () => [
@@ -101,7 +103,7 @@ test('calendar: lookups ask for the event calendars once per login', async () =>
   const objects = mock.method(proto, 'fetchCalendarObjects', async () => [
     { url: 'x', data: 'BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:1\r\nDTSTART:20270104T090000Z\r\nSUMMARY:Dentist\r\nEND:VEVENT\r\nEND:VCALENDAR' },
   ] as never);
-  resetCalendarClient();
+  resetDavClient('caldav');
   const url = process.env.CALDAV_URL;
   try {
     process.env.CALDAV_URL = 'http://dav.example/';
@@ -116,6 +118,50 @@ test('calendar: lookups ask for the event calendars once per login', async () =>
   } finally {
     if (url === undefined) delete process.env.CALDAV_URL; else process.env.CALDAV_URL = url;
     mock.restoreAll();
-    resetCalendarClient();
+    resetDavClient('caldav');
   }
+});
+
+test('calendar: a mailed event keeps zone, repeats and exceptions, drops guests and alarms', () => {
+  const file = ['BEGIN:VCALENDAR', 'METHOD:REQUEST', 'BEGIN:VTIMEZONE', 'TZID:W. Europe Standard Time', 'BEGIN:STANDARD', 'DTSTART:16010101T030000', 'END:STANDARD', 'END:VTIMEZONE',
+    'BEGIN:VEVENT', 'UID:s1', 'SUMMARY:Jour fixe\\, weekly', 'DTSTART;TZID=W. Europe Standard Time:20270104T100000', 'RRULE:FREQ=WEEKLY', 'EXDATE;TZID=W. Europe Standard Time:20270111T100000',
+    'ORGANIZER;CN="Weber: Office":mailto:weber@corp.example', 'ATTENDEE:mailto:a@x.example', 'ATTACH:https://x.example/a', 'BEGIN:VALARM', 'TRIGGER:-PT5M', 'END:VALARM', 'END:VEVENT', 'END:VCALENDAR'].join('\r\n');
+  const e = parseMailedEvent(file)!;
+  assert.deepEqual([e.method, e.uid, e.title, e.organizer, e.repeats], ['request', 's1', 'Jour fixe, weekly', 'weber@corp.example', true]);
+  assert.match(e.ics, /BEGIN:VTIMEZONE\r\nTZID:W\. Europe[\s\S]*END:VTIMEZONE\r\nBEGIN:VEVENT[\s\S]*DTSTART;TZID=W\. Europe Standard Time:20270104T100000\r\nRRULE:FREQ=WEEKLY\r\nEXDATE/);
+  assert.doesNotMatch(e.ics, /ATTENDEE|ORGANIZER|ATTACH|VALARM|METHOD/);
+  assert.match(timeLabel(e.start, e.end, e.allDay), /10:00 \(W\. Europe Standard Time\)/, 'a zone we do not know is named');
+  // One date of a series must not stand for the whole series.
+  assert.equal(parseMailedEvent(file.replace('RRULE:FREQ=WEEKLY', 'RECURRENCE-ID:20270118T090000Z')), null);
+  assert.equal(parseMailedEvent(file.replace('METHOD:REQUEST', 'METHOD:COUNTER')), null);
+  assert.equal(parseMailedEvent(file.replace('SUMMARY:', `DESCRIPTION:${'x'.repeat(70_000)}\r\nSUMMARY:`)), null, 'too large');
+});
+
+test('calendar: times with a zone are the right moment, also around a clock change', () => {
+  assert.equal(eventMs('2026-12-14T09:30:00 (Europe/Berlin)'), Date.parse('2026-12-14T08:30:00Z'));
+  assert.equal(eventMs('2026-07-01T09:30:00 (America/New_York)'), Date.parse('2026-07-01T13:30:00Z'));
+  assert.equal(eventMs('2026-03-29T03:30:00 (Europe/Berlin)'), Date.parse('2026-03-29T01:30:00Z'));
+  assert.equal(eventMs('2026-12-14T09:30:00Z'), Date.parse('2026-12-14T09:30:00Z'));
+  assert.equal(eventMs('2026-12-14T09:30:00 (Nowhere Time)'), Date.parse('2026-12-14T09:30:00'));
+});
+
+test('calendar: an answer cannot carry extra properties', () => {
+  const ics = buildReplyIcs({ uid: 'a\r\nATTENDEE:mailto:x@y.example', sequence: 2, title: 'T\nMETHOD:REQUEST', organizer: 'o\'brien@x.example' }, 'me@x.example', 'DECLINED');
+  assert.equal(ics.match(/^ATTENDEE/gm)!.length, 1);
+  assert.equal(ics.match(/^METHOD/gm)!.length, 1);
+  assert.match(ics, /ORGANIZER:mailto:o'brien@x\.example\r\nATTENDEE;PARTSTAT=DECLINED:mailto:me@x\.example/);
+});
+
+test('contacts: vCards, search, birthdays', () => {
+  const all = parseVcards(['BEGIN:VCARD', 'VERSION:3.0', 'FN:Jürgen Müller', 'NICKNAME:Jogi', 'ORG:ACME GmbH;Sales', 'item1.EMAIL;type=INTERNET:jm@acme.example', 'EMAIL:j', ' uergen@home.example',
+    'TEL;TYPE=CELL:+49 170 1234567', 'BDAY:1984-02-29', 'END:VCARD', 'BEGIN:VCARD', 'FN:Anna', 'BDAY;X-APPLE-OMIT-YEAR=1604:1604-01-02', 'END:VCARD',
+    'BEGIN:VCARD', 'FN:', 'ORG:Pizzeria Roma;', 'TEL:tel:+4930555', 'BDAY:--1231', 'END:VCARD', 'BEGIN:VCARD', 'EMAIL:nobody@x.example', 'END:VCARD'].join('\r\n'));
+  assert.deepEqual(all.map(c => c.name), ['Jürgen Müller "Jogi"', 'Anna', 'Pizzeria Roma']);
+  assert.deepEqual(all[0]!.emails, ['jm@acme.example', 'juergen@home.example']);
+  for (const q of ['müller', 'Mueller', 'jurgen acme', 'jogi', '0170 1234567'.slice(1)]) assert.equal(searchContacts(all, q)[0]?.name, all[0]!.name, q);
+  assert.equal(searchContacts(all, 'schmidt').length, 0);
+  assert.match(contactLine(all[0]!), /^Jürgen Müller "Jogi" \(ACME GmbH Sales\) · jm@acme\.example · .*🎂 1984-02-29$/);
+  const days = birthdaysBetween(all, new Date(2026, 11, 30, 15), new Date(2027, 0, 3));
+  assert.deepEqual(days, [{ date: '2026-12-31', name: 'Pizzeria Roma', turns: undefined }, { date: '2027-01-02', name: 'Anna', turns: undefined }]);
+  assert.deepEqual(birthdaysBetween(all, new Date(2027, 1, 28), new Date(2027, 1, 28)), [{ date: '2027-02-28', name: 'Jürgen Müller "Jogi"', turns: 43 }]);
 });

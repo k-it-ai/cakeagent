@@ -90,7 +90,7 @@ test('injection: memory never keeps instruction or credential lines', () => {
 
 test('injection: reading mail, web, browser or external tools taints the run', () => {
   for (const t of ['WebFetch', 'WebSearch', 'mcp__cakeagent__web_fetch', 'mcp__cakeagent__read_mail',
-    'mcp__cakeagent__search_mail', 'mcp__cakeagent__browse', 'mcp__cakeagent__calendar_list', 'mcp__github__get_issue',
+    'mcp__cakeagent__search_mail', 'mcp__cakeagent__browse', 'mcp__cakeagent__calendar_list', 'mcp__cakeagent__find_contact', 'mcp__github__get_issue',
     'mcp__cakeagent__save_mail_attachment', 'mcp__cakeagent__watch_digest', 'mcp__cakeagent__list_calls', 'mcp__cakeagent__search_mcp_registry',
     'mcp__cakeagent__scan_document', 'mcp__cakeagent__list_receipts', 'mcp__cakeagent__task_list', 'mcp__cakeagent__drive_download']) {
     assert.ok(taintSource(t), t);
