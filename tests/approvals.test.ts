@@ -233,6 +233,11 @@ test('policy: tools of a gateway are judged by their whole name', async () => {
   assert.match(mcpApproval('mcp__hub__github__delete_repo', {})!.title, /delete repo/);
   assert.ok(mcpApproval('mcp__hub__search__send_mail', {}));
   assert.equal(mcpApproval('mcp__hub__github__get_issue', {}), null);
+  // A reading verb first does not hide a change later in the name.
+  for (const t of ['find_and_replace', 'search_replace', 'get_and_delete_message', 'read_and_send', 'findAndModify', 'get_or_create_page',
+    'list_archive', 'export_and_share', 'check_out', 'query', 'get-or-create-page', 'FindAndReplace']) assert.ok(mcpApproval(`mcp__x__${t}`, {}), t);
+  for (const t of ['get_post', 'list_posts', 'get_commit', 'get_schedule', 'list_messages', 'getOrder', 'get_merge_request', 'list_updates',
+    'search_threads', 'GetIssue', '_get_page', 'check_status', 'read', 'get_pull_request_reviews']) assert.equal(mcpApproval(`mcp__x__${t}`, {}), null, t);
 });
 
 test('policy: forwards and replies to outside content are outside content', async () => {

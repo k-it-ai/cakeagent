@@ -47,9 +47,10 @@ import { routineTools, routinesFor, routinePrompt, ROUTINE_MARK } from './routin
 import { moneyTools, PRICE_MARK, PRICE_WATCH_TOOLS } from './money.js';
 import { memoryView, handleMemoryButton, activityText } from './activity.js';
 import { documentTools } from './documents.js';
-import { initDrafts, handleCardButton } from './drafts.js';
+import { initDrafts, handleCardButton, offerMailEvent } from './drafts.js';
 import { sendMail, ownerAddress, downloadAttachment, displayName } from './connectors/mail.js';
-import { addEvent, buildEventIcs } from './connectors/calendar.js';
+import { addEvent, calendarConfigured, overlapping, removeIcs, saveIcs } from './connectors/calendar.js';
+import { handleUnsubscribe, initUnsubscribe, newslettersView, unsubscribeTools } from './unsubscribe.js';
 import { startWatchers, watchTools, handleFeedback, triagePrompt, parseTriage } from './watchers.js';
 import type { MailCandidate } from './watchers.js';
 import { FAST_MODEL, DEFAULT_MODEL } from './provider.js';
@@ -279,10 +280,13 @@ initIdeas((text, buttons) => telegram.sendButtons(config.telegramChatId, text, b
 // Draft and invite cards: the owner's tap sends (no run waits for it).
 initDrafts({
   send: (text) => telegram.send(config.telegramChatId, text),
-  sendButtons: (text, buttons) => telegram.sendButtons(config.telegramChatId, text, buttons),
+  sendButtons: (text, buttons, opts) => telegram.sendButtons(config.telegramChatId, text, buttons, opts),
   edit: (messageId, text, buttons) => telegram.editMessage(config.telegramChatId, messageId, text, buttons),
-  sendMail, addEvent, ownerAddress, buildIcs: buildEventIcs,
+  sendMail, addEvent, ownerAddress,
+  calendarFile: async (uid, part) => (await downloadAttachment(uid, part, 'INBOX', 512 * 1024))?.data.toString('utf-8') ?? null,
+  calendar: () => (calendarConfigured() ? { save: saveIcs, remove: removeIcs, overlapping } : null),
 });
+initUnsubscribe({ sendMail, sendButtons: (text, buttons) => telegram.sendButtons(config.telegramChatId, text, buttons) });
 
 initSecretCapture({
   send: (chatId, text) => telegram.send(chatId, text),
@@ -304,7 +308,7 @@ const SYSTEM_TASKS: Array<{
   {
     key: 'system:morning-checkin',
     settingsField: 'morningCheckinCron',
-    task: 'Morning brief. Check watch_digest (sinceHours 14), today\'s calendar (calendar_list, if available), list_schedules and task_list. For each of today\'s meetings with other people, run one search_mail (the person or the meeting title), read_mail the latest match if it looks relevant, and add at most one line of prep: what is open or was last agreed. Send one short, friendly message with: today\'s appointments (with that prep line), tasks due today or overdue, things the owner is waiting on that have gone quiet (offer to send a polite nudge), mail that needs attention, and any deadlines. Skip empty sections. Be concise. Then, only if you have something genuinely useful for today or the weekend (from memory, calendar gaps, open tasks), call offer_ideas with 1–3 concrete ideas.',
+    task: 'Morning brief. Check watch_digest (sinceHours 14), today\'s calendar (calendar_list, if available; it also shows birthdays 🎂 of the next days), list_schedules and task_list. For each of today\'s meetings with other people, run one search_mail (the person or the meeting title), read_mail the latest match if it looks relevant, and add at most one line of prep: what is open or was last agreed. Send one short, friendly message with: today\'s appointments (with that prep line), birthdays (offer to draft a greeting), tasks due today or overdue, parcels that arrive today or wait for pickup, other things the owner is waiting on that have gone quiet (offer to send a polite nudge), mail that needs attention, and any deadlines. Skip empty sections. Be concise. Then, only if you have something genuinely useful for today or the weekend (from memory, calendar gaps, open tasks), call offer_ideas with 1–3 concrete ideas.',
     tools: ['send_message', 'list_schedules', 'read_memory', 'search_memory', 'watch_digest', 'calendar_list', 'task_list', 'search_mail', 'read_mail', 'offer_ideas'],
   },
   {
@@ -839,6 +843,7 @@ function featureTools(state: RunState) {
     ...connectorTools({ state, dataDir: config.dataDir, isAllowedOutboundFile: outbound }),
     ...receiptTools({ state, dataDir: config.dataDir, isAllowedOutboundFile: outbound, scan: (p, o) => scanDocument(scanDeps, p, o) }),
     ...watchTools(state),
+    ...unsubscribeTools(),
     ...(callsConfigured() ? callTools(state) : []),
     ...callSetupTools(state),
     ...browserTools(state, config.dataDir, config.telegramChatId),
@@ -1388,6 +1393,7 @@ const watcherDeps = {
   settings: () => store.loadSettings(),
   onInvoice: onInvoiceMail,
   onMail: onRoutineMail,
+  onEvent: offerMailEvent,
 };
 let watchersMailSetting = store.loadSettings().watchMail;
 let watchers = startWatchers(watcherDeps);
@@ -1537,7 +1543,16 @@ async function handleUpdate(update: TelegramUpdate) {
       await telegram.editMessage(cq.chatId, cq.messageId, ok ? '⏹ Stopped.' : 'Already finished.');
       return;
     }
-    if (cq.data.startsWith('dr:') || cq.data.startsWith('iv:')) {
+    if (cq.data.startsWith('un:')) {
+      queueButton(async () => {
+        const r = await handleUnsubscribe(cq.data);
+        await telegram.answerCallback(cq.id, r.toast);
+        if (r.message) await telegram.send(cq.chatId, r.message);
+        if (r.list) { const v = newslettersView(); await telegram.editMessage(cq.chatId, cq.messageId, v.text, v.buttons); }
+      });
+      return;
+    }
+    if (/^(dr|iv|ev):/.test(cq.data)) {
       queueButton(async () => {
         const r = await handleCardButton(cq.data, cq.messageId);
         await telegram.answerCallback(cq.id, r.toast);

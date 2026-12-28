@@ -43,7 +43,7 @@ function podman(args: string[], timeoutMs = 60_000): Promise<string> {
 }
 
 /** Image version this code needs (LABEL cakeagent.browser.version). */
-export const IMAGE_VERSION = 3;
+export const IMAGE_VERSION = 4;
 let outdated = false;
 
 async function browserAvailable(): Promise<boolean> {

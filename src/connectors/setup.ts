@@ -1,4 +1,4 @@
-// Connecting mail and calendar from the chat. The password is collected with
+// Connecting mail, calendar and contacts from the chat. The password is collected with
 // ask_secret (never typed into the normal chat); the owner confirms the exact
 // servers on a card before the password is sent anywhere, so an injected
 // instruction cannot point it at a lookalike server. A real login test runs
@@ -12,21 +12,23 @@ import { requestApproval } from '../approvals.js';
 import { logAudit } from '../store.js';
 import { testMailLogin, MailLoginError } from './mail.js';
 import type { MailConfig } from './mail.js';
-import { resetCalendarClient, testCalendarLogin } from './calendar.js';
+import { eventCalendars } from './calendar.js';
+import { davLogin, resetDavClient } from './dav.js';
+import type { DavKind } from './dav.js';
 import type { RunState } from '../types.js';
 import { toolText as text } from '../types.js';
 
-interface MailPreset { imap: string; smtp: string; smtpPort: number; note: string; caldav?: string }
+interface MailPreset { imap: string; smtp: string; smtpPort: number; note: string; caldav?: string; carddav?: string }
 
 // Hosts and ports from the providers' own help pages (Gmail and Fastmail are
 // the long-standing documented values). The login test catches any drift.
 const MAIL_PRESETS: Record<string, MailPreset> = {
   'gmail.com': { imap: 'imap.gmail.com', smtp: 'smtp.gmail.com', smtpPort: 465, note: 'Needs an app password: myaccount.google.com/apppasswords (2-step verification must be on).' },
-  'icloud.com': { imap: 'imap.mail.me.com', smtp: 'smtp.mail.me.com', smtpPort: 587, note: 'Needs an app-specific password: account.apple.com → Sign-In and Security → App-Specific Passwords.', caldav: 'https://caldav.icloud.com' },
+  'icloud.com': { imap: 'imap.mail.me.com', smtp: 'smtp.mail.me.com', smtpPort: 587, note: 'Needs an app-specific password: account.apple.com → Sign-In and Security → App-Specific Passwords.', caldav: 'https://caldav.icloud.com', carddav: 'https://contacts.icloud.com' },
   'gmx.net': { imap: 'imap.gmx.net', smtp: 'mail.gmx.net', smtpPort: 587, note: 'Turn on "POP3/IMAP access" in the GMX settings first.' },
   'web.de': { imap: 'imap.web.de', smtp: 'smtp.web.de', smtpPort: 587, note: 'Turn on "POP3/IMAP access" in the WEB.DE settings first.' },
   'yahoo.com': { imap: 'imap.mail.yahoo.com', smtp: 'smtp.mail.yahoo.com', smtpPort: 465, note: 'Needs an app password: Yahoo account security → Generate app password.' },
-  'fastmail.com': { imap: 'imap.fastmail.com', smtp: 'smtp.fastmail.com', smtpPort: 465, note: 'Needs an app password (Settings → Privacy & Security). Not available on the Basic plan.', caldav: 'https://caldav.fastmail.com/' },
+  'fastmail.com': { imap: 'imap.fastmail.com', smtp: 'smtp.fastmail.com', smtpPort: 465, note: 'Needs an app password (Settings → Privacy & Security). Not available on the Basic plan.', caldav: 'https://caldav.fastmail.com/', carddav: 'https://carddav.fastmail.com/' },
 };
 const ALIASES: Record<string, string> = {
   'googlemail.com': 'gmail.com', 'me.com': 'icloud.com', 'mac.com': 'icloud.com',
@@ -48,11 +50,30 @@ export function validHost(h: string): boolean {
   return HOST_RE.test(h) && !PRIVATE_HOST.test(h);
 }
 
-export function validCaldavUrl(u: string): boolean {
+export function validDavUrl(u: string): boolean {
   try {
     const url = new URL(u);
     return url.protocol === 'https:' && validHost(url.hostname) && !url.username && !url.password;
   } catch { return false; }
+}
+
+const DAV_ACCOUNTS: Array<{ kind: DavKind; tool: string; what: string; protocol: string; icon: string; google: string; reason: string; next: string }> = [
+  {
+    kind: 'caldav', tool: 'connect_calendar', what: 'calendar', protocol: 'CalDAV', icon: '📅',
+    google: 'Google Calendar needs OAuth: offer its MCP integration.',
+    reason: 'I will read your events and add new ones you ask for.', next: 'I will remind the owner of upcoming events.',
+  },
+  {
+    kind: 'carddav', tool: 'connect_contacts', what: 'contacts', protocol: 'CardDAV', icon: '📇',
+    google: 'Google contacts need OAuth: offer an MCP integration.',
+    reason: 'I will look up people and birthdays. I never change your contacts.', next: 'find_contact looks people up; birthdays appear in calendar_list and the morning brief.',
+  },
+];
+
+/** Log in once and count the calendars or address books. */
+export async function testDav(kind: DavKind, url: string, username: string, password: string): Promise<number> {
+  const c = await davLogin(kind, url, username, password);
+  return (kind === 'caldav' ? await eventCalendars(c) : await c.fetchAddressBooks()).length;
 }
 
 export function connectionTools(state: RunState, onChanged: () => void): Array<SdkMcpToolDefinition<any>> { // eslint-disable-line @typescript-eslint/no-explicit-any
@@ -110,48 +131,49 @@ export function connectionTools(state: RunState, onChanged: () => void): Array<S
         setConfig('MAIL_SMTP_PORT', String(smtpPort));
         logAudit('connect_mail', `${a.address} via ${imap}/${smtp}`);
         onChanged();
-        const cal = preset?.caldav ? ` This provider also has a calendar: offer connect_calendar (same app password, same_as_mail=true).` : '';
-        return text(`Mail connected and tested. I now watch the inbox for important mail.${cal}`);
+        const more = preset?.caldav ? ' This provider also has a calendar and contacts: offer connect_calendar and connect_contacts (same app password, password_from="mail").' : '';
+        return text(`Mail connected and tested. I now watch the inbox for important mail.${more}`);
       },
     ),
-    tool(
-      'connect_calendar',
-      'Connect a CalDAV calendar (iCloud, Fastmail, Nextcloud, mailbox.org …). For iCloud/Fastmail the URL is known; otherwise find the CalDAV URL on the provider\'s help page. ' +
-      'Password: same_as_mail=true reuses the mail app password, else ask_secret name "caldav_password" first. Google Calendar needs OAuth: offer its MCP integration.',
+    ...DAV_ACCOUNTS.map(d => tool(
+      d.tool,
+      `Connect the owner's ${d.what} (iCloud, Fastmail, Nextcloud, mailbox.org …). For iCloud/Fastmail the URL is known; otherwise find the ${d.protocol} URL on the provider's help page. ` +
+      `Password: password_from reuses the one stored for mail or the calendar/contacts, else ask_secret name "${d.kind}_password" first. ${d.google}`,
       {
         url: z.string().max(500).optional(),
         username: z.string().max(200).optional().describe('Defaults to the connected mail address'),
-        same_as_mail: z.boolean().optional(),
+        password_from: z.enum(['mail', 'caldav', 'carddav']).optional().describe('Reuse a stored password (same account)'),
       },
       async (a) => {
         const mailAddress = configValue('MAIL_ADDRESS') ?? undefined;
         const username = a.username ?? mailAddress;
         const preset = mailAddress ? mailPreset(mailAddress) : null;
-        const url = a.url ?? (preset && preset !== 'oauth' ? preset.caldav : undefined);
-        if (!url || !username) return text('Need the CalDAV URL and the username (usually the email address).');
-        if (!validCaldavUrl(url)) return text('The calendar URL must be an https address of a public server.');
-        const pass = a.same_as_mail ? configValue('MAIL_PASSWORD') : configValue('CALDAV_PASSWORD');
-        if (!pass) return text(a.same_as_mail ? 'No mail password stored.' : 'No password yet: ask_secret name "caldav_password" first.');
+        const url = a.url ?? (preset && preset !== 'oauth' ? preset[d.kind] : undefined);
+        if (!url || !username) return text(`Need the ${d.protocol} URL and the username (usually the email address).`);
+        if (!validDavUrl(url)) return text('The URL must be an https address of a public server.');
+        const pass = configValue(`${(a.password_from ?? d.kind).toUpperCase()}_PASSWORD`);
+        if (!pass) return text(a.password_from ? 'No such password stored.' : `No password yet: ask_secret name "${d.kind}_password" first.`);
         const ok = await requestApproval({
-          title: `📅 Connect calendar ${username}`,
-          detail: `Server: ${new URL(url).hostname}\nYour password is sent only to this server.`,
-          reason: 'I will read your events and add new ones you ask for.',
+          title: `${d.icon} Connect ${d.what} ${username}`,
+          detail: `Server: ${new URL(url).hostname}\n${a.password_from ? `The password stored for ${a.password_from === 'mail' ? 'your mail' : a.password_from === 'caldav' ? 'your calendar' : 'your contacts'}` : 'Your password'} is sent to this server.`,
+          reason: d.reason,
         }, state);
         if (ok !== 'approved') return text('Not approved. Nothing saved.');
         let count = 0;
         try {
-          count = await testCalendarLogin(url, username, pass);
+          count = await testDav(d.kind, url, username, pass);
         } catch (err) {
-          return text(`Calendar login failed: ${(err as Error).message.slice(0, 300)}. Nothing was saved.`);
+          return text(`Login failed: ${(err as Error).message.slice(0, 300)}. Nothing was saved.`);
         }
-        if (a.same_as_mail) setSecret('caldav_password', pass);
-        setConfig('CALDAV_URL', url);
-        setConfig('CALDAV_USERNAME', username);
-        resetCalendarClient();
-        logAudit('connect_calendar', `${username} via ${new URL(url).hostname}`);
+        const prefix = d.kind.toUpperCase();
+        if (a.password_from) setSecret(`${d.kind}_password`, pass);
+        setConfig(`${prefix}_URL`, url);
+        setConfig(`${prefix}_USERNAME`, username);
+        resetDavClient(d.kind);
+        logAudit(d.tool, `${username} via ${new URL(url).hostname}`);
         onChanged();
-        return text(`Calendar connected (${count} calendar${count === 1 ? '' : 's'} found). I will remind the owner of upcoming events.`);
+        return text(`Connected (${count} found). ${d.next}`);
       },
-    ),
+    )),
   ];
 }

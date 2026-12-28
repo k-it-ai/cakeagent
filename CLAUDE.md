@@ -9,7 +9,7 @@ Minimal, secure personal AI assistant built on the Claude Agent SDK. Connects to
 - **Storage**: `better-sqlite3` (SQLite with WAL mode)
 - **Validation**: `zod` (v4, peer dep of Agent SDK)
 - **Telegram**: Raw `fetch()` — no framework, 0 deps
-- **Mail/Calendar**: `imapflow` (IMAP IDLE), `nodemailer` (SMTP + MailComposer), `tsdav` (CalDAV)
+- **Mail/Calendar/Contacts**: `imapflow` (IMAP IDLE), `nodemailer` (SMTP + MailComposer), `tsdav` (CalDAV, CardDAV)
 - **External CLIs (optional)**: `rclone` (cloud files), `restic` (backup), `podman` + agent-browser (browser), `rsvg-convert` (avatar)
 - **Voice (optional)**: `edge-tts` for TTS (bot's venv, version pinned), local `whisper-cli` for STT — built by the `voice` root job from a pinned whisper.cpp commit into root-owned `/opt/cakeagent-whisper`, model sha256-checked — no API keys
 - **Security**: `src/security.ts` (URL/IP validation), `src/scheduler.ts` (schedule advancement)
@@ -34,11 +34,12 @@ src/approvals.ts    — Telegram approval cards (ap:<id>:y|n), 10-min timeout, a
 src/policy.ts       — Taint sources, Bash/MCP approval rules
 src/memory.ts       — Memory v2: index + topic files in data/memory/
 src/vault.ts        — AES-256-GCM vault (key via systemd credential), address validation
-src/connectors/     — mail.ts (IMAP/SMTP), calendar.ts (CalDAV), drive.ts (rclone), tools.ts (agent tools), setup.ts (connect_mail/connect_calendar: presets, login test), drivesetup.ts (connect_drive: rclone non-interactive config, OAuth paste-back, iCloud 2FA; built as `cloud_new`, replaces `cloud` only once it lists the drive)
+src/connectors/     — mail.ts (IMAP/SMTP), dav.ts (login, client cache and text lines shared by CalDAV and CardDAV), calendar.ts (CalDAV, mailed .ics files), contacts.ts (CardDAV, read-only, birthdays), drive.ts (rclone), tools.ts (agent tools), setup.ts (connect_mail, connect_calendar/connect_contacts from one table: presets, login test), drivesetup.ts (connect_drive: rclone non-interactive config, OAuth paste-back, iCloud 2FA; built as `cloud_new`, replaces `cloud` only once it lists the drive)
 src/receipts.ts     — Receipt archive, duplicate check, CSV export, fileChecked
 src/scan.ts         — Document scan: pdftotext text layer, fast→strong model escalation, field sanitising
 src/secrets.ts      — Keys + website logins in the vault; Telegram capture mode (message deleted, never stored); scrubSecrets
-src/watchers.ts     — Mail IDLE watcher, importance (rules → signals → tool-less triage), feedback, calendar reminders
+src/watchers.ts     — Mail IDLE watcher, importance (rules → signals → tool-less triage, which also reads parcels and bookings), feedback, calendar reminders
+src/unsubscribe.ts  — Newsletter senders (KV unsub:<hash>), unsubscribe buttons (un:): one-click POST → mail → link
 src/calls.ts        — Vapi outbound calls: validation, assistant config, polling, place_call/list_calls, calls_setup (SIP/Twilio import, test call)
 src/browser.ts      — agent-browser in rootless Podman; container/browser.Containerfile
 src/persona.ts      — SVG avatar check + render, set_persona
@@ -50,12 +51,12 @@ src/privsep.ts      — Privilege split (on by default): spawn Claude Code as ca
 src/mcpproxy.ts     — Hosted MCP servers always, local ones under privsep (as cakeagent-mcp via sudo): relayed in-process (McpServer per run, pooled clients)
 src/mcpauth.ts      — Hosted MCP sign-in: OAuth with PKCE, loopback redirect pasted/shared back (oauth_reply), client + tokens in the vault
 src/rules.ts        — Approval rules (allow/ask/block per MCP tool or integration), never-allow list, /rules, set_rule
-src/tasks.ts        — Tasks (todo/waiting/promised), /tasks buttons (tk:), offer_ideas (id:)
+src/tasks.ts        — Tasks (todo/waiting/promised), /tasks buttons (tk:), offer_ideas (id:), parcels (waiting tasks, source parcel:<number>)
 src/routines.ts     — Mail routines: verified sender (Authentication-Results), daily cap, one-shot tainted task
 src/money.ts        — find_subscriptions (recurring receipts), price_watch (constrained daily task, [QUIET])
 src/activity.ts     — /memory (mm:) and /activity
 src/documents.ts    — documents_guide: tested recipes; Python in /opt/cakeagent-docs
-src/drafts.ts       — Draft cards (dr:) and invite cards (iv:, iMIP); the tap is the approval
+src/drafts.ts       — Draft cards (dr:), invite cards (iv:, iMIP) and event cards (ev:: answer an invitation, cancellation, booking); the tap is the approval
 container/egress-proxy.mjs — Browser egress filter (public addresses only), runs inside the browser container
 channels/telegram.ts — Raw fetch Telegram adapter (retry, HTML, chunking)
 workspace/CLAUDE.md — Agent identity + rules (not this file); workspace/ is the agent's working folder
@@ -139,6 +140,8 @@ npm test             # Run test suite (tsx)
 - Message cursor: SQLite `message_seq` (AUTOINCREMENT) and KV `chat_cursor`; survives pruning. The chat session id is KV `session`
 - **Approvals**: place_call, drive_upload, admin_command, mail_routine add, set_rule allow, install_tool, and non-read external MCP tools wait for a Telegram ✅/❌ card (10-min timeout → deny); wait time excluded from the run deadline, also while a card is open; open cards and secret captures end with their run (Stop, timeout). A card shows its whole text: a detail over 3000 characters is refused, never cut; `literal()`/`cardLine()` (security.ts) keep backticks from closing the block and write invisible characters out as `⟨U+…⟩` — use them for every card
 - **Cards instead of waits**: send_mail → draft card (📤/✏️/🗑), propose_meeting → invite card (3 free slots, iMIP .ics). Stored in SQLite `cards`; the orchestrator sends exactly what was shown; a double tap sends once; a button only acts on its own message (ids repeat after a restore)
+- **Event cards**: from the mail's calendar file (`parseMailedEvent`) or the triage's clamped `booking`; one card per uid, version and kind, a newer one closes the older; guests, organizer, alarms and attachments never reach the calendar; the answer goes to the ORGANIZER of the file, shown on the card when it is not the sender; counts toward the 20 mails/h; single dates of a series are not handled (normal alert)
+- **Unsubscribe**: only the List-Unsubscribe header, never links in the body; POST through `safeFetch` without redirects, only when the sender offers one-click; mail subject only a code or a request to leave, fixed body
 - **Approval rules** (`src/rules.ts`): KV `approval_rules`; tool rule beats integration rule; NEVER_ALLOW (pay/delete/send/share/permission… word parts) can't be allowed; own `cakeagent:` tools can only be blocked
 - **MCP user**: with privsep, stdio MCP servers run as `cakeagent-mcp` (`sudo -n -u cakeagent-mcp --preserve-env=NAMES`), home `/var/lib/cakeagent-mcp` 0700, own subuid range 300000–365535 for rootless podman, `.mcp.json` 0600
 - **Browser egress**: Chromium only through `container/egress-proxy.mjs` (net.BlockList, plus the server's own addresses via `EGRESS_BLOCK`; resolve once, connect to the checked IP); WebRTC non-proxied UDP off; image label `cakeagent.browser.version` — outdated images refused and rebuilt, weekly refresh
@@ -152,7 +155,7 @@ npm test             # Run test suite (tsx)
 - **Taint rule**: after a run reads outside content (web, mail, calendar, browser, call results, downloads, external MCP including errors and tool descriptions found by ToolSearch, forwarded messages, replies to forwards or mail alerts, Bash commands that fetch from the network), Bash beyond simple reads needs approval (`src/policy.ts`); so does anything that would outlive the run (`ownerOkIfTainted` in approvals.ts): schedule_task and every change to a task, calendar_add, update_settings, install_skill, price watches, call setup, mail rules, and every deletion (schedules, integrations, skills, keys, vault entries, receipts, routines, memory rewrites). Files written by a tainted run are remembered (KV `tainted_files`, last 500): reading or running one taints a later run, and the card shows its content, compared again after the tap. So are workspace files that a shell command of such a run created or changed (`changedSince`; a new folder counts whole). Code that goes to the network by itself taints the run (`runsNetworkCode`: workspace scripts named in the command, inline code, heredocs). Not noticed: network use hidden in a module the script imports or in an installed program, what a command left running in the background writes later, and an old folder moved into the workspace (documented limits). Taint is per run: a later owner-started run in the same session starts clean although its context holds the earlier content (documented limit)
 - **Forwarded messages** (`forward_origin`, or sent through an inline bot): stored behind `FORWARD_MARK` in an untrusted fence, never run as a command; the owner's own forwarded messages count as the owner's
 - **Untrusted fences**: all outside content goes through `untrustedBlock()` (security.ts), which defuses `[/UNTRUSTED` markers inside the body
-- **Mail triage** is a tool-less run on the fast model; output clamped to known uids/labels
+- **Mail triage** is a tool-less run on the fast model; output clamped to known uids/labels; parcel and booking fields checked one by one (`parseParcel`, `parseBooking`)
 - **Document scan**: constrained run, `Read` only, and only of that file (or no tools for PDF text), fast model then strong; output parsed and sanitised field by field (`parseExtraction`); document text fenced as data
 - **Model key relay**: Claude Code gets `ANTHROPIC_BASE_URL=http://127.0.0.1:<port>` and a random per-run token in the provider's credential variable; `src/keyrelay.ts` checks the token, passes on model paths only, swaps in the real key and streams the provider's answer. Tokens die with the run; only `HEAD /api/hello` is answered without one. Without privsep the same uid could still read the orchestrator's environ (hook rules block the obvious reads)
 - **Vault**: AES-256-GCM, key from `$CREDENTIALS_DIRECTORY/cakeagent-vault` (systemd-creds encrypted when available); addresses, API keys (`secret.<name>`) and website logins (`login.<site>`)

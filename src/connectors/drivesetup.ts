@@ -20,7 +20,7 @@ import { configValue, setConfig, takeSecret } from '../secrets.js';
 import { requestApproval } from '../approvals.js';
 import { getKv, logAudit, setKv, writeAtomic } from '../store.js';
 import { rcloneConfPath, rcloneEnv } from './drive.js';
-import { validCaldavUrl } from './setup.js';
+import { validDavUrl } from './setup.js';
 import type { RunState } from '../types.js';
 import { toolText as text } from '../types.js';
 
@@ -291,7 +291,7 @@ export function driveSetupTools(state: RunState, dataDir: string): Array<SdkMcpT
                 fields.push(['apple_id', a.apple_id], ['service', a.service ?? 'drive']);
                 where = `Apple (${a.apple_id}, iCloud ${a.service === 'photos' ? 'Photos' : 'Drive'})`;
               } else {
-                if (!a.url || !validCaldavUrl(a.url) || !a.user) return text('Need an https url of a public server and user.');
+                if (!a.url || !validDavUrl(a.url) || !a.user) return text('Need an https url of a public server and user.');
                 fields.push(['url', a.url], ['vendor', a.vendor ?? 'other'], ['user', a.user]);
                 where = new URL(a.url).hostname;
               }

@@ -75,14 +75,14 @@ export function completeTask(id: number, now = Date.now()): Task | null {
   return getTask(id);
 }
 
-export function updateTask(id: number, f: { title?: string; due?: string | null; kind?: TaskKind; who?: string }): Task | string {
+export function updateTask(id: number, f: { title?: string; due?: string | null; kind?: TaskKind; who?: string; source?: string }): Task | string {
   const t = getTask(id);
   if (!t || t.status !== 'open') return 'No open task with that id.';
   if (f.due && !realDate(f.due)) return 'due must be YYYY-MM-DD.';
   const title = f.title !== undefined ? clean(f.title, 200) : t.title;
   if (!title) return 'A task needs a title.';
-  getDb().prepare('UPDATE tasks SET title = ?, due = ?, kind = ?, who = ? WHERE id = ?').run(
-    title, f.due === undefined ? t.due : f.due, f.kind ?? t.kind, f.who !== undefined ? clean(f.who, 80) : t.who, id);
+  getDb().prepare('UPDATE tasks SET title = ?, due = ?, kind = ?, who = ?, source = ? WHERE id = ?').run(
+    title, f.due === undefined ? t.due : f.due, f.kind ?? t.kind, f.who !== undefined ? clean(f.who, 80) : t.who, f.source ?? t.source, id);
   return getTask(id)!;
 }
 
@@ -132,6 +132,35 @@ export function handleTaskButton(data: string, now = new Date()): string {
   if (m[2] === 'd') return completeTask(id) ? `Done: #${id}.` : 'Already closed.';
   const t = snoozeTask(id, 3, now);
   return t ? `#${id} moved to ${t.due}.` : 'Already closed.';
+}
+
+// --- Parcels -----------------------------------------------------------------------
+// A parcel is something the owner waits for: a task with the source
+// "parcel:<tracking number>", kept up to date by the mails about it.
+
+export interface Parcel { shop: string; status: 'shipped' | 'today' | 'pickup' | 'delivered'; tracking?: string; eta?: string }
+
+const PARCEL_STATUS: Record<Parcel['status'], string> = { shipped: '', today: ', arrives today', pickup: ', ready for pickup', delivered: '' };
+/** After this long without a "delivered" mail a parcel is taken off the list. */
+const PARCEL_DAYS = 30;
+
+/** Add the parcel, or update the one this mail is about. */
+export function trackParcel(p: Parcel, now = new Date()): Task | null {
+  const open = listTasks('open', MAX_OPEN).filter(t => t.source?.startsWith('parcel:'));
+  for (const t of open) if (now.getTime() - t.createdAt > PARCEL_DAYS * 86400_000) completeTask(t.id);
+  const name = `Parcel from ${clean(p.shop, 60) ?? 'unknown'}`;
+  const bare = (title: string) => title.replace(/( \(…\S+\))?(, (arrives today|ready for pickup))?$/, '');
+  const source = `parcel:${p.tracking ?? ''}`;
+  // The shop's mail and the carrier's share the tracking number; without one the shop's name decides.
+  const same = open.find(t => p.tracking && t.source === source) ??
+    open.find(t => bare(t.title).toLowerCase() === name.toLowerCase() && (!p.tracking || t.source === 'parcel:'));
+  if (p.status === 'delivered') return same ? completeTask(same.id, now.getTime()) : null;
+  const due = p.status === 'today' ? isoDay(now) : p.eta;   // ready for pickup: the last day, if known
+  const number = p.tracking ?? same?.source?.slice('parcel:'.length);
+  // The number's end tells two parcels of one shop apart.
+  const title = `${same ? bare(same.title) : name}${number ? ` (…${number.slice(-4)})` : ''}${PARCEL_STATUS[p.status]}`;
+  const r = same ? updateTask(same.id, { title, due: due ?? (p.status === 'pickup' ? null : undefined), source: p.tracking ? source : undefined }) : addTask({ kind: 'waiting', title, due, source }, now.getTime());
+  return typeof r === 'string' ? null : r;
 }
 
 // --- Ideas (morning brief) -------------------------------------------------------

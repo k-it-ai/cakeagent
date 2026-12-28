@@ -462,8 +462,9 @@ export function pruneOldData(retentionDays = 30): void {
   // Short-lived KV entries: answered invoice prompts, past days' routine counters.
   db.prepare(`DELETE FROM kv WHERE key LIKE 'inv:%' AND value = ''`).run();
   db.prepare(`DELETE FROM kv WHERE key LIKE 'routine:%' AND substr(key, -10) < date('now', '-2 days')`).run();
+  // Newsletters that stopped coming (values carry the time as well).
   // Per-session usage totals and "already told you" markers (values carry the time).
-  db.prepare(`DELETE FROM kv WHERE key LIKE 'usage:session:%'
+  db.prepare(`DELETE FROM kv WHERE (key LIKE 'usage:session:%' OR key LIKE 'unsub:%')
     AND (CASE WHEN json_valid(value) THEN COALESCE(json_extract(value, '$.at'), 0) ELSE 0 END) < ?`).run(cutoff);
   db.prepare(`DELETE FROM kv WHERE (key LIKE 'ratelimit:notified:%' OR key LIKE 'budget:notified:%' OR key LIKE 'watch:cal:%') AND CAST(value AS INTEGER) < ?`).run(cutoff);
   // /usage looks back a week; keep three months for the record.
@@ -582,6 +583,10 @@ export function getKv(key: string): string | null {
 
 export function setKv(key: string, value: string): void {
   db.prepare(`INSERT OR REPLACE INTO kv (key, value) VALUES (?, ?)`).run(key, value);
+}
+
+export function deleteKv(key: string): void {
+  db.prepare(`DELETE FROM kv WHERE key = ?`).run(key);
 }
 
 // --- Audit Helpers ---

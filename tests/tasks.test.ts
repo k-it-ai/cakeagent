@@ -1,10 +1,10 @@
-import { test, before, after } from 'node:test';
+import { trackParcel, test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { initDb, closeDb } from '../src/store.js';
-import { addTask, listTasks, completeTask, updateTask, snoozeTask, tasksView, handleTaskButton, taskLine, realDate, taskTools } from '../src/tasks.js';
+import { trackParcel, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { trackParcel, tmpdir } from 'node:os';
+import { trackParcel, join } from 'node:path';
+import { trackParcel, initDb, closeDb } from '../src/store.js';
+import { trackParcel, addTask, listTasks, completeTask, updateTask, snoozeTask, tasksView, handleTaskButton, taskLine, realDate, taskTools } from '../src/tasks.js';
 import { fileReceipt, handleReceiptButton, cardButtons } from '../src/receipts.js';
 
 let tmp: string;
@@ -104,4 +104,23 @@ test('ideas: card with ➕ buttons; a tap adds the task once', async () => {
   await offerIdeas([{ title: 'b' + 'x' }]); await offerIdeas([{ title: 'ccc' }]);
   assert.match(await offerIdeas([{ title: 'ddd' }]), /Enough ideas/);
   initIdeas(null);
+});
+
+test('parcels: the shop\'s and the carrier\'s mails keep one entry up to date', () => {
+  const now = new Date('2026-12-14T12:00:00');
+  const parcels = () => listTasks().filter(t => t.source?.startsWith('parcel:')).map(t => [t.title, t.due]);
+  trackParcel({ shop: 'Zalando', status: 'shipped' }, now);
+  trackParcel({ shop: 'zalando', status: 'shipped', tracking: 'JJD0001234', eta: '2026-12-16' }, now);
+  assert.deepEqual(parcels(), [['Parcel from Zalando (…1234)', '2026-12-16']]);
+  trackParcel({ shop: 'DHL', status: 'today', tracking: 'JJD0001234' }, now);
+  assert.deepEqual(parcels(), [['Parcel from Zalando (…1234), arrives today', '2026-12-14']]);
+  trackParcel({ shop: 'Zalando', status: 'shipped', tracking: 'JJD0009999' }, now);
+  assert.equal(parcels().length, 2, 'a second parcel of the same shop');
+  trackParcel({ shop: 'DHL', status: 'pickup', tracking: 'JJD0001234' }, now);
+  assert.deepEqual(parcels().find(p => p[0]!.includes('1234')), ['Parcel from Zalando (…1234), ready for pickup', null]);
+  trackParcel({ shop: 'DHL', status: 'delivered', tracking: 'JJD0001234' }, now);
+  assert.deepEqual(parcels(), [['Parcel from Zalando (…9999)', null]]);
+  assert.equal(trackParcel({ shop: 'Unknown', status: 'delivered' }, now), null, 'delivered, never seen before');
+  trackParcel({ shop: 'Other', status: 'delivered' }, new Date('2027-01-20T12:00:00'));
+  assert.equal(parcels().length, 0, 'a parcel nobody reports on leaves the list after a month');
 });

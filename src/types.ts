@@ -1,5 +1,5 @@
 import * as z from 'zod';
-import { DEFAULT_MODEL, VALID_MODELS, isValidModel } from './provider.js';
+import { DEFAULT_MODEL, VALID_MODELS, currentModel, isValidModel } from './provider.js';
 
 export { VALID_MODELS };
 
@@ -241,7 +241,7 @@ export function normalizeSettings(raw: unknown): { settings: CakeSettings; issue
 
   const settings: CakeSettings = { ...DEFAULT_SETTINGS };
   for (const key of Object.keys(DEFAULT_SETTINGS) as Array<keyof CakeSettings>) {
-    const value = source[key];
+    const value = key === 'model' && typeof source.model === 'string' ? currentModel(source.model) : source[key];
     if (value === undefined || value === null) continue;
     const result = CakeSettingsSchema.shape[key].safeParse(value);
     if (result.success) {

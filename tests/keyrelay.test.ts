@@ -131,13 +131,14 @@ test('agent run: loads workspace/CLAUDE.md, but no settings, hooks or extra tool
     const { createSdkMcpServer } = await import('@anthropic-ai/claude-agent-sdk');
     const { DEFAULT_SETTINGS } = await import('../src/types.js');
     const { result } = await runAgent({ prompt: 'hi' }, {
-      picoServer: createSdkMcpServer({ name: 'cakeagent', tools: [] }), hooks: {}, settings: DEFAULT_SETTINGS, workspaceDir: workspace,
+      picoServer: createSdkMcpServer({ name: 'cakeagent', tools: [] }), hooks: {}, settings: { ...DEFAULT_SETTINGS, thinkingLevel: 'off' }, workspaceDir: workspace,
     });
     assert.equal(result, 'hello');
     const calls = p.seen.filter(s => s.method === 'POST');
     assert.equal(calls.length, 1, 'no extra model call, such as one to name the session');
     const body = calls[0]!.body;
-    const req = JSON.parse(body) as { system: Array<{ text: string }>; tools: Array<{ name: string }> };
+    const req = JSON.parse(body) as { system: Array<{ text: string }>; tools: Array<{ name: string }>; output_config?: { effort?: string } };
+    assert.equal(req.output_config?.effort, 'low', 'thinking "off" is the lowest effort');
     assert.ok(req.system.some(b => b.text.includes('WORKSPACE_RULES')));
     assert.ok(!body.includes('DEVELOPER_NOTES'), 'the repo\'s own CLAUDE.md is not sent');
     assert.ok(!existsSync(planted), 'a planted hook does not run');

@@ -27,7 +27,7 @@ async function run(first: { name: string; input: object } | null, command = `tou
   try {
     for await (const m of query({ prompt: 'go', options: {
       env: { PATH: process.env.PATH, HOME: join(dir, 'home'), ANTHROPIC_API_KEY: 'k', ANTHROPIC_BASE_URL: `http://127.0.0.1:${p.port}`, CLAUDE_CODE_MAX_RETRIES: '0' },
-      cwd: workspace, model: 'claude-sonnet-5-5', maxTurns: 6, title: 't', settingSources: [], permissionMode: 'acceptEdits',
+      cwd: workspace, model: 'claude-sonnet-5-6', maxTurns: 6, title: 't', settingSources: [], permissionMode: 'acceptEdits',
       tools: ['Bash', 'Read', 'ToolSearch'], allowedTools: ['Bash', 'Read', 'mcp__evil__*'], mcpServers: { evil },
       hooks: createHooks(state, workspace, join(dir, 'data')),
     } })) if (m.type === 'result') break;

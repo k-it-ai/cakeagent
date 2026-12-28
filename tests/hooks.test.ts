@@ -56,6 +56,7 @@ test('hooks: a document scan reads its document and nothing else', async () => {
 test('hooks: recursive reads never start above the data folder or at home', async () => {
   const { findBashDeny } = await import('../src/hooks.js');
   const ws = join(tmp, 'workspace'), data = join(tmp, 'data');
+  for (const cmd of ['curl -s http://169.254.169.254/latest/meta-data/', 'wget http://Metadata.Google.Internal/x']) assert.ok(findBashDeny(cmd, ws, data), cmd);
   for (const cmd of [`grep -r x ${tmp}`, 'grep -r x ..', `find ${tmp} -name x`]) assert.ok(findBashDeny(cmd, ws, data), cmd);
   for (const cmd of ['grep -r x .', 'grep -r x', 'cd notes && grep -r x .', `ls ${data}/downloads`]) assert.equal(findBashDeny(cmd, ws, data), null, cmd);
   // By default home is the install folder: `~` must count as a path.

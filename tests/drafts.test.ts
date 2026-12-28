@@ -4,9 +4,9 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { initDb, closeDb } from '../src/store.js';
-import { initDrafts, proposeMail, proposeInvite, handleCardButton, CARD_PART } from '../src/drafts.js';
+import { initDrafts, proposeMail, proposeInvite, offerMailEvent, handleCardButton, CARD_PART } from '../src/drafts.js';
 import { markdownToHtml } from '../channels/telegram.js';
-import { buildEventIcs, freeSlots } from '../src/connectors/calendar.js';
+import { freeSlots } from '../src/connectors/calendar.js';
 import type { OutgoingMail } from '../src/connectors/mail.js';
 import type { CalendarEvent } from '../src/connectors/calendar.js';
 
@@ -17,6 +17,14 @@ const plain: string[] = [];
 const sent: OutgoingMail[] = [];
 const events: Array<{ summary: string; uid: string }> = [];
 let failNext = false;
+let file: string | null = null;
+const saved = new Map<string, string>();
+let calendar: typeof homeCalendar | null = null;
+const homeCalendar = {
+  save: async (uid: string, ics: string) => { saved.set(uid, ics); return 'Home'; },
+  remove: async (uid: string) => saved.delete(uid),
+  overlapping: async () => ['Dentist'],
+};
 before(() => {
   tmp = mkdtempSync(join(tmpdir(), 'cakeagent-drafts-'));
   initDb(tmp);
@@ -27,7 +35,8 @@ before(() => {
     sendMail: async (m) => { if (failNext) { failNext = false; throw new Error('SMTP down'); } sent.push(m); return '<id@x>'; },
     addEvent: async (e) => { events.push({ summary: e.summary, uid: e.uid }); return 'Home'; },
     ownerAddress: () => 'me@example.com',
-    buildIcs: buildEventIcs,
+    calendarFile: async () => file,
+    calendar: () => calendar,
   });
 });
 after(() => { initDrafts(null); closeDb(); rmSync(tmp, { recursive: true, force: true }); });
@@ -174,4 +183,69 @@ test('cards: characters nobody would see are written out, emoji stay', async () 
   assert.equal(visible('a\u200Bb\u202Ec\tx\r\ny'), 'a⟨U+200B⟩b⟨U+202E⟩c\tx\ny');
   for (const plainText of ['👩‍💻 ❤️ 👍🏽 1️⃣ Grüße, 你好', 'א ב']) assert.equal(visible(plainText), plainText);
   await assert.rejects(proposeMail({ to: ['a@example.com'], subject: secret.repeat(250), body: 'x' }), /too long for a card/);
+});
+
+const invite = (o: { method?: string; seq?: number; start?: string; extra?: string } = {}) => ['BEGIN:VCALENDAR', `METHOD:${o.method ?? 'REQUEST'}`, 'BEGIN:VEVENT', 'UID:team-1@corp.example',
+  `SEQUENCE:${o.seq ?? 0}`, 'SUMMARY:Team sync', `DTSTART:${o.start ?? '20301215T100000Z'}`, 'DTEND:20301215T110000Z', 'ORGANIZER;CN=Bob:mailto:bob@corp.example',
+  'ATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:me@example.com', ...(o.extra ? [o.extra] : []), 'END:VEVENT', 'END:VCALENDAR'].join('\r\n');
+const from = { uid: 5, from: 'Bob <bob@corp.example>', sender: 'bob@corp.example', calPart: '2' };
+const last = () => cards.at(-1)!;
+const tap = (button: string) => handleCardButton(`${last().data[0]!.slice(0, -1)}${button}`, cards.length);
+
+test('event card: an invitation is answered to the organizer and saved', async () => {
+  calendar = homeCalendar;
+  file = invite();
+  assert.equal(await offerMailEvent(from), true);
+  assert.match(last().text, /\*Invitation\*\n```\nTeam sync\nSun, 15 Dec 2030, .*From: Bob <bob@corp\.example>\n⚠️ At the same time: Dentist/s);
+  assert.equal(await offerMailEvent(from), false, 'the same invitation again: no second card');
+  const n = sent.length;
+  failNext = true;
+  const failed = await tap('y');
+  assert.match(failed.text, /Not sent: SMTP down/);
+  assert.equal(failed.buttons!.flat().length, 3, 'can try again');
+  assert.equal(saved.size, 0);
+  assert.match((await tap('y')).toast, /Accepted, the organizer knows · in Home/);
+  assert.equal(sent.length, n + 1);
+  assert.deepEqual(sent.at(-1)!.to, ['bob@corp.example']);
+  assert.match(sent.at(-1)!.icalEvent!, /METHOD:REPLY[\s\S]*UID:team-1@corp\.example[\s\S]*ATTENDEE;PARTSTAT=ACCEPTED:mailto:me@example\.com/);
+  assert.doesNotMatch(saved.get('team-1@corp.example')!, /ATTENDEE|ORGANIZER|METHOD/, 'the calendar server has nobody to write to');
+  assert.equal((await tap('n')).toast, 'Already accepted');
+});
+
+test('event card: a changed invitation replaces the open card, a cancellation removes the event', async () => {
+  file = invite({ seq: 1 });
+  assert.equal(await offerMailEvent(from), true);
+  file = invite({ seq: 2 });
+  assert.equal(await offerMailEvent(from), true);
+  assert.match(edits.at(-1)!, /Replaced by a newer version/);
+  assert.match((await tap('n')).toast, /Declined, the organizer knows · removed from your calendar/);
+  saved.set('team-1@corp.example', 'x');
+  file = invite({ method: 'CANCEL', seq: 3 });
+  assert.equal(await offerMailEvent(from), true);
+  const n = sent.length;
+  assert.match((await tap('y')).toast, /Removed/);
+  assert.equal(saved.size, 0);
+  assert.equal(sent.length, n, 'nobody is written to');
+});
+
+test('event card: no card for the past, for answers, or for the owner\'s own invitation', async () => {
+  const cardsBefore = cards.length;
+  for (const f of [invite({ seq: 9, start: '20201215T100000Z' }).replace('20301215T11', '20201215T11'), invite({ method: 'REPLY', seq: 9 }),
+    invite({ seq: 9 }).replace('ORGANIZER;CN=Bob:mailto:bob@corp.example', 'ORGANIZER:mailto:Me@example.com'), 'not a calendar', '']) {
+    file = f;
+    assert.equal(await offerMailEvent(from), false, f.slice(0, 40));
+  }
+  assert.equal(cards.length, cardsBefore);
+});
+
+test('event card: a booking read from a mail goes into the calendar once', async () => {
+  const mailed = { uid: 6, from: 'Hotel <no-reply@hotel.example>', sender: 'no-reply@hotel.example' };
+  const stay = { title: 'Hotel Roma', start: '2030-05-10', end: '2030-05-12', place: 'Via Roma 1' };
+  assert.equal(await offerMailEvent(mailed, stay), true);
+  assert.match(last().text, /Hotel Roma\nFri, 10 May 2030 – Sun, 12 May 2030\nWhere: Via Roma 1/);
+  assert.equal(await offerMailEvent(mailed, { ...stay, title: 'Your stay in Rome' }), false, 'the reminder about it');
+  assert.match((await tap('y')).toast, /Added to Home/);
+  assert.match([...saved.values()].at(-1)!, /DTSTART;VALUE=DATE:20300510\r\nDTEND;VALUE=DATE:20300513/);
+  calendar = null;
+  assert.equal(await offerMailEvent(mailed, { ...stay, start: '2030-06-10', end: undefined }), false, 'no calendar, no card');
 });

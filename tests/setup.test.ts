@@ -9,7 +9,7 @@ import { initVaultWithKey } from '../src/vault.js';
 import { configValue, setConfig, setSecret } from '../src/secrets.js';
 import { parseJobResult, summarizeLog, isJobName, onJobDone, watchPendingJob } from '../src/jobs.js';
 import { STT_MODELS } from '../src/types.js';
-import { mailPreset, validHost, validCaldavUrl } from '../src/connectors/setup.js';
+import { mailPreset, validHost, validDavUrl } from '../src/connectors/setup.js';
 import { parseQuestion, canAutoAnswer, callbackQuery, driveSetupTools, swapSections, versionAtLeast, remoteSection, rcloneError, driveReminder } from '../src/connectors/drivesetup.js';
 import { driveConfigured, driveWritable } from '../src/connectors/drive.js';
 
@@ -81,10 +81,10 @@ test('mail setup: server names must be public names', () => {
   for (const h of ['localhost', 'nas.local', 'mail.internal', '10.0.0.5', '127.0.0.1', 'exa mple.org', 'x', 'a..b']) {
     assert.ok(!validHost(h), h);
   }
-  assert.ok(validCaldavUrl('https://caldav.icloud.com'));
-  assert.ok(!validCaldavUrl('http://caldav.icloud.com'));
-  assert.ok(!validCaldavUrl('https://user:pw@caldav.icloud.com'));
-  assert.ok(!validCaldavUrl('https://192.168.1.2/dav'));
+  assert.ok(validDavUrl('https://caldav.icloud.com'));
+  assert.ok(!validDavUrl('http://caldav.icloud.com'));
+  assert.ok(!validDavUrl('https://user:pw@caldav.icloud.com'));
+  assert.ok(!validDavUrl('https://192.168.1.2/dav'));
 });
 
 test('drive setup: rclone questions', () => {

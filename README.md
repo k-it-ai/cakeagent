@@ -74,7 +74,7 @@ You do not need SSH again. Tell the agent what you want and it walks you through
 
 | Say | What happens |
 |-----|--------------|
-| "Connect my mail" | It fills in the server settings for common providers, asks for the app password with a secure prompt (your message is deleted at once), tests the login and shows you a card to confirm. Calendar works the same way. |
+| "Connect my mail" | It fills in the server settings for common providers, asks for the app password with a secure prompt (your message is deleted at once), tests the login and shows you a card to confirm. Calendar and contacts work the same way. |
 | "Connect my Google Drive" (or Dropbox, OneDrive, iCloud Drive/Photos, Nextcloud) | It sends you the sign-in link. After you sign in, the browser lands on a page that does not load — copy that address and send it back. iCloud asks for your regular Apple ID password (app-specific passwords do not work) and the code Apple sends; turn on *Access iCloud Data on the Web* first (iPhone: Settings → Apple Account → iCloud). Apple makes rclone sign in again every 30 days; the agent reminds you a few days before. iCloud Photos is read-only, so receipts and backups need one of the other drives (one drive at a time). |
 | "Turn on the backup" | Needs the drive. You make up a backup password in your password manager and send it once; the first backup starts right away. |
 | "Restore the backup" | Lists the snapshots; you pick one and confirm with a button. |
@@ -180,7 +180,14 @@ With mail set up, the agent watches your inbox (IMAP IDLE — push, not polling)
 
 Urgent mail arrives right away, important mail as a silent message, the rest goes into the morning digest. Quiet hours (default 22–7) hold everything but urgent mail. Each alert has 👍 / 👎 / "always" buttons; the agent learns from them.
 
-It can search and read mail, save attachments, draft replies and send from your own address. **Every mail comes to you as a draft card first** — 📤 Send / ✏️ Edit / 🗑 Discard. Your tap sends it exactly as shown; Edit means you tell the agent what to change and get a new card. Calendar (CalDAV) gives it your events and lets it add new ones. "Set up a call with Anna next week" gives you an **invite card** with three free times from your calendar; a tap sends a real calendar invitation (.ics) and adds the event to your calendar. Cloud files go through rclone; uploads ask first.
+Some mails get more than an alert (these cards come without a sound, also in quiet hours):
+
+- **Invitations** — a card with the time, clashes with your calendar and ✅ Accept / ❔ Maybe / ❌ Decline. The organizer gets a real answer and the event goes into your calendar. Changes and cancellations are handled too.
+- **Bookings** — flights, trains, hotels, tables and appointments come as a card; one tap adds them to your calendar.
+- **Parcels** — tracked on your task list from "shipped" to "delivered", also when shop and carrier both write. Today's parcels and those to pick up are in the morning brief.
+- **Newsletters** — "show my newsletters" lists them by how often they write; a tap unsubscribes (one-click where the sender offers it, else a short mail, else the link for you).
+
+It can search and read mail, save attachments, draft replies and send from your own address. **Every mail comes to you as a draft card first** — 📤 Send / ✏️ Edit / 🗑 Discard. Your tap sends it exactly as shown; Edit means you tell the agent what to change and get a new card. Calendar (CalDAV) gives it your events and lets it add new ones. "Set up a call with Anna next week" gives you an **invite card** with three free times from your calendar; a tap sends a real calendar invitation (.ics) and adds the event to your calendar. Contacts (CardDAV, read-only) let it find addresses and numbers by name and bring up birthdays. Cloud files go through rclone; uploads ask first.
 
 **Mail routines** — standing instructions such as "when the bank sends a statement, file it" or "when Anna writes, put her requests on my list". You confirm each routine on a card. A routine only runs for mail whose sender your mail provider verified (DMARC/DKIM), at most 10 times a day, and anything outgoing still asks you.
 
@@ -291,7 +298,7 @@ CakeAgent:  Installed. Available now.
 | `update_memory` / `read_memory` / `rewrite_memory` | Topic memory |
 | `search_messages` | Search past conversations |
 | `list_audit_events` | What was blocked, approved or installed |
-| `connect_mail` / `connect_calendar` / `connect_drive` | Connect mail, calendar and a cloud drive from the chat |
+| `connect_mail` / `connect_calendar` / `connect_contacts` / `connect_drive` | Connect mail, calendar, contacts and a cloud drive from the chat |
 | `setup_backup` / `restore_backup` | Encrypted backup to your drive; restore a snapshot |
 | `server_job` | Root jobs on a button: update, browser, privilege split, cloud tools, voice |
 | `ask_owner` | Ask you a yes/no question with buttons and wait for the answer |
@@ -305,7 +312,9 @@ CakeAgent:  Installed. Available now.
 | `set_persona` | Change the agent's name, avatar (three drafts to pick from) and bot description |
 | `scan_document` / `file_receipt` / `list_receipts` / `export_receipts` / `delete_receipt` | Receipt archive |
 | `list_mail` / `search_mail` / `read_mail` / `save_mail_attachment` / `draft_mail` / `send_mail` / `move_mail` | Mail (when set up); `send_mail` shows a draft card |
-| `calendar_list` / `calendar_add` | Calendar (when set up) |
+| `newsletters` | Who sends you newsletters, with unsubscribe buttons (mail) |
+| `calendar_list` / `calendar_add` | Calendar (when set up); the list also shows birthdays |
+| `find_contact` | Look someone up in your address book (when set up) |
 | `drive_list` / `drive_download` / `drive_upload` | Cloud files via rclone (when set up) |
 | `save_address` / `get_address` / `list_saved` / `forget_saved` | Encrypted saved details |
 | `watch_digest` / `watch_rule` | Mail alerts and rules |

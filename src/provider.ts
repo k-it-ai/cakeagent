@@ -1,21 +1,27 @@
 // Which backend the agent talks to, and the model ids that backend expects.
 //
-// Settings always store a canonical Claude id ("claude-sonnet-5-5"). The
-// OpenRouter backend expects "anthropic/claude-sonnet-5.5"; providerModelId()
+// Settings always store a canonical Claude id ("claude-sonnet-5-6"). The
+// OpenRouter backend expects "anthropic/claude-sonnet-5.6"; providerModelId()
 // translates so switching backends never invalidates settings.
 
 export type Provider = 'subscription' | 'api' | 'openrouter';
 
 export const MODELS = {
   haiku: 'claude-haiku-5-5',
-  sonnet: 'claude-sonnet-5-5',
-  opus: 'claude-opus-5-5',
+  sonnet: 'claude-sonnet-5-6',
+  opus: 'claude-opus-5-6',
 } as const;
 
 export const DEFAULT_MODEL = MODELS.sonnet;
 export const FAST_MODEL = MODELS.haiku;
 
 export const VALID_MODELS = new Set<string>(Object.values(MODELS));
+
+/** A Claude id saved by an earlier version → today's model of that family. */
+export function currentModel(model: string): string {
+  const family = /^claude-(haiku|sonnet|opus)-/.exec(model)?.[1] as keyof typeof MODELS | undefined;
+  return family ? MODELS[family] : model;
+}
 
 // An OpenRouter slug such as "openai/gpt-6-luna". Only accepted when the
 // backend is OpenRouter; Claude Code itself is only guaranteed to work with
