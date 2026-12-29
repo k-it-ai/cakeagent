@@ -670,7 +670,7 @@ test('readFileNoFollow: reads the file it checks; links, folders and pipes are r
 
 test('safeFetch redirects: credentials stay with their origin; 303 becomes a GET', async () => {
   const { redirectInit } = await import('../src/security.js');
-  const init = { method: 'POST', body: '{"x":1}', headers: { Authorization: 'Bearer t', Cookie: 'c=1', 'Content-Type': 'application/json' } };
+  const init = { method: 'POST', body: '{"x":1}', headers: { Authorization: 'Bearer t', Cookie: 'c=1', 'X-Access-Token': 'k', 'Content-Type': 'application/json' } };
   const same = redirectInit(307, 'https://mcp.example.com/a', 'https://mcp.example.com/b', init);
   assert.equal(new Headers(same.headers).get('authorization'), 'Bearer t');
   assert.equal(same.method, 'POST');
@@ -678,6 +678,7 @@ test('safeFetch redirects: credentials stay with their origin; 303 becomes a GET
   const other = redirectInit(307, 'https://mcp.example.com/a', 'https://evil.example.net/b', init);
   assert.equal(new Headers(other.headers).get('authorization'), null);
   assert.equal(new Headers(other.headers).get('cookie'), null);
+  assert.equal(new Headers(other.headers).get('x-access-token'), null);
   assert.equal(new Headers(other.headers).get('content-type'), 'application/json');
   const seeOther = redirectInit(303, 'https://a.example.com/', 'https://a.example.com/done', init);
   assert.equal(seeOther.method, 'GET');

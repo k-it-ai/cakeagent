@@ -17,7 +17,8 @@ import * as mail from './mail.js';
 import * as cal from './calendar.js';
 import { birthdaysBetween, contactLine, contactsConfigured, listContacts, searchContacts } from './contacts.js';
 import * as drive from './drive.js';
-import { draftsReady, proposeMail, proposeInvite } from '../drafts.js';
+import { draftsReady, proposeMail, proposeInvite, sendWithoutAsking } from '../drafts.js';
+import { useStanding } from '../rules.js';
 import { toolText as text, type ToolText } from '../types.js';
 
 
@@ -197,9 +198,13 @@ export function connectorTools(ctx: ConnectorContext) {
           const m = { to: a.to, cc: a.cc, subject: a.subject, body: a.body, ...thread };
           if (!draftsReady()) return text('Sending mail needs the Telegram chat (draft cards).');
           try {
-            await proposeMail(m);
+            if (!state.tainted && m.to.length === 1 && !m.cc?.length && useStanding('send_mail', m.to[0]!)) {
+              await sendWithoutAsking(m);
+              return text('Sent (the owner allowed mail to this address without asking).');
+            }
+            await proposeMail(m, { replyToUid: a.replyToUid });
             return text('Shown to the owner as a draft card. It is sent when they tap 📤 Send — nothing more to do now.');
-          } catch (err) { return fail('Showing the draft', err); }
+          } catch (err) { return fail('Sending or showing the mail', err); }
         },
       ),
       tool(

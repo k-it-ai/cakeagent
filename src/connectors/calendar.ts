@@ -15,6 +15,8 @@ export interface CalendarEvent {
   end?: string;
   allDay: boolean;
   location?: string;
+  /** Mail addresses of the organizer and the guests, if any (the owner's included). */
+  people?: string[];
 }
 
 export const calendarConfigured = (env = process.env) => davConfigured('caldav', env);
@@ -37,11 +39,15 @@ function calName(cal: DAVCalendar): string {
   return typeof cal.displayName === 'string' ? cal.displayName : cal.url;
 }
 
-/** The properties of each VEVENT; of a repeated one (ATTENDEE) only the first. */
+/** The properties of each VEVENT; of a repeated one only the first, but every ATTENDEE, one per line. */
 export function parseIcsEvents(ics: string): Array<Record<string, { value: string; params: string }>> {
   return eventLines(textLines(ics)).map(lines => {
     const ev: Record<string, { value: string; params: string }> = {};
-    for (const l of lines) ev[l.name] ??= { value: unescapeText(l.value), params: l.params };
+    for (const l of lines) {
+      const same = ev[l.name];
+      if (!same) ev[l.name] = { value: unescapeText(l.value), params: l.params };
+      else if (l.name === 'ATTENDEE') same.value += `\n${unescapeText(l.value)}`;
+    }
     return ev;
   });
 }
@@ -115,6 +121,9 @@ export function timeLabel(start: string, end: string | undefined, allDay: boolea
   return `${day(s)}, ${time(s)}${e > s ? ` – ${sameDay ? '' : `${day(e)}, `}${time(e)}` : ''}${unknown}`;
 }
 
+const peopleIn = (...parts: Array<string | undefined>) =>
+  [...new Set(parts.join('\n').toLowerCase().match(/[^\s:<>(),;"@]+@[a-z0-9.-]+\.[a-z]{2,}/g) ?? [])].slice(0, 10);
+
 export async function listEvents(fromIso: string, toIso: string): Promise<CalendarEvent[]> {
   const c = await davClient('caldav');
   const out: CalendarEvent[] = [];
@@ -127,6 +136,9 @@ export async function listEvents(fromIso: string, toIso: string): Promise<Calend
         if (!ev.DTSTART) continue;
         const start = icsDate(ev.DTSTART.value, ev.DTSTART.params);
         const end = ev.DTEND ? icsDate(ev.DTEND.value, ev.DTEND.params) : undefined;
+        // Our own invitations keep the guests as a line in the notes.
+        const invited = /^Invited: (.+)$/m.exec(ev.DESCRIPTION?.value ?? '')?.[1];
+        const people = peopleIn(ev.ORGANIZER?.value, ev.ATTENDEE?.value, invited);
         out.push({
           calendar: calName(cal),
           uid: ev.UID?.value ?? '',
@@ -135,6 +147,7 @@ export async function listEvents(fromIso: string, toIso: string): Promise<Calend
           end: end?.iso,
           allDay: start.allDay,
           location: ev.LOCATION?.value,
+          ...(people.length ? { people } : {}),
         });
       }
     }

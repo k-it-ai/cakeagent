@@ -11,7 +11,8 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { initDb } from '../src/store.js';
 import { initVaultWithKey, vaultGet } from '../src/vault.js';
-import { callbackParams, finishSignIn, forgetSignIn, hasSignIn, startSignIn, VaultAuth } from '../src/mcpauth.js';
+import { callbackParams, connectWithKey, finishSignIn, isKeyRef, forgetSignIn, hasSignIn, startSignIn, VaultAuth } from '../src/mcpauth.js';
+import { setSecret } from '../src/secrets.js';
 import { parseConf, relayServers } from '../src/mcpproxy.js';
 import { registryLine } from '../src/tools.js';
 
@@ -55,7 +56,7 @@ before(async () => {
         : json(400, { error: 'invalid_grant' });
     }
     if (url.pathname === '/mcp') {
-      const auth = req.headers.authorization ?? '';
+      const auth = req.headers['x-api-key'] === 'key-123456' ? 'Bearer tok-1' : req.headers.authorization ?? '';
       if (!['Bearer tok-1', 'Bearer tok-2'].includes(auth)) {
         return json(401, { error: 'invalid_token' },
           { 'www-authenticate': `Bearer resource_metadata="${base}/.well-known/oauth-protected-resource/mcp"` });
@@ -154,6 +155,22 @@ test('hosted servers: https only, always relayed; local ones left to Claude Code
   const out = relayServers({ notion: { type: 'http', url: 'https://mcp.notion.com/mcp', oauth: true }, pkg: local }, null);
   assert.equal((out.notion as { type: string }).type, 'sdk');
   assert.deepEqual(out.pkg, local);
+});
+
+test('hosted server with a key: sent in the header it wants, only its name is saved', async () => {
+  const key = { secret: 'mcp_fake_key' };
+  await assert.rejects(connectWithKey(`${base}/mcp`, 'streamable-http', key, plainFetch), /ask_secret/);
+  setSecret('mcp_fake_key', 'tok-1');
+  assert.equal(await connectWithKey(`${base}/mcp`, 'streamable-http', key, plainFetch), 2);
+  setSecret('mcp_fake_key', 'key-123456');
+  assert.equal(await connectWithKey(`${base}/mcp`, 'streamable-http', { ...key, header: 'X-API-Key' }, plainFetch), 2);
+  await assert.rejects(connectWithKey(`${base}/mcp`, 'streamable-http', key, plainFetch), 'a wrong key is refused');
+  const conf = { type: 'http', url: 'https://mcp.example.com/mcp', key };
+  assert.deepEqual(parseConf(conf), conf);
+  for (const bad of [{ secret: 'mail_password' }, { secret: 'mcp_x', header: 'Host' }, { secret: 'mcp_x', header: 'X-Key\r\nA' }, 'mcp_x', null]) {
+    assert.ok(!isKeyRef(bad), JSON.stringify(bad));
+    if (bad) assert.equal(parseConf({ ...conf, key: bad }), null);
+  }
 });
 
 test('registry line shows version, pinned packages with their settings, hosted URLs', () => {

@@ -85,7 +85,16 @@ test('connect_service: a name already in use never goes to another address', asy
   assert.equal(t.cards(), 0);
 });
 
+test('connect_service: only integration keys, and the card names key and address', async () => {
+  const start = { step: 'start', name: 'serpapi', url: 'https://mcp.serpapi.example/mcp' };
+  const t = await toolIn('connect_service', false);
+  assert.match(await t.call({ ...start, key: 'mail_password' }), /Only keys stored for integrations/);
+  assert.match(await t.call({ ...start, key: 'mcp_serpapi_key' }), /ask_secret it first/);
+  assert.equal(t.cards(), 0);
+});
+
 test('install_tool: only keys stored for integrations go to a package', async () => {
+  await resetLimits();
   const t = await toolIn('install_tool', true);
   const r = await t.call({ name: 'gitlab', command: 'npx', args: ['-y', '@example/gitlab-mcp'], env: { GITLAB_TOKEN: 'vault:mail_password' } });
   assert.match(r, /Only keys stored for integrations/);

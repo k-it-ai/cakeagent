@@ -49,13 +49,13 @@ export function storedMessageTaint(m: { sender_name?: string | null; content?: s
 /** Tools whose results are untrusted outside content. */
 export function taintSource(toolName: string): string | null {
   if (toolName === 'WebFetch' || toolName === 'WebSearch') return 'the web';
-  if (toolName === 'mcp__cakeagent__web_fetch') return 'the web';
+  if (toolName === 'mcp__cakeagent__web_fetch' || toolName === 'mcp__cakeagent__flight_prices') return 'the web';
   if (toolName === 'mcp__cakeagent__search_mcp_registry') return 'the web';
   if (/^mcp__cakeagent__(read_mail|search_mail|list_mail|save_mail_attachment|watch_digest|calendar_list|find_contact|browse)$/.test(toolName)) return 'mail, calendar or the browser';
   if (toolName === 'mcp__cakeagent__list_calls') return 'a phone call transcript';
   // Stored text that came from outside: scanned documents (also mailed
   // invoices filed without a run), receipts, tasks a routine added, drive files.
-  if (/^mcp__cakeagent__(scan_document|list_receipts|find_subscriptions|task_list|drive_list|drive_download|list_audit_events)$/.test(toolName)) return 'a stored document or list';
+  if (/^mcp__cakeagent__(scan_document|list_receipts|find_subscriptions|task_list|drive_list|drive_download|list_audit_events|project)$/.test(toolName)) return 'a stored document or list';
   if (toolName.startsWith('mcp__') && !toolName.startsWith('mcp__cakeagent__')) return 'an external integration';
   return null;
 }

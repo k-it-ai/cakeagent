@@ -1,4 +1,5 @@
-// Hosted MCP servers (Notion, Linear, Atlassian, …) that sign in with OAuth.
+// Hosted MCP servers (Notion, Linear, Atlassian, …) that sign in with OAuth, or
+// take a key the owner stored (connectWithKey).
 //
 // After sign-in the provider sends the browser to a loopback address. Nothing
 // listens there on the owner's phone, so the page fails to load; the owner
@@ -16,6 +17,7 @@ import { UnauthorizedError, type OAuthClientProvider } from '@modelcontextprotoc
 import type { OAuthClientInformationMixed, OAuthClientMetadata, OAuthTokens } from '@modelcontextprotocol/sdk/shared/auth.js';
 import type { FetchLike } from '@modelcontextprotocol/sdk/shared/transport.js';
 import { safeFetch } from './security.js';
+import { getSecret } from './secrets.js';
 import { vaultDelete, vaultGet, vaultSet } from './vault.js';
 
 const REDIRECT_URL = 'http://127.0.0.1:53683/callback';
@@ -32,6 +34,36 @@ export function remoteTransport(url: string, kind: Transport, opts: { headers?: 
   return kind === 'sse'
     ? new SSEClientTransport(new URL(url), common)
     : new StreamableHTTPClientTransport(new URL(url), common);
+}
+
+/** A stored key a hosted server gets with every request; .mcp.json holds only its name. */
+export interface KeyRef { secret: string; header?: string }
+const KEY_HEADER_RE = /^(?=[\w-]*(?:key|token|auth))[A-Za-z][A-Za-z0-9-]{1,60}$/i;
+
+/** Only keys stored for integrations, only in a header made for keys. */
+export function isKeyRef(k: unknown): k is KeyRef {
+  const r = k as Partial<KeyRef> | null;
+  return !!r && typeof r === 'object' && typeof r.secret === 'string' && /^mcp_[a-z0-9_]{1,36}$/.test(r.secret) &&
+    (r.header === undefined || (typeof r.header === 'string' && KEY_HEADER_RE.test(r.header)));
+}
+
+export function keyHeaders(k: KeyRef): Record<string, string> | null {
+  const value = getSecret(k.secret);
+  if (!value) return null;
+  return k.header && !/^authorization$/i.test(k.header) ? { [k.header]: value } : { Authorization: `Bearer ${value}` };
+}
+
+/** Try a server with the owner's key: how many tools it offers. `fetch` only for tests. */
+export async function connectWithKey(url: string, kind: Transport, key: KeyRef, fetch?: FetchLike): Promise<number> {
+  const headers = keyHeaders(key);
+  if (!headers) throw new Error(`no stored key "${key.secret}": ask_secret it first`);
+  return countTools(remoteTransport(url, kind, { headers, fetch }));
+}
+
+async function countTools(transport: ReturnType<typeof remoteTransport>): Promise<number> {
+  const client = new Client({ name: 'cakeagent', version: '1.0.0' });
+  await client.connect(transport);
+  try { return (await client.listTools()).tools.length; } finally { await client.close().catch(() => {}); }
 }
 
 interface Saved { client?: OAuthClientInformationMixed; tokens?: OAuthTokens }
@@ -90,24 +122,14 @@ export class VaultAuth implements OAuthClientProvider {
 interface Pending { state: string; transport: StreamableHTTPClientTransport | SSEClientTransport; url: string; kind: Transport; expires: number; fetch?: FetchLike }
 const pending = new Map<string, Pending>();
 
-async function countTools(url: string, kind: Transport, server: string, fetch?: FetchLike): Promise<number> {
-  const client = new Client({ name: 'cakeagent', version: '1.0.0' });
-  await client.connect(remoteTransport(url, kind, { authProvider: new VaultAuth(server), fetch }));
-  try { return (await client.listTools()).tools.length; } finally { await client.close().catch(() => {}); }
-}
-
 type StartResult = { connected: number } | { link: string; host: string };
 
 /** Connect, or return the provider's sign-in link when the server asks for one. `fetch` only for tests. */
 export async function startSignIn(server: string, url: string, kind: Transport, fetch?: FetchLike): Promise<StartResult> {
   const auth = new VaultAuth(server);
   const transport = remoteTransport(url, kind, { authProvider: auth, fetch });
-  const client = new Client({ name: 'cakeagent', version: '1.0.0' });
   try {
-    await client.connect(transport);
-    const n = (await client.listTools()).tools.length;
-    await client.close().catch(() => {});
-    return { connected: n };
+    return { connected: await countTools(transport) };
   } catch (err) {
     if (!(err instanceof UnauthorizedError) || !auth.authUrl || !auth.lastState) throw err;
     if (auth.authUrl.protocol !== 'https:') throw new Error('the server offered a sign-in page without https');
@@ -143,5 +165,5 @@ export async function finishSignIn(server: string, pasted: string): Promise<{ co
   if ('error' in r) { pending.delete(server); throw new Error(`the provider refused: ${r.error}`); }
   await p.transport.finishAuth(r.code);
   pending.delete(server);
-  return { connected: await countTools(p.url, p.kind, server, p.fetch), url: p.url, kind: p.kind };
+  return { connected: await countTools(remoteTransport(p.url, p.kind, { authProvider: new VaultAuth(server), fetch: p.fetch })), url: p.url, kind: p.kind };
 }

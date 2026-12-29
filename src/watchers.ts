@@ -20,9 +20,10 @@ import { untrustedBlock } from './security.js';
 import { ownerOkIfTainted } from './approvals.js';
 import { getDb, getKv, setKv, logAudit } from './store.js';
 import { log } from './logger.js';
-import { calendarPart, mailConfigured, newImapClient, readMails, moveMail, documentParts, displayName } from './connectors/mail.js';
+import { calendarPart, mailConfigured, newImapClient, readMails, moveMail, documentParts, displayName, NO_REPLY } from './connectors/mail.js';
 import type { DocPart } from './connectors/mail.js';
 import { calendarConfigured, eventMs, listEvents } from './connectors/calendar.js';
+import type { CalendarEvent } from './connectors/calendar.js';
 import { isoDay, realDate, trackParcel } from './tasks.js';
 import type { Parcel } from './tasks.js';
 import { noteNewsletter } from './unsubscribe.js';
@@ -47,7 +48,7 @@ export interface MailCandidate {
   calPart?: string;
 }
 
-interface TriageResult { uid: number; importance: Importance; summary: string; invoice?: boolean; parcel?: Parcel; booking?: Booking }
+interface TriageResult { uid: number; importance: Importance; summary: string; invoice?: boolean; parcel?: Parcel; booking?: Booking; reply?: boolean }
 
 export interface WatcherDeps {
   send(text: string, opts?: { silent?: boolean }): Promise<void>;
@@ -60,6 +61,10 @@ export interface WatcherDeps {
   onInvoice?(m: MailCandidate, itemId: number): void;
   /** A mail with a calendar file or a booking. True when a card was shown for it. */
   onEvent?(m: MailCandidate, booking: Booking | undefined, opts: { silent: boolean }): Promise<boolean>;
+  /** An important mail in which a person waits for the owner's answer. */
+  onReply?(m: MailCandidate): void;
+  /** An event that starts within the hour. */
+  onEventSoon?(e: CalendarEvent, startMs: number): void;
   /** Every new mail the owner has not muted (mail routines). */
   onMail?(m: MailCandidate): void;
 }
@@ -320,6 +325,7 @@ export class MailWatcher {
     ], ...(unsubscribe ? [[unsubscribe]] : [])], { silent }).catch(err =>
       log.warn({ context: 'watch-mail', err: (err as Error).message }, 'Push failed'));
     logAudit('watch_pushed', `mail #${m.uid} ${r.importance}`);
+    if (r.reply && settings.replyDrafts && scoreSignals(m) === 'candidate' && !NO_REPLY.test(m.sender)) this.deps.onReply?.(m);
   }
 }
 
@@ -342,7 +348,7 @@ export async function handleFeedback(data: string): Promise<string> {
 
 // --- Calendar reminders ---------------------------------------------------------
 
-export async function checkCalendar(deps: Pick<WatcherDeps, 'send' | 'isPaused'>, now = new Date()): Promise<number> {
+export async function checkCalendar(deps: Pick<WatcherDeps, 'send' | 'isPaused' | 'onEventSoon'>, now = new Date()): Promise<number> {
   const events = await listEvents(now.toISOString(), new Date(now.getTime() + 75 * 60_000).toISOString());
   let sent = 0;
   for (const e of events) {
@@ -355,6 +361,7 @@ export async function checkCalendar(deps: Pick<WatcherDeps, 'send' | 'isPaused'>
     if (getKv(key)) continue;
     setKv(key, String(now.getTime()));
     await deps.send(`📅 In ${mins} min: ${e.summary}${e.location ? ` — ${e.location}` : ''}`, { silent: true });
+    deps.onEventSoon?.(e, startMs);
     sent++;
   }
   return sent;
@@ -427,6 +434,7 @@ Label each email:
 
 ${items.map(m => `<email uid="${m.uid}">\nFrom: ${esc(m.from)}\nSubject: ${esc(m.subject)}\n${esc(m.snippet)}\n</email>`).join('\n')}
 
+Set "reply": true when a person wrote it to the owner and waits for their answer.
 Set "invoice": true when the email is an invoice, bill, receipt or order/payment confirmation for the owner.
 Add "parcel" when a parcel for the owner was sent, arrives today, can be picked up or was delivered (not for an order that has not been sent): {"shop": "who they bought from, else the carrier", "status": "shipped" | "today" | "pickup" | "delivered", "tracking": "number, if given", "eta": "YYYY-MM-DD, if given"}.
 Add "booking" when the email confirms something the owner booked for a date (flight, train, hotel, table, appointment, event): {"title": "short, e.g. Flight LH123 Berlin–Rome", "start": "YYYY-MM-DDTHH:MM, or YYYY-MM-DD for whole days such as a hotel stay", "end": "same form, if given", "place": "if given"}. Only with a date that is in the email; leave it out for offers, reminders to book and cancellations.
@@ -462,14 +470,14 @@ export function parseTriage(text: string, uids: number[], now = new Date()): Tri
   const m = /\[[\s\S]*\]/.exec(text);
   if (!m) return [];
   try {
-    const arr = JSON.parse(m[0]) as Array<Record<'uid' | 'importance' | 'summary' | 'invoice' | 'parcel' | 'booking', unknown>>;
+    const arr = JSON.parse(m[0]) as Array<Record<'uid' | 'importance' | 'summary' | 'invoice' | 'reply' | 'parcel' | 'booking', unknown>>;
     const levels = new Set(['urgent', 'important', 'normal', 'low']);
     return arr.filter(x => typeof x.uid === 'number' && uids.includes(x.uid) && levels.has(String(x.importance)))
       .map(x => {
         const parcel = parseParcel(x.parcel, now), booking = parseBooking(x.booking, now);
         return {
           uid: x.uid as number, importance: x.importance as Importance, summary: String(x.summary ?? '').replace(/[\r\n]+/g, ' ').slice(0, 200),
-          invoice: x.invoice === true, ...(parcel ? { parcel } : {}), ...(booking ? { booking } : {}),
+          invoice: x.invoice === true, ...(x.reply === true ? { reply: true } : {}), ...(parcel ? { parcel } : {}), ...(booking ? { booking } : {}),
         };
       });
   } catch { return []; }

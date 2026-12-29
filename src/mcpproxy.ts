@@ -20,7 +20,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { CallToolRequestSchema, ListToolsRequestSchema, type Tool } from '@modelcontextprotocol/sdk/types.js';
 import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
 import { log } from './logger.js';
-import { remoteTransport, VaultAuth } from './mcpauth.js';
+import { isKeyRef, keyHeaders, remoteTransport, VaultAuth, type KeyRef } from './mcpauth.js';
 
 export function mcpUser(env = process.env): string | null {
   const u = env.CAKEAGENT_MCP_USER?.trim();
@@ -28,7 +28,7 @@ export function mcpUser(env = process.env): string | null {
 }
 
 interface StdioConf { command: string; args?: string[]; env?: Record<string, string> }
-interface RemoteConf { type: 'http' | 'sse'; url: string; headers?: Record<string, string>; oauth?: boolean }
+interface RemoteConf { type: 'http' | 'sse'; url: string; headers?: Record<string, string>; oauth?: boolean; key?: KeyRef }
 type Conf = StdioConf | RemoteConf;
 
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -39,8 +39,8 @@ export function parseConf(raw: unknown): Conf | null {
   const strings = (o: unknown) => o === undefined ||
     (!!o && typeof o === 'object' && !Array.isArray(o) && Object.values(o).every(v => typeof v === 'string'));
   if ((r.type === 'http' || r.type === 'sse') && typeof r.url === 'string' && /^https:\/\//.test(r.url) && strings(r.headers) &&
-      (r.oauth === undefined || typeof r.oauth === 'boolean')) {
-    return { type: r.type, url: r.url, ...(r.headers ? { headers: r.headers as Record<string, string> } : {}), ...(r.oauth ? { oauth: true } : {}) };
+      (r.oauth === undefined || typeof r.oauth === 'boolean') && (r.key === undefined || isKeyRef(r.key))) {
+    return { type: r.type, url: r.url, ...(r.headers ? { headers: r.headers as Record<string, string> } : {}), ...(r.oauth ? { oauth: true } : {}), ...(r.key ? { key: r.key as KeyRef } : {}) };
   }
   if ((r.type === undefined || r.type === 'stdio') && typeof r.command === 'string' && r.command &&
       (r.args === undefined || (Array.isArray(r.args) && r.args.every(a => typeof a === 'string'))) && strings(r.env)) {
@@ -161,6 +161,8 @@ export function relayServers(configs: Record<string, unknown>, user: string | nu
       continue;
     }
     if (!('url' in conf) && !user) { out[name] = raw; continue; }
+    // Read here, so that a new key opens a new connection.
+    if ('url' in conf && conf.key) conf.headers = { ...conf.headers, ...keyHeaders(conf.key) };
     wanted.set(name, { conf, key: JSON.stringify(conf) });
   }
   for (const [name, e] of pool) {

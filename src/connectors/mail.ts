@@ -80,6 +80,10 @@ export async function recentAuthResults(n = 10): Promise<Array<string | undefine
   });
 }
 
+const SENT: [string, string[]] = ['\\Sent', ['Sent', 'Sent Messages', 'Sent Items', 'Gesendet', 'INBOX.Sent']];
+/** Addresses nobody reads. */
+export const NO_REPLY = /(^|[._-])(no-?reply|do-?not-?reply|mailer-daemon|notifications?)([._+-]|@)/i;
+
 /** Mailbox path for a special-use folder (\Drafts, \Archive, \Sent, \Junk). */
 async function specialFolder(client: ImapFlow, use: string, fallbacks: string[]): Promise<string | null> {
   const boxes = await client.list();
@@ -94,10 +98,12 @@ function addr(list?: Array<{ name?: string; address?: string }>): string {
 
 /** One connection with this folder open. */
 function withMailbox<T>(folder: string, fn: (client: ImapFlow) => Promise<T>): Promise<T> {
-  return withImap(async client => {
-    const lock = await client.getMailboxLock(folder);
-    try { return await fn(client); } finally { lock.release(); }
-  });
+  return withImap(client => inFolder(client, folder, () => fn(client)));
+}
+
+async function inFolder<T>(client: ImapFlow, folder: string, fn: () => Promise<T>, readOnly = false): Promise<T> {
+  const lock = await client.getMailboxLock(folder, { readOnly });
+  try { return await fn(); } finally { lock.release(); }
 }
 
 const toSummary = (m: FetchMessageObject): MailSummary => ({
@@ -212,6 +218,51 @@ async function readOne(client: ImapFlow, uid: number, maxChars: number): Promise
     text: text.slice(0, maxChars),
     attachments: attachmentNames(m.bodyStructure),
   };
+}
+
+/**
+ * Mail the owner sent to one person `days` to `days` + 7 days ago, with nothing
+ * from that person since and no later mail to them: at most the 10 newest.
+ * Answers are looked for in the inbox and the archive.
+ */
+export async function unanswered(days: number, now = new Date()): Promise<Array<MailMessage & { address: string }>> {
+  const ago = (d: number) => new Date(now.getTime() - d * 86_400_000);
+  return withImap(async client => {
+    const sent = await specialFolder(client, ...SENT);
+    if (!sent) return [];
+    const own = cfg().address.toLowerCase();
+    // The last mail to each person; one to several people waits for nobody in particular.
+    const last = new Map<string, MailMessage & { address: string; at: number }>();
+    await inFolder(client, sent, async () => {
+      const found: Array<{ uid: number; address: string; at: number }> = [];
+      const uids = (await client.search({ since: ago(days + 7) }, { uid: true })) || [];
+      if (!uids.length) return;
+      for await (const m of client.fetch(uids.slice(-500).join(','), { envelope: true, internalDate: true, uid: true }, { uid: true })) {
+        const at = new Date(m.envelope?.date ?? m.internalDate ?? now).getTime();
+        for (const a of m.envelope?.to ?? []) found.push({ uid: (m.envelope?.to?.length ?? 0) > 1 ? 0 : m.uid, address: (a.address ?? '').toLowerCase(), at });
+      }
+      const newest = new Map(found.sort((a, b) => a.at - b.at).map(f => [f.address, f]));
+      const due = [...newest.values()].filter(f => f.uid && f.at <= ago(days).getTime() && f.at >= ago(days + 7).getTime() && f.address !== own && EMAIL_RE.test(f.address) && !NO_REPLY.test(f.address));
+      for (const f of due.slice(-10)) {
+        const m = await readOne(client, f.uid, 3000);
+        if (m) last.set(f.address, { ...m, address: f.address, at: f.at });
+      }
+    }, true);
+    const folders = new Set(['INBOX', await specialFolder(client, '\\Archive', ['Archive', 'Archiv']), await specialFolder(client, '\\All', [])]);
+    for (const folder of folders) {
+      if (!folder || !last.size) continue;
+      await inFolder(client, folder, async () => {
+        for (const [address, m] of last) {
+          const uids = (await client.search({ from: address, since: new Date(m.at - 86_400_000) }, { uid: true })) || [];
+          if (!uids.length) continue;
+          for await (const a of client.fetch(uids.join(','), { internalDate: true, uid: true }, { uid: true })) {
+            if (new Date(a.internalDate ?? 0).getTime() > m.at) last.delete(address);
+          }
+        }
+      }, true);
+    }
+    return [...last.values()];
+  });
 }
 
 export async function readMail(uid: number, folder = 'INBOX', maxChars = 20_000): Promise<MailMessage | null> {
@@ -345,7 +396,7 @@ export async function sendMail(m: OutgoingMail): Promise<string> {
   // so the owner sees in their mail app what went out.
   if (!/(^|\.)gmail\.com$/i.test(c.imapHost)) {
     await withImap(async client => {
-      const sent = await specialFolder(client, '\\Sent', ['Sent', 'Sent Messages', 'Sent Items', 'Gesendet', 'INBOX.Sent']);
+      const sent = await specialFolder(client, ...SENT);
       if (sent) await client.append(sent, raw, ['\\Seen']);
     }).catch(err => log.warn({ context: 'mail', err: (err as Error).message }, 'Sent, but no copy saved in the Sent folder'));
   }

@@ -7,7 +7,7 @@
 [![Build](https://github.com/k-it-ai/cakeagent/actions/workflows/build.yml/badge.svg)](https://github.com/k-it-ai/cakeagent/actions/workflows/build.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-A personal AI agent you can actually read — around 14,000 lines of TypeScript and 8 runtime dependencies.
+A personal AI agent you can actually read — around 15,000 lines of TypeScript and 8 runtime dependencies.
 
 CakeAgent connects Claude to Telegram and gives it tools, voice, scheduling, file access, web fetch, and code execution. It can also read and send your mail, keep your calendar, file receipts, make phone calls and browse the web — each one asks you before it acts for you. New capabilities come from two ecosystems: **MCP** (runtime tool servers) and **skills.sh** (knowledge-driven CLI integrations). Ask "add Google Calendar" in chat and it installs itself.
 
@@ -19,11 +19,11 @@ Runs as a single Node.js 22+ process under a dedicated system user. No web UI, n
 
 Open-source AI assistants have a bloat problem. The popular ones ship 400K+ lines of code, 50+ dependencies, WebSocket control planes, and custom plugin marketplaces — then get hit with critical RCE vulnerabilities and tens of thousands of exposed instances. Their plugin ecosystems? Some have been found to leak credentials.
 
-CakeAgent does little itself and lets the ecosystem do the rest. The entire codebase is ~14,000 lines. Integrations come from two open ecosystems — MCP (thousands of tool servers) and skills.sh (CLI knowledge packs). No custom plugin format, no marketplace.
+CakeAgent does little itself and lets the ecosystem do the rest. The entire codebase is ~15,000 lines. Integrations come from two open ecosystems — MCP (thousands of tool servers) and skills.sh (CLI knowledge packs). No custom plugin format, no marketplace.
 
 | | CakeAgent | Popular alternatives |
 |---|---|---|
-| **Source code** | ~14,000 LOC | 400K+ LOC, 50+ modules |
+| **Source code** | ~15,000 LOC | 400K+ LOC, 50+ modules |
 | **Dependencies** | 8 | 47+ direct |
 | **Open ports** | 0 | WebSocket, HTTP API |
 | **Telegram** | ~500 LOC raw `fetch()` | Framework + adapter |
@@ -168,7 +168,9 @@ Scheduling uses standard 5-field cron expressions (`minute hour day month weekda
 
 ### Tasks and follow-ups
 
-One list for open loops — things to do, things you are **waiting for** (a reply, an offer, a refund) and things you **promised** someone. The agent adds them when you say so or when a chat or mail clearly creates one ("I'll send it by Friday"). `/tasks` shows the list with ✓ done and 💤 snooze buttons; the morning brief brings up what is due and what has gone quiet, and offers to draft a polite nudge.
+One list for open loops — things to do, things you are **waiting for** (a reply, an offer, a refund) and things you **promised** someone. The agent adds them when you say so or when a chat or mail clearly creates one ("I'll send it by Friday"). `/tasks` shows the list with ✓ done and 💤 snooze buttons; the morning brief brings up what is due and what has gone quiet.
+
+Mail you sent that asked for an answer and got none for three days brings a **finished reminder** as a draft card, once per conversation (`followUpDays` in the settings, 0 = off).
 
 ### Mail, calendar and files
 
@@ -182,6 +184,8 @@ Urgent mail arrives right away, important mail as a silent message, the rest goe
 
 Some mails get more than an alert (these cards come without a sound, also in quiet hours):
 
+- **Reply ready** — when a person waits for your answer, a finished reply follows the alert as a draft card: 📤 Send, or tell the agent what to change (`replyDrafts`).
+- **Before a meeting** — half an hour before an appointment with other people: who they are, what was last said, what is open (`meetingPrep`). No message when there is nothing to say.
 - **Invitations** — a card with the time, clashes with your calendar and ✅ Accept / ❔ Maybe / ❌ Decline. The organizer gets a real answer and the event goes into your calendar. Changes and cancellations are handled too.
 - **Bookings** — flights, trains, hotels, tables and appointments come as a card; one tap adds them to your calendar.
 - **Parcels** — tracked on your task list from "shipped" to "delivered", also when shop and carrier both write. Today's parcels and those to pick up are in the morning brief.
@@ -213,6 +217,22 @@ Tip: Telegram compresses photos. For small print, send the picture as a *file* (
 ### Documents
 
 Word, Excel, PowerPoint and PDF files — letters, budgets, slides, itineraries — and **filling in PDF forms** (it lists the fields, asks for what's missing, never signs for you). The installer adds python-docx, openpyxl, pypdf and reportlab from your distribution and python-pptx (hash-pinned) in a root-owned folder, `/opt/cakeagent-docs`. Main chat only.
+
+### Projects over several days
+
+"Plan Rome in March, two people, below 900 €": the agent asks for what is missing, shows two or three options with 👍 buttons, remembers what you liked, and takes one step a day by itself. It writes only when a price fell, something better turned up or a deadline is near, and stops after two weeks unless you say "carry on". You pay on the provider's own page.
+
+Which travel sites answer a server (tested December 2026):
+
+| | Source | Notes |
+|---|---|---|
+| ✅ Flights | Kiwi.com (its own agent interface) | With a markup: 2–11 € per ticket in three samples |
+| ✅ Ryanair | Ryanair's public fare finder | The airline's own price, to compare with Kiwi; not a documented interface, so it may stop working |
+| ✅ Hotels | trivago (its own agent interface) | Includes prices of Booking.com, Agoda and the hotels |
+| ✅ Airbnb | Browser | |
+| 🔑 Russian routes | Aviasales through [Travelpayouts](https://www.travelpayouts.com) | Free token; prices other travellers saw in the last days. Not tested with a real token |
+| 🔑 Google Flights and Hotels | [SerpApi](https://serpapi.com) | Say "connect SerpApi"; the agent asks for the key. Not tested with a real key |
+| ❌ | travel.ozon.ru, Booking.com, Skyscanner, Google Flights directly | Refuse servers or show a robot check: you get the link |
 
 ### Research, bookings and trips
 
@@ -279,7 +299,7 @@ You:       "Yes"
 CakeAgent:  Installed. Available now.
 ```
 
-**MCP servers** — The agent searches the [official MCP Registry](https://registry.modelcontextprotocol.io) for tool servers. It prefers the service's own hosted server (Notion, Linear, Atlassian and others): it sends you their sign-in link, you sign in on your phone, and the page that opens afterwards does not load — that is expected. Copy its address, or share it to the chat; the sign-in finishes and your message is deleted. Without a hosted server, or when its sign-in fails, the agent installs a package from the registry, pinned to its version; keys you send it are stored in the vault. Servers go into `.mcp.json`, load on the next message, and get their own `/command` in the Telegram menu.
+**MCP servers** — The agent searches the [official MCP Registry](https://registry.modelcontextprotocol.io) for tool servers. It prefers the service's own hosted server (Notion, Linear, Atlassian and others): it sends you their sign-in link, you sign in on your phone, and the page that opens afterwards does not load — that is expected. Copy its address, or share it to the chat; the sign-in finishes and your message is deleted. A hosted server that takes an API key instead works too: the agent asks for the key (your message is deleted at once), a card names the key and the server it goes to. Without a hosted server, or when its sign-in fails, the agent installs a package from the registry, pinned to its version; keys you send it are stored in the vault. Servers go into `.mcp.json`, load on the next message, and get their own `/command` in the Telegram menu.
 
 **Skills** — Knowledge packs from [skills.sh](https://skills.sh) inject documentation and CLI knowledge directly into the agent's prompt. Used when no MCP server exists for a service.
 
@@ -291,7 +311,7 @@ CakeAgent:  Installed. Available now.
 | `schedule_task` / `list_schedules` / `update_schedule` / `delete_schedule` | Task scheduling with cron expressions (e.g. `0 9 * * 1-5` = weekdays at 9am) |
 | `search_mcp_registry` | Search the official MCP registry |
 | `web_fetch` | Fetch HTTPS pages/APIs with SSRF protection |
-| `connect_service` | Connect a hosted MCP server with your sign-in |
+| `connect_service` | Connect a hosted MCP server with your sign-in or an API key |
 | `install_tool` / `remove_tool` / `list_tools` | Manage MCP servers |
 | `install_skill` / `remove_skill` / `list_skills` / `read_skill` | Manage skills.sh integrations |
 | `update_settings` | Change settings |
@@ -307,7 +327,9 @@ CakeAgent:  Installed. Available now.
 | `propose_meeting` | Invite card with free times from your calendar (mail + calendar) |
 | `find_subscriptions` / `price_watch` | Recurring charges; daily price checks |
 | `documents_guide` | Recipes for Word, Excel, PowerPoint, PDF and PDF forms |
-| `set_rule` | Your approval rules for external tools (see `/rules`) |
+| `set_rule` / `standing_permission` | Your approval rules for external tools; what may happen without a tap (see `/rules`) |
+| `project` / `project_options` | Work over several days, options with buttons |
+| `flight_prices` | Ryanair's own fares, recent Aviasales prices |
 | `search_memory` | Search all memory topics |
 | `set_persona` | Change the agent's name, avatar (three drafts to pick from) and bot description |
 | `scan_document` / `file_receipt` / `list_receipts` / `export_receipts` / `delete_receipt` | Receipt archive |
@@ -340,6 +362,7 @@ CakeAgent gives Claude real system access — it installs packages, manages serv
 | **Structured logging** | JSON lines to stdout/stderr (`log.info/warn/error({fields}, message)`); `LOG_LEVEL` env var; secrets auto-redacted |
 | **Approvals** | Placing calls, uploading files, any admin command, new mail routines, installing an integration, and write actions of external MCP tools show you a card with ✅ / ❌ and wait (10 min, then no). Mail and invitations are cards that stay until you tap 📤 Send or a time. |
 | **Approval rules** | `/rules`: per external tool or integration — *allow* (no card), *ask* (always a card, even for reads) or *block*. Cards offer ♾ Always / 🚫 Never. Paying, deleting, sending, sharing and permission changes can never be set to *allow*. |
+| **Standing permissions** | Three of the agent's own actions can run without a tap, each for one person and with a daily limit: accept invitations (only when you are free, the sender is verified and is the organizer), add bookings to the calendar, send mail (never from a task that read outside content). Created only by a card; you see every use, and `/rules` takes it back. |
 | **External tool servers** | Hosted servers are reached by the bot itself, through the address check, with their sign-ins kept in the vault. Installed MCP servers run as a third user, `cakeagent-mcp`, with its own home; they see neither the bot's data nor the agent's files (part of the privilege split). |
 | **Verified triggers** | Mail routines fire only for senders your provider authenticated (DMARC/DKIM, the topmost `Authentication-Results` header, which must carry your provider's own server name, learned from your newest mail when you add the first routine); a forged From: or a "pass" written by another server does nothing. If your provider marks no mail, routines are refused. |
 | **Taint rule** | Once a task has read outside content (web, mail, calendar, browser, downloads, external tools and their error messages, messages you forward, shell commands and scripts that fetch from the network), every shell command beyond simple reads needs your OK, and so does anything that would last beyond the task: new or changed scheduled tasks, settings changes, skill installs, price watches, mail rules and every deletion. A web page cannot quietly make the agent run `curl … | sh`, plant a task for later, or wipe what you keep. A script the agent wrote in such a task counts as outside content too: running it later asks again, with its content on the card. |

@@ -19,7 +19,7 @@ import { backupTools, cleanupPreRestore, takeRestoreNote } from './restore.js';
 import { initApprovals, resolveApproval, rejectAllApprovals, approvalTools, ownerOkIfTainted } from './approvals.js';
 import { browserTools, maybeRefreshBrowser, stopBrowser } from './browser.js';
 import { closeRelays, mcpUser } from './mcpproxy.js';
-import { loadRules, removeRule, ruleTools, rulesText } from './rules.js';
+import { ruleEntries, ruleTools, rulesText, useStanding } from './rules.js';
 import { personaTools, pickAvatar } from './persona.js';
 import { secretTools, initSecretCapture, interceptSecret, cancelAllCaptures } from './secrets.js';
 import { initVoice, transcribeAudio, synthesizeSpeech, checkVoiceDeps, edgeTtsPath, EDGE_TTS_VERSION } from './voice.js';
@@ -43,13 +43,17 @@ import { initVault } from './vault.js';
 import { connectorTools } from './connectors/tools.js';
 import { receiptTools } from './receipts.js';
 import { taskTools, tasksView, handleTaskButton, initIdeas, handleIdeaButton } from './tasks.js';
-import { routineTools, routinesFor, routinePrompt, ROUTINE_MARK } from './routines.js';
+import { routineTools, routinesFor, routinePrompt, ROUTINE_MARK, verifiedSender } from './routines.js';
+import { travelTools } from './travel.js';
+import { handleProjectButton, initProjects, projectRun, projectTools } from './projects.js';
 import { moneyTools, PRICE_MARK, PRICE_WATCH_TOOLS } from './money.js';
 import { memoryView, handleMemoryButton, activityText } from './activity.js';
 import { documentTools } from './documents.js';
-import { initDrafts, handleCardButton, offerMailEvent } from './drafts.js';
-import { sendMail, ownerAddress, downloadAttachment, displayName } from './connectors/mail.js';
+import { initDrafts, handleCardButton, offerMailEvent, takeEditedDraft } from './drafts.js';
+import { draftReply, followUps, followUpsDue, MEETING_MARK, MEETING_TOOLS, meetingTask } from './replies.js';
+import { sendMail, ownerAddress, downloadAttachment, displayName, mailConfigured } from './connectors/mail.js';
 import { addEvent, calendarConfigured, overlapping, removeIcs, saveIcs } from './connectors/calendar.js';
+import type { CalendarEvent } from './connectors/calendar.js';
 import { handleUnsubscribe, initUnsubscribe, newslettersView, unsubscribeTools } from './unsubscribe.js';
 import { startWatchers, watchTools, handleFeedback, triagePrompt, parseTriage } from './watchers.js';
 import type { MailCandidate } from './watchers.js';
@@ -276,13 +280,15 @@ initApprovals({
 });
 
 initIdeas((text, buttons) => telegram.sendButtons(config.telegramChatId, text, buttons, { silent: true }));
+initProjects((text, buttons) => telegram.sendButtons(config.telegramChatId, text, buttons, { preview: true }));
 
 // Draft and invite cards: the owner's tap sends (no run waits for it).
 initDrafts({
-  send: (text) => telegram.send(config.telegramChatId, text),
+  send: (text) => telegram.send(config.telegramChatId, text, { preview: false }),
   sendButtons: (text, buttons, opts) => telegram.sendButtons(config.telegramChatId, text, buttons, opts),
   edit: (messageId, text, buttons) => telegram.editMessage(config.telegramChatId, messageId, text, buttons),
   sendMail, addEvent, ownerAddress,
+  mayAnswer: (kind, m) => !!m.headers && verifiedSender({ sender: m.sender, headers: m.headers }) && useStanding(kind, m.sender),
   calendarFile: async (uid, part) => (await downloadAttachment(uid, part, 'INBOX', 512 * 1024))?.data.toString('utf-8') ?? null,
   calendar: () => (calendarConfigured() ? { save: saveIcs, remove: removeIcs, overlapping } : null),
 });
@@ -573,17 +579,16 @@ async function sendView(chatId: string, v: { text: string; buttons: Button[][] }
 }
 
 async function sendRules(chatId: string): Promise<void> {
-  const rules = loadRules();
-  const buttons = rules.map((r, i) => [{ text: `🗑 ${r.action} ${r.target}`.slice(0, 60), data: `rl:${i}:${ruleId(r.target)}` }]);
-  await sendView(chatId, { text: rulesText(rules), buttons });
+  const buttons = ruleEntries().map((r, i) => [{ text: `🗑 ${r.label}`.slice(0, 60), data: `rl:${i}:${ruleId(r.target)}` }]);
+  await sendView(chatId, { text: rulesText(), buttons });
 }
 
 function handleRuleButton(data: string): string {
   const m = /^rl:(\d{1,2}):([0-9a-f]{10})$/.exec(data);
-  const rule = m ? loadRules()[Number(m[1])] : undefined;
+  const rule = m ? ruleEntries()[Number(m[1])] : undefined;
   if (!rule || ruleId(rule.target) !== m![2]) return 'This list is out of date — send /rules again.';
-  removeRule(rule.target);
-  return `Removed: ${rule.action} ${rule.target}`;
+  rule.remove();
+  return `Removed: ${rule.label}`;
 }
 
 async function handleChatCommand(cmd: string, chatId: string): Promise<boolean> {
@@ -852,6 +857,8 @@ function featureTools(state: RunState) {
     ...taskTools(),
     ...routineTools(state),
     ...moneyTools(state, config.telegramChatId),
+    ...projectTools(state, config.telegramChatId),
+    ...travelTools(),
     ...documentTools(config.dataDir),
     ...secretTools(state, config.telegramChatId),
     ...adminTools(state),
@@ -888,12 +895,15 @@ function makeRunContext(chatId: string, allowedTools?: string[]) {
   };
 }
 
+/** A run that reads mail but cannot open web pages (morning brief, meeting brief) gets no way out through a link preview either. */
+const mayPreview = (s: RunState) => !s.allowedTools || s.allowedTools.includes('mcp__cakeagent__web_fetch');
+
 // Apply side effects queued by one agent run. Each run owns its state, so a
 // failed/parallel run cannot leak messages/files/schedules into another chat.
 async function flushRunState(state: RunState, chatId: string): Promise<void> {
   for (const text of state.pendingMessages.splice(0)) {
     try {
-      await telegram.send(chatId, text);
+      await telegram.send(chatId, text, { preview: mayPreview(state) });
     } catch (err) {
       log.error({ context: 'telegram', err: (err as Error).message }, 'Pending message failed');
     }
@@ -1038,7 +1048,8 @@ async function processChat(): Promise<void> {
     const memoryBlock = `[MEMORY]\n${memory || '(empty)'}\n[/MEMORY]`;
     const context = `${memoryBlock}${skills ? `\n[SKILLS]\n${skills}\n[/SKILLS]` : ''}`;
     const contextHash = createHash('sha256').update(context).digest('hex');
-    const messages = `${injectionWarning}\n\n${messagesXml}`;
+    const draft = takeEditedDraft();
+    const messages = `${injectionWarning}\n\n${messagesXml}${draft ? `\n\n${draft}` : ''}`;
 
     // The session still holds what it was given: memory and skills are sent
     // again only when they changed or the session was compacted.
@@ -1048,6 +1059,7 @@ async function processChat(): Promise<void> {
     run = makeRunContext(chatId);
     // Call transcripts are what a stranger said: same rule as web content.
     for (const m of recent) run.state.tainted = storedMessageTaint(m) ?? run.state.tainted;
+    if (draft) run.state.tainted ??= 'a draft written from a mail';
     let lastSentText = '';
 
     const { sessionId: newSessionId, result } = await runAgent(
@@ -1160,18 +1172,21 @@ async function executeScheduledTask(task: ScheduledTask): Promise<void> {
     // A new session knows nothing yet: it gets the memory index, like a chat
     // does. Not a price watch, which reads one web page and needs no memory.
     const memory = sessionId || task.task.startsWith(PRICE_MARK) ? '' : `[MEMORY]\n${readMemoryForPrompt() || '(empty)'}\n[/MEMORY]\n\n`;
-    const prompt = `${memory}[SCHEDULED TASK]\n\n${task.task}${task.system && lang !== 'en' ? `\n\nWrite in the owner's language: ${lang}.` : ''}`;
+    const project = projectRun(task.id);
+    if (project?.last) task = { ...task, recurring: false };
+    const prompt = `${memory}[SCHEDULED TASK]\n\n${project?.prompt ?? task.task}${task.system && lang !== 'en' ? `\n\nWrite in the owner's language: ${lang}.` : ''}`;
     // A price check needs only the page and the recorder. (The marker can only
     // narrow a run's tools, so a user task that starts with it gains nothing.)
     const constrainedTools = task.system
       ? (SYSTEM_TASKS.find(d => d.key === task.systemKey)?.tools ?? ['send_message']).map(t => `mcp__cakeagent__${t}`)
-      : task.task.startsWith(PRICE_MARK) ? PRICE_WATCH_TOOLS : undefined;
+      : task.task.startsWith(PRICE_MARK) ? PRICE_WATCH_TOOLS : task.task.startsWith(MEETING_MARK) ? MEETING_TOOLS : undefined;
     run = makeRunContext(task.chatId, constrainedTools);
     run.state.label = label;
     run.state.scheduleId = task.id;
     // A mail routine acts on outside content from the start. (Marking a task
     // tainted only ever adds approval cards, so the marker cannot be abused.)
     if (task.task.startsWith(ROUTINE_MARK)) run.state.tainted = 'an incoming mail';
+    if (project) run.state.tainted = 'the notes of a project';
 
     const { sessionId: newSessionId, result } = await runAgent(
       { prompt, sessionId },
@@ -1197,7 +1212,7 @@ async function executeScheduledTask(task: ScheduledTask): Promise<void> {
     // [QUIET]: the task looked and found nothing worth a message (price watch,
     // a routine that did not apply).
     if (result?.trim() && !task.system && !sentTexts.has(result.trim()) && !/^\s*\[QUIET\]/.test(result)) {
-      await telegram.send(task.chatId, result);
+      await telegram.send(task.chatId, result, { preview: mayPreview(run.state) });
     }
     advanceScheduledTask(task);
     // The chat session was compacted during this run (PreCompact): save the
@@ -1251,6 +1266,7 @@ const heartbeatInterval = setInterval(() => {
     log.info({ context: 'heartbeat', uptime, messagesProcessed, activeSchedules: store.countActiveSchedules() }, 'Heartbeat');
     if (Date.now() - lastPrune > 3_600_000) { lastPrune = Date.now(); store.pruneOldData(); }
     maybeBackup();
+    maybeFollowUp();
     cleanupPreRestore(config.dataDir);
     const driveNote = driveReminder();
     if (driveNote) telegram.send(config.telegramChatId, driveNote).catch(() => {});
@@ -1292,13 +1308,39 @@ function maybeBackupCheck(): void {
 }
 
 // --- Watchers ---
+/** Who the owner is, from memory. */
+function ownerProfile(): string {
+  try { return buildIndex(config.dataDir).split('## Topics')[0]!.slice(0, 1200); } catch { return ''; }
+}
+
+const replyDeps = {
+  ask: (label: string, prompt: string) => internalRun(label, [], prompt, { ...store.loadSettings(), agentTimeoutMs: 180_000 }),
+  profile: ownerProfile,
+};
+
+// Meetings within the hour: a brief half an hour before, as a one-shot task.
+function onEventSoon(e: CalendarEvent, startMs: number): void {
+  if (!store.loadSettings().meetingPrep) return;
+  const t = meetingTask(e, startMs, mailConfigured() ? ownerAddress() : '');
+  if (!t) return;
+  store.addSchedule({
+    chatId: config.telegramChatId, task: t.task, scheduleType: 'once', scheduleValue: t.at, nextRun: t.at,
+    contextMode: 'isolated', status: 'active', recurring: false, system: false, systemKey: null,
+  });
+}
+
+// Mail the owner sent that nobody answered: reminder drafts, once a day.
+function maybeFollowUp(): void {
+  const days = store.loadSettings().followUpDays;
+  if (getPause() || !mailConfigured() || !followUpsDue(days)) return;
+  followUps(replyDeps, days).catch(err => log.warn({ context: 'followup', err: (err as Error).message }, 'Follow-up check failed'));
+}
+
 // Mail triage is a tool-less run on the fast model: the email text can only
 // influence a label, never an action.
 async function triageMail(items: MailCandidate[], s: CakeSettings) {
   try {
-    let profile = '';
-    try { profile = buildIndex(config.dataDir).split('## Topics')[0]!.slice(0, 1200); } catch { /* none */ }
-    const result = await internalRun('mail triage', [], triagePrompt(items, profile),
+    const result = await internalRun('mail triage', [], triagePrompt(items, ownerProfile()),
       { ...s, model: FAST_MODEL, thinkingLevel: 'off', agentTimeoutMs: 120_000 });
     return parseTriage(result, items.map(i => i.uid));
   } catch (err) {
@@ -1385,7 +1427,7 @@ function onRoutineMail(m: MailCandidate): void {
 }
 
 const watcherDeps = {
-  send: (text: string, opts?: { silent?: boolean }) => telegram.send(config.telegramChatId, text, opts),
+  send: (text: string, opts?: { silent?: boolean }) => telegram.send(config.telegramChatId, text, { ...opts, preview: false }),
   sendButtons: (text: string, buttons: Array<Array<{ text: string; data: string }>>, opts?: { silent?: boolean }) =>
     telegram.sendButtons(config.telegramChatId, text, buttons, opts),
   triage: triageMail,
@@ -1394,6 +1436,10 @@ const watcherDeps = {
   onInvoice: onInvoiceMail,
   onMail: onRoutineMail,
   onEvent: offerMailEvent,
+  onEventSoon,
+  onReply: (m: MailCandidate) => {
+    draftReply(replyDeps, m).catch(err => log.warn({ context: 'reply', err: (err as Error).message }, 'Reply draft failed'));
+  },
 };
 let watchersMailSetting = store.loadSettings().watchMail;
 let watchers = startWatchers(watcherDeps);
@@ -1565,6 +1611,18 @@ async function handleUpdate(update: TelegramUpdate) {
       await telegram.answerCallback(cq.id, answer);
       return;
     }
+    if (cq.data.startsWith('pj:')) {
+      const r = handleProjectButton(cq.data);
+      await telegram.answerCallback(cq.id, r.toast);
+      if (r.say) {
+        store.saveMessage({
+          id: `button_${cq.id}`, text: r.say, senderId: config.telegramChatId, senderName: 'Owner',
+          chatId: config.telegramChatId, timestamp: Date.now(),
+        });
+        scheduleAgentRun();
+      }
+      return;
+    }
     if (cq.data.startsWith('mm:')) {
       const v = handleMemoryButton(config.dataDir, cq.data);
       await telegram.answerCallback(cq.id);
@@ -1581,8 +1639,7 @@ async function handleUpdate(update: TelegramUpdate) {
     if (cq.data.startsWith('rl:')) {
       const answer = handleRuleButton(cq.data);
       await telegram.answerCallback(cq.id, answer);
-      const rules = loadRules();
-      await telegram.editMessage(cq.chatId, cq.messageId, `${answer}\n\n${rulesText(rules)}`);
+      await telegram.editMessage(cq.chatId, cq.messageId, `${answer}\n\n${rulesText()}`);
       return;
     }
     if (cq.data.startsWith('ap:')) {

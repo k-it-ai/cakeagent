@@ -61,6 +61,8 @@ export interface Channel {
 export interface SendOptions {
   /** Deliver without a notification sound (non-urgent updates). */
   silent?: boolean;
+  /** Let Telegram open the first link for a preview. Default: yes for messages, no for cards (they quote mail and calendar entries). */
+  preview?: boolean;
 }
 
 export interface Button {
@@ -144,6 +146,9 @@ export const DEFAULT_SETTINGS: CakeSettings = {
   eveningNoteCron: '47 20 * * *',
   watchMail: true,
   autoFileInvoices: 'ask',
+  replyDrafts: true,
+  followUpDays: 3,
+  meetingPrep: true,
   quietHours: '22-7',
   callVoice: 'Elliot',
   callMaxMinutes: 10,
@@ -226,6 +231,11 @@ export const CakeSettingsSchema = z.object({
   eveningNoteCron: z.string().max(100),
   watchMail: z.boolean(),
   autoFileInvoices: z.enum(['ask', 'on', 'off']),
+  // Mail and meetings prepared ahead: a reply with an important mail, a reminder
+  // draft when nobody answered for this many days (0 = off), a brief before meetings.
+  replyDrafts: z.boolean(),
+  followUpDays: z.number().int().min(0).max(30),
+  meetingPrep: z.boolean(),
   // Quiet hours deliver only urgent items; the rest waits for the morning.
   quietHours: z.string().regex(/^(|\d{1,2}-\d{1,2})$/, 'use "22-7" or "" for none'),
   // Phone calls (Vapi).

@@ -17,7 +17,7 @@ import { isPathInside, canonicalPath, isSafeOutboundUrl, readLimited, safeFetch,
 import { log } from './logger.js';
 import { isValidMcpServerName, storedMessageTaint } from './policy.js';
 import { confirmTainted, requestApproval } from './approvals.js';
-import { cancelSignIn, finishSignIn, forgetSignIn, hasSignIn, startSignIn } from './mcpauth.js';
+import { cancelSignIn, connectWithKey, finishSignIn, forgetSignIn, hasSignIn, isKeyRef, startSignIn, type KeyRef } from './mcpauth.js';
 import { dropAllowRules } from './rules.js';
 import { getSecret, takeSecret } from './secrets.js';
 import { toolText as text } from './types.js';
@@ -515,7 +515,7 @@ export function createTools(
 
       tool(
         'connect_service',
-        'Connect a hosted integration from search_mcp_registry ("Hosted" line: e.g. Notion, Linear, Atlassian) that the owner signs in to with their account. ' +
+        'Connect a hosted integration from search_mcp_registry ("Hosted" line: e.g. Notion, Linear, Atlassian) that the owner signs in to with their account, or that takes an API key (then ask_secret "mcp_<name>_key" first and pass key). ' +
         'step "start" (name, url, transport): the owner approves on a card; then either it is connected, or you get a sign-in link. Send the link and say: ' +
         'open it, sign in and allow access; the page that opens afterwards does not load, that is expected; copy its address or share it to this chat. ' +
         'Then ask_secret name "oauth_reply" (label "the address of that page") and call step "finish" with the same name. ' +
@@ -525,12 +525,16 @@ export function createTools(
           name: z.string().describe('Short name, e.g. "notion"'),
           url: z.string().max(500).optional().describe('The hosted URL from the registry (start)'),
           transport: z.enum(['streamable-http', 'sse']).optional().describe('From the registry line; default streamable-http'),
+          key: z.string().max(41).optional().describe('Name of the stored key, e.g. "mcp_serpapi_key"; no sign-in then'),
+          header: z.string().max(61).optional().describe('Header the server wants the key in ("needs header"); default Authorization: Bearer'),
         },
         async (a) => {
           if (!isValidMcpServerName(a.name)) return text('Invalid name: 1–64 letters, numbers, single - or _, not starting with "cakeagent".');
           if (mcpConfigIsSymlink()) return text('Denied: .mcp.json is a symlink.');
+          const key: KeyRef | undefined = a.key ? { secret: a.key, ...(a.header ? { header: a.header } : {}) } : undefined;
+          if (key && !isKeyRef(key)) return text('Only keys stored for integrations (ask_secret "mcp_<name>_key"), in a header for keys such as Authorization or X-API-Key.');
           const save = (url: string, kind: string, n: number) => {
-            saveMcpEntry(a.name, { type: kind === 'sse' ? 'sse' : 'http', url, oauth: true });
+            saveMcpEntry(a.name, { type: kind === 'sse' ? 'sse' : 'http', url, ...(key ? { key } : { oauth: true }) });
             store.logAudit('tool_installed', `${a.name}: ${new URL(url).hostname}`);
             return text(`Connected "${a.name}" (${n} tools). Its tools work from the next message; changes still ask the owner.`);
           };
@@ -547,13 +551,16 @@ export function createTools(
               const prev = mcpEntry(a.name);
               if (prev && prev.url !== a.url) return text(`"${a.name}" is already connected to another address. Remove it first (remove_tool) or pick another name.`);
               if (!prev) forgetSignIn(a.name);
+              if (key && !getSecret(key.secret)) return text(`No stored key "${key.secret}": ask_secret it first.`);
               const ok = await requestApproval({
                 title: `🔌 Connect ${a.name}`,
-                detail: `Hosted by ${host}. You sign in on their page and choose what it may access.`,
+                detail: key ? `Hosted by ${host}. Your stored key "${key.secret}" is sent there with every request.`
+                  : `Hosted by ${host}. You sign in on their page and choose what it may access.`,
                 reason: 'Its tools can read your data there; changes still ask you.',
               }, state);
               if (ok !== 'approved') return text('Not connected: the owner did not approve.');
               const kind = a.transport ?? 'streamable-http';
+              if (key) return save(a.url, kind, await connectWithKey(a.url, kind, key));
               const r = await startSignIn(a.name, a.url, kind);
               if ('connected' in r) return save(a.url, kind, r.connected);
               // A server names its own sign-in page: another company's page would

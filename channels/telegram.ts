@@ -165,6 +165,12 @@ export function markdownToHtml(text: string): string {
   return out;
 }
 
+/**
+ * Telegram's servers open a link to show its preview, before any tap. In a
+ * text made from the owner's mail that could tell a stranger something.
+ */
+const NO_PREVIEW = { link_preview_options: { is_disabled: true } };
+
 function buildButtons(rows: Button[][]): any {
   return {
     inline_keyboard: rows.map(row => row.map(b => ({
@@ -300,7 +306,7 @@ export function createTelegramChannel(
 
     async send(chatId: string, text: string, opts?: SendOptions): Promise<void> {
       if (!text) return;
-      const silent = opts?.silent ? { disable_notification: true } : {};
+      const extra = { ...(opts?.silent ? { disable_notification: true } : {}), ...(opts?.preview === false ? NO_PREVIEW : {}) };
       for (const chunk of chunkText(text)) {
         const html = markdownToHtml(chunk);
         try {
@@ -308,12 +314,12 @@ export function createTelegramChannel(
             chat_id: chatId,
             text: html,
             parse_mode: 'HTML',
-            ...silent,
+            ...extra,
           });
         } catch (htmlErr) {
           // Fall back to plain text for malformed HTML / unsupported markup.
           try {
-            await tg(token, 'sendMessage', { chat_id: chatId, text: chunk, ...silent });
+            await tg(token, 'sendMessage', { chat_id: chatId, text: chunk, ...extra });
           } catch (plainErr) {
             log.error({ context: 'telegram', err: (plainErr as Error).message }, 'Send failed');
             throw new Error(`Telegram send failed: ${(plainErr as Error).message}`);
@@ -404,6 +410,7 @@ export function createTelegramChannel(
         parse_mode: 'HTML',
         reply_markup: buildButtons(buttons),
         ...(opts?.silent ? { disable_notification: true } : {}),
+        ...(opts?.preview ? {} : NO_PREVIEW),
       };
       try {
         const result = await tg(token, 'sendMessage', body);
@@ -421,6 +428,7 @@ export function createTelegramChannel(
         text: markdownToHtml(text.slice(0, MAX_CARD_TEXT)),
         parse_mode: 'HTML',
         reply_markup: buttons ? buildButtons(buttons) : { inline_keyboard: [] },
+        ...NO_PREVIEW,
       }).catch(err => log.warn({ context: 'telegram', err: (err as Error).message }, 'editMessage failed'));
     },
 
