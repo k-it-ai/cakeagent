@@ -62,7 +62,8 @@ export async function aviasalesPrices(q: FlightQuery, token: string, get: Get = 
     (typeof d.link === 'string' && /^\/[\w/?=&%.-]{1,500}$/.test(d.link) ? ` https://www.aviasales.com${d.link}` : '')).join('\n');
 }
 
-export function travelTools(): Array<SdkMcpToolDefinition<any>> { // eslint-disable-line @typescript-eslint/no-explicit-any
+/** `get` only for tests. */
+export function travelTools(get: Get = getJson): Array<SdkMcpToolDefinition<any>> { // eslint-disable-line @typescript-eslint/no-explicit-any
   const iata = z.string().regex(/^[A-Za-z]{3}$/);
   return [
     tool(
@@ -72,7 +73,7 @@ export function travelTools(): Array<SdkMcpToolDefinition<any>> { // eslint-disa
       {
         from: iata.describe('Airport code, e.g. BER'), to: iata.describe('Airport code, e.g. FCO (Aviasales also takes city codes such as MOW)'),
         depart: z.string().describe('YYYY-MM-DD'), return: z.string().optional().describe('YYYY-MM-DD, for a round trip'),
-        adults: z.number().int().min(1).max(9).optional(), currency: z.string().regex(/^[A-Za-z]{3}$/).optional().describe('Default EUR'),
+        adults: z.number().int().min(1).max(9).optional(), currency: z.string().regex(/^[A-Za-z]{3}$/).optional().describe('Only if the owner wants another one: default EUR for Ryanair, RUB for Aviasales'),
       },
       async (a) => {
         if (!realDate(a.depart) || (a.return !== undefined && (!realDate(a.return) || a.return < a.depart))) return text('Dates must be YYYY-MM-DD, the return not before the departure.');
@@ -81,8 +82,8 @@ export function travelTools(): Array<SdkMcpToolDefinition<any>> { // eslint-disa
         const token = configValue('TRAVELPAYOUTS_TOKEN');
         const failed = (who: string) => (err: unknown) => `${who}: could not be asked (${(err as Error).message.slice(0, 80)}).`;
         return text((await Promise.all([
-          ryanairPrices(q).catch(failed('Ryanair')),
-          token ? aviasalesPrices(q, token).catch(failed('Aviasales')) : 'Aviasales: not set up (free token from travelpayouts.com, ask_secret "travelpayouts_token").',
+          ryanairPrices(q, get).catch(failed('Ryanair')),
+          token ? aviasalesPrices({ ...q, currency: a.currency ? q.currency : 'RUB' }, token, get).catch(failed('Aviasales')) : 'Aviasales: not set up (free token from travelpayouts.com, ask_secret "travelpayouts_token").',
         ])).join('\n'));
       },
     ),
