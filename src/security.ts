@@ -317,7 +317,8 @@ export async function readLimited(res: Response, max: number): Promise<Buffer> {
 export function redirectInit(status: number, from: string, to: string, init: RequestInit): RequestInit {
   const headers = new Headers(init.headers);
   if (new URL(to).origin !== new URL(from).origin) {
-    for (const h of ['authorization', 'cookie', 'proxy-authorization']) headers.delete(h);
+    // Also X-API-Key, x-access-token and the like.
+    for (const h of [...headers.keys()]) if (/auth|cookie|key|token|secret/i.test(h)) headers.delete(h);
   }
   const method = (init.method ?? 'GET').toUpperCase();
   const toGet = status === 303 ? method !== 'HEAD' : (status === 301 || status === 302) && method === 'POST';

@@ -231,7 +231,8 @@ Which travel sites answer a server (tested December 2026):
 | ✅ Hotels | trivago (its own agent interface) | Includes prices of Booking.com, Agoda and the hotels |
 | ✅ Airbnb | Browser | |
 | 🔑 Russian routes | Aviasales through [Travelpayouts](https://www.travelpayouts.com) | Free token; prices other travellers saw in the last days. Not tested with a real token |
-| ❌ | travel.ozon.ru, Booking.com, Skyscanner, Google Flights | Refuse servers or show a robot check: you get the link |
+| 🔑 Google Flights and Hotels | [SerpApi](https://serpapi.com) | Say "connect SerpApi"; the agent asks for the key. Not tested with a real key |
+| ❌ | travel.ozon.ru, Booking.com, Skyscanner, Google Flights directly | Refuse servers or show a robot check: you get the link |
 
 ### Research, bookings and trips
 
@@ -298,7 +299,7 @@ You:       "Yes"
 CakeAgent:  Installed. Available now.
 ```
 
-**MCP servers** — The agent searches the [official MCP Registry](https://registry.modelcontextprotocol.io) for tool servers. It prefers the service's own hosted server (Notion, Linear, Atlassian and others): it sends you their sign-in link, you sign in on your phone, and the page that opens afterwards does not load — that is expected. Copy its address, or share it to the chat; the sign-in finishes and your message is deleted. Without a hosted server, or when its sign-in fails, the agent installs a package from the registry, pinned to its version; keys you send it are stored in the vault. Servers go into `.mcp.json`, load on the next message, and get their own `/command` in the Telegram menu.
+**MCP servers** — The agent searches the [official MCP Registry](https://registry.modelcontextprotocol.io) for tool servers. It prefers the service's own hosted server (Notion, Linear, Atlassian and others): it sends you their sign-in link, you sign in on your phone, and the page that opens afterwards does not load — that is expected. Copy its address, or share it to the chat; the sign-in finishes and your message is deleted. A hosted server that takes an API key instead works too: the agent asks for the key (your message is deleted at once), a card names the key and the server it goes to. Without a hosted server, or when its sign-in fails, the agent installs a package from the registry, pinned to its version; keys you send it are stored in the vault. Servers go into `.mcp.json`, load on the next message, and get their own `/command` in the Telegram menu.
 
 **Skills** — Knowledge packs from [skills.sh](https://skills.sh) inject documentation and CLI knowledge directly into the agent's prompt. Used when no MCP server exists for a service.
 
@@ -310,7 +311,7 @@ CakeAgent:  Installed. Available now.
 | `schedule_task` / `list_schedules` / `update_schedule` / `delete_schedule` | Task scheduling with cron expressions (e.g. `0 9 * * 1-5` = weekdays at 9am) |
 | `search_mcp_registry` | Search the official MCP registry |
 | `web_fetch` | Fetch HTTPS pages/APIs with SSRF protection |
-| `connect_service` | Connect a hosted MCP server with your sign-in |
+| `connect_service` | Connect a hosted MCP server with your sign-in or an API key |
 | `install_tool` / `remove_tool` / `list_tools` | Manage MCP servers |
 | `install_skill` / `remove_skill` / `list_skills` / `read_skill` | Manage skills.sh integrations |
 | `update_settings` | Change settings |

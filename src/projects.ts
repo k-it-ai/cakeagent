@@ -16,7 +16,7 @@ import * as z from 'zod';
 import { addSchedule, deleteSchedule, getDb, logAudit } from './store.js';
 import { ownerOkIfTainted } from './approvals.js';
 import { nextRunOf } from './scheduler.js';
-import { oneLine, untrustedBlock } from './security.js';
+import { cardLine, oneLine, untrustedBlock } from './security.js';
 import { isoDay } from './tasks.js';
 import type { Button, RunState } from './types.js';
 import { toolText as text } from './types.js';
@@ -119,7 +119,8 @@ export async function showOptions(id: number, options: Option[]): Promise<string
   const list = options.slice(0, 3).map(o => ({ name: oneLine(o.name, 80), facts: oneLine(o.facts, 400), ...(o.url && /^https:\/\/\S+$/.test(o.url) ? { url: o.url } : {}) }));
   const round = randomBytes(4).toString('hex');
   getDb().prepare('UPDATE projects SET options = ?, round = ? WHERE id = ?').run(JSON.stringify(list), round, id);
-  await show(`🧭 *${p.title}*\n${optionLines(list)}\n\nWhich one? You can also just write what is missing.`, [
+  const shown = list.map(o => ({ ...o, name: cardLine(o.name), facts: cardLine(o.facts) }));
+  await show(`🧭 *${cardLine(p.title)}*\n${optionLines(shown)}\n\nWhich one? You can also just write what is missing.`, [
     list.map((_, i) => ({ text: `👍 ${i + 1}`, data: `pj:${id}:${round}:${i + 1}` })),
     [{ text: '👎 None of these', data: `pj:${id}:${round}:0` }],
   ]);

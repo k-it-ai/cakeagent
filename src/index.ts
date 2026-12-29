@@ -280,11 +280,11 @@ initApprovals({
 });
 
 initIdeas((text, buttons) => telegram.sendButtons(config.telegramChatId, text, buttons, { silent: true }));
-initProjects((text, buttons) => telegram.sendButtons(config.telegramChatId, text, buttons));
+initProjects((text, buttons) => telegram.sendButtons(config.telegramChatId, text, buttons, { preview: true }));
 
 // Draft and invite cards: the owner's tap sends (no run waits for it).
 initDrafts({
-  send: (text) => telegram.send(config.telegramChatId, text),
+  send: (text) => telegram.send(config.telegramChatId, text, { preview: false }),
   sendButtons: (text, buttons, opts) => telegram.sendButtons(config.telegramChatId, text, buttons, opts),
   edit: (messageId, text, buttons) => telegram.editMessage(config.telegramChatId, messageId, text, buttons),
   sendMail, addEvent, ownerAddress,
@@ -895,12 +895,15 @@ function makeRunContext(chatId: string, allowedTools?: string[]) {
   };
 }
 
+/** A run that reads mail but cannot open web pages (morning brief, meeting brief) gets no way out through a link preview either. */
+const mayPreview = (s: RunState) => !s.allowedTools || s.allowedTools.includes('mcp__cakeagent__web_fetch');
+
 // Apply side effects queued by one agent run. Each run owns its state, so a
 // failed/parallel run cannot leak messages/files/schedules into another chat.
 async function flushRunState(state: RunState, chatId: string): Promise<void> {
   for (const text of state.pendingMessages.splice(0)) {
     try {
-      await telegram.send(chatId, text);
+      await telegram.send(chatId, text, { preview: mayPreview(state) });
     } catch (err) {
       log.error({ context: 'telegram', err: (err as Error).message }, 'Pending message failed');
     }
@@ -1209,7 +1212,7 @@ async function executeScheduledTask(task: ScheduledTask): Promise<void> {
     // [QUIET]: the task looked and found nothing worth a message (price watch,
     // a routine that did not apply).
     if (result?.trim() && !task.system && !sentTexts.has(result.trim()) && !/^\s*\[QUIET\]/.test(result)) {
-      await telegram.send(task.chatId, result);
+      await telegram.send(task.chatId, result, { preview: mayPreview(run.state) });
     }
     advanceScheduledTask(task);
     // The chat session was compacted during this run (PreCompact): save the
@@ -1424,7 +1427,7 @@ function onRoutineMail(m: MailCandidate): void {
 }
 
 const watcherDeps = {
-  send: (text: string, opts?: { silent?: boolean }) => telegram.send(config.telegramChatId, text, opts),
+  send: (text: string, opts?: { silent?: boolean }) => telegram.send(config.telegramChatId, text, { ...opts, preview: false }),
   sendButtons: (text: string, buttons: Array<Array<{ text: string; data: string }>>, opts?: { silent?: boolean }) =>
     telegram.sendButtons(config.telegramChatId, text, buttons, opts),
   triage: triageMail,

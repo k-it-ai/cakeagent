@@ -61,6 +61,8 @@ export interface Channel {
 export interface SendOptions {
   /** Deliver without a notification sound (non-urgent updates). */
   silent?: boolean;
+  /** Let Telegram open the first link for a preview. Default: yes for messages, no for cards (they quote mail and calendar entries). */
+  preview?: boolean;
 }
 
 export interface Button {

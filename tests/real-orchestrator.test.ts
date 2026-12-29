@@ -331,6 +331,11 @@ test('orchestrator: a project step, its buttons, a meeting brief and an edited d
   assert.ok(tools.includes('mcp__cakeagent__task_list'), tools.join());
   assert.ok(tools.every(n => /^mcp__cakeagent__(search_mail|read_mail|task_list|find_contact|read_memory|search_memory|search_messages|calendar_list)$/.test(n)), tools.join());
 
+  // The brief reads mail and has no way out: no link preview. The project step can open pages anyway.
+  const answers = () => tg.calls.filter(c => c.method === 'sendMessage' && c.body.text === 'hello').map(c => !!c.body.link_preview_options?.is_disabled).sort();
+  await wait('both results', () => answers().length === 2);
+  assert.deepEqual(answers(), [false, true]);
+
   tg.button(`pj:${p.id}:00000000:2`);
   await wait('old options', () => tg.calls.find(c => c.method === 'answerCallbackQuery' && /newer list/.test(c.body.text ?? '')));
   tg.button(`pj:${p.id}:${round}:2`);

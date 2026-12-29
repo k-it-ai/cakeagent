@@ -13,7 +13,7 @@ import type { SdkMcpToolDefinition } from '@anthropic-ai/claude-agent-sdk';
 import * as z from 'zod';
 import { oneLine, readLimited, safeFetch } from './security.js';
 import { configValue } from './secrets.js';
-import { realDate } from './tasks.js';
+import { isoDay, realDate } from './tasks.js';
 import { toolText as text } from './types.js';
 
 export interface FlightQuery { from: string; to: string; depart: string; return?: string; adults: number; currency: string }
@@ -32,15 +32,19 @@ const list = (v: unknown, key: string) => { const a = (v as Record<string, unkno
 
 /** The cheapest Ryanair fare of these days, for everyone together. */
 export async function ryanairPrices(q: FlightQuery, get: Get = getJson): Promise<string> {
+  // Without the length of stay it leaves out same-day returns.
+  const nights = q.return ? String(Math.round((Date.parse(q.return) - Date.parse(q.depart)) / 86_400_000)) : '';
   const p = new URLSearchParams({
     departureAirportIataCode: q.from, arrivalAirportIataCode: q.to, adultPaxCount: String(q.adults), currency: q.currency, market: 'en-gb',
     outboundDepartureDateFrom: q.depart, outboundDepartureDateTo: q.depart,
-    ...(q.return ? { inboundDepartureDateFrom: q.return, inboundDepartureDateTo: q.return } : {}),
+    ...(q.return ? { inboundDepartureDateFrom: q.return, inboundDepartureDateTo: q.return, durationFrom: nights, durationTo: nights } : {}),
   });
   const fares = list(await get(`https://www.ryanair.com/api/farfnd/v4/${q.return ? 'roundTripFares' : 'oneWayFares'}?${p}`), 'fares');
   const leg = (f: Record<string, any> | undefined) => // eslint-disable-line @typescript-eslint/no-explicit-any
     (f ? `${str(f.flightNumber)} ${str(f.departureAirport?.iataCode)}→${str(f.arrivalAirport?.iataCode)} ${when(f.departureDate)}–${when(f.arrivalDate).slice(11)} ${str(f.price?.value)}` : '');
-  if (!fares.length) return 'Ryanair: no fare between these two airports on these days (it needs airport codes such as FCO or CIA, not the city code ROM).';
+  if (!fares.length) return 'Ryanair: found no fare between these two airports on these days (it needs airport codes such as FCO or CIA, not the city code ROM). Sold out and not flown look the same here.';
+  // It leaves the price empty in a currency it does not sell in (roubles).
+  if (typeof fares[0]!.summary?.price?.value !== 'number') return q.currency === 'EUR' ? 'Ryanair: flies then, but gave no price.' : ryanairPrices({ ...q, currency: 'EUR' }, get);
   return fares.slice(0, 3).map(f => `Ryanair, its own price: ${str(f.summary?.price?.value)} ${str(f.summary?.price?.currencyCode, 3)} in total for ${q.adults} without bags — ` +
     [leg(f.outbound), leg(f.inbound)].filter(Boolean).join(' · ')).join('\n') + '\nBook: https://www.ryanair.com';
 }
@@ -72,6 +76,7 @@ export function travelTools(): Array<SdkMcpToolDefinition<any>> { // eslint-disa
       },
       async (a) => {
         if (!realDate(a.depart) || (a.return !== undefined && (!realDate(a.return) || a.return < a.depart))) return text('Dates must be YYYY-MM-DD, the return not before the departure.');
+        if (a.depart < isoDay(new Date())) return text('That day is in the past.');
         const q: FlightQuery = { from: a.from.toUpperCase(), to: a.to.toUpperCase(), depart: a.depart, return: a.return, adults: a.adults ?? 1, currency: (a.currency ?? 'EUR').toUpperCase() };
         const token = configValue('TRAVELPAYOUTS_TOKEN');
         const failed = (who: string) => (err: unknown) => `${who}: could not be asked (${(err as Error).message.slice(0, 80)}).`;
