@@ -73,6 +73,14 @@ async function waitFor<T>(what: string, fn: () => T | undefined | false, ms = 15
   throw new Error(`Timed out waiting for ${what}`);
 }
 
+/** Claude Code may still write its last files for a moment after the bot has gone. */
+async function removeDir(dir: string): Promise<void> {
+  for (let i = 0; ; i++) {
+    try { rmSync(dir, { recursive: true, force: true }); return; }
+    catch (err) { if (i >= 50) throw err; await new Promise(r => setTimeout(r, 100)); }
+  }
+}
+
 function boot(dir: string, port: number): { child: ChildProcess; output: () => string } {
   const preload = join(dir, 'preload.mjs');
   writeFileSync(preload, `
@@ -104,7 +112,7 @@ test('orchestrator: boots, answers the owner, ignores strangers, shuts down clea
   const tg = fakeTelegram();
   await new Promise<void>(r => tg.server.listen(0, '127.0.0.1', r));
   const port = (tg.server.address() as { port: number }).port;
-  t.after(() => { tg.server.close(); rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }); });
+  t.after(() => { tg.server.close(); return removeDir(dir); });
 
   mkdirSync(join(dir, 'workspace'), { recursive: true });
   // An existing install: a fresh one starts the agent's intro run (the model).
@@ -254,7 +262,7 @@ test('orchestrator: the memory update after an answer holds up nothing, and /sto
   // The model answers chats at once and never answers the memory run.
   const extraction = (body: string) => body.includes('You are a memory extraction agent');
   const model = await fakeProvider([], extraction);
-  t.after(() => { for (const s of [tg.server, model.server]) { s.closeAllConnections(); s.close(); } rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }); });
+  t.after(() => { for (const s of [tg.server, model.server]) { s.closeAllConnections(); s.close(); } return removeDir(dir); });
 
   existingInstall(dir, `ANTHROPIC_API_KEY=k\nANTHROPIC_BASE_URL=http://127.0.0.1:${model.port}\n`);
   const store = await import('../src/store.js');
@@ -285,12 +293,43 @@ test('orchestrator: the memory update after an answer holds up nothing, and /sto
   assert.doesNotMatch(app.output(), /Memory extraction failed/);
 });
 
+test('orchestrator: a task deleted or paused while it waits in the queue is dropped, the next one runs', { timeout: 60_000 }, async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'cake-e2e-'));
+  const tg = fakeTelegram();
+  await new Promise<void>(r => tg.server.listen(0, '127.0.0.1', r));
+  const model = await fakeProvider([], body => body.includes('FIRST TASK'));
+  t.after(() => { for (const s of [tg.server, model.server]) { s.closeAllConnections(); s.close(); } return removeDir(dir); });
+  existingInstall(dir, `ANTHROPIC_API_KEY=k\nANTHROPIC_BASE_URL=http://127.0.0.1:${model.port}\n`);
+  const store = await import('../src/store.js');
+  store.initDb(join(dir, 'data'));
+  const now = new Date().toISOString();
+  const add = (task: string) => store.addSchedule({ chatId: OWNER, task, scheduleType: 'once', scheduleValue: now, nextRun: now, contextMode: 'isolated', status: 'active', recurring: false, system: false, systemKey: null });
+  add('FIRST TASK never ends'); const paused = add('SECOND TASK'), deleted = add('THIRD TASK'); add('FOURTH TASK');
+  store.closeDb();
+
+  const app = boot(dir, (tg.server.address() as { port: number }).port);
+  t.after(() => { if (app.child.exitCode === null) app.child.kill('SIGKILL'); });
+  const wait = (what: string, fn: () => unknown) => waitFor(what, () => !!fn(), 25_000).catch(e => { throw new Error(`${e.message}\n${app.output().slice(-1500)}`); });
+  const ran = (text: string) => model.seen.some(s => s.body.includes(text));
+  await wait('first task', () => ran('FIRST TASK'));
+  const db = new Database(join(dir, 'data/store.db'));
+  db.prepare("UPDATE schedules SET status = 'paused' WHERE id = ?").run(paused);
+  db.prepare('DELETE FROM schedules WHERE id = ?').run(deleted);
+  db.close();
+  tg.message(OWNER, '/stop');
+  await wait('fourth task', () => ran('FOURTH TASK'));
+  assert.ok(!ran('SECOND TASK') && !ran('THIRD TASK'));
+  assert.doesNotMatch(app.output(), /RangeError/);
+  app.child.kill('SIGTERM');
+  assert.equal(await new Promise<number | null>(r => app.child.on('exit', r)), 0, app.output().slice(-2000));
+});
+
 test('orchestrator: a project step, its buttons, a meeting brief and an edited draft', { timeout: 90_000 }, async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'cake-e2e-'));
   const tg = fakeTelegram();
   await new Promise<void>(r => tg.server.listen(0, '127.0.0.1', r));
   const model = await fakeProvider();
-  t.after(() => { for (const s of [tg.server, model.server]) { s.closeAllConnections(); s.close(); } rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }); });
+  t.after(() => { for (const s of [tg.server, model.server]) { s.closeAllConnections(); s.close(); } return removeDir(dir); });
   existingInstall(dir, `ANTHROPIC_API_KEY=k\nANTHROPIC_BASE_URL=http://127.0.0.1:${model.port}\n`);
   const store = await import('../src/store.js');
   const { startProject, showOptions, initProjects, getProject } = await import('../src/projects.js');
@@ -303,6 +342,8 @@ test('orchestrator: a project step, its buttons, a meeting brief and an edited d
   const round = getProject(p.id)!.round!;
   const meeting = meetingTask({ uid: 'u', summary: 'Call with Anna', start: '' }, Date.now(), '')!;
   store.addSchedule({ chatId: OWNER, task: meeting.task, scheduleType: 'once', scheduleValue: meeting.at, nextRun: meeting.at, contextMode: 'isolated', status: 'active', recurring: false, system: false, systemKey: null });
+  const late = meetingTask({ uid: 'late', summary: 'Call with Late Larry', start: '' }, Date.now() - 60_000, '', Date.now() - 3_600_000)!;
+  store.addSchedule({ chatId: OWNER, task: late.task, scheduleType: 'once', scheduleValue: late.at, nextRun: late.at, contextMode: 'isolated', status: 'active', recurring: false, system: false, systemKey: null });
   store.getDb().prepare('INSERT INTO cards (id, payload, message_id, created_at) VALUES (1, ?, 555, ?)')
     .run(JSON.stringify({ kind: 'mail', mail: { to: ['anna@friends.test'], subject: 'Re: Dinner', body: 'Friday works.' }, replyToUid: 12 }), Date.now());
   store.closeDb();
@@ -336,6 +377,9 @@ test('orchestrator: a project step, its buttons, a meeting brief and an edited d
   await wait('both results', () => answers().length === 2);
   assert.deepEqual(answers(), [false, true]);
 
+  assert.ok(!run('Late Larry'), 'no brief once the meeting has begun');
+  assert.equal((db.prepare("SELECT status FROM schedules WHERE task LIKE '%Late Larry%'").get() as { status: string }).status, 'completed');
+
   tg.button(`pj:${p.id}:00000000:2`);
   await wait('old options', () => tg.calls.find(c => c.method === 'answerCallbackQuery' && /newer list/.test(c.body.text ?? '')));
   tg.button(`pj:${p.id}:${round}:2`);
@@ -360,7 +404,7 @@ test('orchestrator: /restart waits for a mail that is being sent', { timeout: 60
   let connected = false;
   const smtp = createTcpServer(c => { connected = true; c.on('error', () => {}); setTimeout(() => c.destroy(), 3000); });
   await new Promise<void>(r => smtp.listen(0, '127.0.0.1', r));
-  t.after(() => { tg.server.closeAllConnections(); tg.server.close(); smtp.close(); rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }); });
+  t.after(() => { tg.server.closeAllConnections(); tg.server.close(); smtp.close(); return removeDir(dir); });
   existingInstall(dir, 'MAIL_ADDRESS=owner@example.test\nMAIL_PASSWORD=x\nMAIL_IMAP_HOST=127.0.0.1\nMAIL_IMAP_PORT=1\nMAIL_SMTP_HOST=127.0.0.1\n' +
     `MAIL_SMTP_PORT=${(smtp.address() as { port: number }).port}\n`);
   const store = await import('../src/store.js');

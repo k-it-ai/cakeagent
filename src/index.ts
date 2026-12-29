@@ -288,7 +288,8 @@ initDrafts({
   sendButtons: (text, buttons, opts) => telegram.sendButtons(config.telegramChatId, text, buttons, opts),
   edit: (messageId, text, buttons) => telegram.editMessage(config.telegramChatId, messageId, text, buttons),
   sendMail, addEvent, ownerAddress,
-  mayAnswer: (kind, m) => !!m.headers && verifiedSender({ sender: m.sender, headers: m.headers }) && useStanding(kind, m.sender),
+  // While paused, events wait on their card.
+  mayAnswer: (kind, m) => !getPause() && !!m.headers && verifiedSender({ sender: m.sender, headers: m.headers }) && useStanding(kind, m.sender),
   calendarFile: async (uid, part) => (await downloadAttachment(uid, part, 'INBOX', 512 * 1024))?.data.toString('utf-8') ?? null,
   calendar: () => (calendarConfigured() ? { save: saveIcs, remove: removeIcs, overlapping } : null),
 });
@@ -825,10 +826,9 @@ function tryStartTask(task: ScheduledTask): boolean {
 function drain(): void {
   if (!busy.chat && chatWaiting) { chatWaiting = false; scheduleAgentRun(); }
   if (getPause()) return;
-  for (let i = 0; i < taskQueue.length;) {
-    if (tryStartTask(taskQueue[i]!)) taskQueue.splice(i, 1);
-    else i++;
-  }
+  // Off the queue before it starts: a task that has nothing to do (deleted or
+  // paused meanwhile) ends at once and calls drain() again from in here.
+  for (const task of taskQueue.splice(0)) if (!tryStartTask(task)) taskQueue.push(task);
 }
 
 // One chat run at a time. Messages that arrive meanwhile wait (chatWaiting)
@@ -1166,6 +1166,8 @@ async function executeScheduledTask(task: ScheduledTask): Promise<void> {
     const current = store.getScheduleById(task.id);
     if (!current || current.status !== 'active') return;
     task = current;
+    // Held by a pause or a restart until the meeting has begun: too late to prepare it.
+    if (task.task.startsWith(MEETING_MARK) && Date.now() - Date.parse(task.scheduleValue) > 30 * 60_000) { advanceScheduledTask(task); return; }
     const currentSettings = store.loadSettings();
     const lang = currentSettings.language;
     const sessionId = task.contextMode === 'chat' ? (store.getSession() ?? undefined) : undefined;

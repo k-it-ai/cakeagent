@@ -257,8 +257,8 @@ export async function offerMailEvent(m: { uid: number; from: string; sender: str
 
 /** Who invited the owner to this event: the copy in the calendar leaves the guests out. */
 export function eventOrganizer(uid: string): string | null {
-  const r = uid && getDb().prepare("SELECT json_extract(payload, '$.organizer') AS o FROM cards WHERE json_extract(payload, '$.uid') = ? ORDER BY id DESC LIMIT 1").get(uid) as { o: string | null } | undefined | '';
-  return r ? r.o?.toLowerCase() ?? null : null;
+  const r = getDb().prepare("SELECT json_extract(payload, '$.organizer') AS o FROM cards WHERE json_extract(payload, '$.uid') = ? ORDER BY id DESC LIMIT 1").get(uid) as { o: string | null } | undefined;
+  return r?.o?.toLowerCase() ?? null;
 }
 
 function bookingEvent(sender: string, b: Booking): ReturnType<typeof parseMailedEvent> {
