@@ -7,9 +7,18 @@
 [![Build](https://github.com/k-it-ai/cakeagent/actions/workflows/build.yml/badge.svg)](https://github.com/k-it-ai/cakeagent/actions/workflows/build.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-A personal AI agent you can actually read — around 15,000 lines of TypeScript and 8 runtime dependencies.
+A personal AI agent you can actually read — around 15,500 lines of TypeScript and 8 runtime dependencies.
 
-CakeAgent connects Claude to Telegram and gives it tools, voice, scheduling, file access, web fetch, and code execution. It can also read and send your mail, keep your calendar, file receipts, make phone calls and browse the web — each one asks you before it acts for you. New capabilities come from two ecosystems: **MCP** (runtime tool servers) and **skills.sh** (knowledge-driven CLI integrations). Ask "add Google Calendar" in chat and it installs itself.
+CakeAgent connects Claude to Telegram and gives it tools, voice, scheduling, file access, web fetch, and code execution. On top of that it works like a secretary:
+
+- **Mail** — tells you what matters, prepares replies and reminders, tracks parcels, unsubscribes newsletters
+- **Calendar and contacts** — invitations, bookings and meeting briefs as cards with buttons
+- **Tasks and projects** — to-dos, things you wait for, and plans over several days (a trip, a move)
+- **Receipts and documents** — files invoices, watches prices, finds subscriptions, writes Word, Excel, PowerPoint and PDF
+- **Phone calls, browser, cloud drive, encrypted backup** — each optional
+- **Voice** — understands voice messages in English, German and Russian on your own server
+
+Anything that leaves the server in your name asks you first. New capabilities come from two ecosystems: **MCP** (runtime tool servers) and **skills.sh** (knowledge-driven CLI integrations). Ask "add Google Calendar" in chat and it installs itself.
 
 Runs as a single Node.js 22+ process under a dedicated system user. No web UI, no open ports (the model-key relay listens on 127.0.0.1 only). The optional browser runs in a rootless Podman container.
 
@@ -19,11 +28,11 @@ Runs as a single Node.js 22+ process under a dedicated system user. No web UI, n
 
 Open-source AI assistants have a bloat problem. The popular ones ship 400K+ lines of code, 50+ dependencies, WebSocket control planes, and custom plugin marketplaces — then get hit with critical RCE vulnerabilities and tens of thousands of exposed instances. Their plugin ecosystems? Some have been found to leak credentials.
 
-CakeAgent does little itself and lets the ecosystem do the rest. The entire codebase is ~15,000 lines. Integrations come from two open ecosystems — MCP (thousands of tool servers) and skills.sh (CLI knowledge packs). No custom plugin format, no marketplace.
+CakeAgent does little itself and lets the ecosystem do the rest. The entire codebase is ~15,500 lines. Integrations come from two open ecosystems — MCP (thousands of tool servers) and skills.sh (CLI knowledge packs). No custom plugin format, no marketplace.
 
 | | CakeAgent | Popular alternatives |
 |---|---|---|
-| **Source code** | ~15,000 LOC | 400K+ LOC, 50+ modules |
+| **Source code** | ~15,500 LOC | 400K+ LOC, 50+ modules |
 | **Dependencies** | 8 | 47+ direct |
 | **Open ports** | 0 | WebSocket, HTTP API |
 | **Telegram** | ~500 LOC raw `fetch()` | Framework + adapter |
@@ -35,7 +44,12 @@ CakeAgent does little itself and lets the ecosystem do the rest. The entire code
 
 ## Install
 
-Linux server with Node.js 22+ required.
+Linux server with Node.js 22+ required. **Memory:** the bot itself uses about 85 MB, and each answer about 150 MB more while it is being written.
+
+| Server | Works? |
+|---|---|
+| 2 GB or more | Yes, everything |
+| 1 GB, 1 core | Should, without the browser (measured, not yet run on such a server for weeks). Below 1.8 GB the bot does background jobs one at a time and waits with them while it talks to you; the installer offers 2 GB of swap. Anthropic itself recommends more memory for Claude Code |
 
 **Quick install:**
 
@@ -101,43 +115,52 @@ Admin steps that need root run as short-lived systemd jobs (`cakeagent-job@<name
 sudo bash /usr/local/lib/cakeagent/setup.sh uninstall
 ```
 
-Removes the service and root jobs, the `cakeagent` users, the sudoers entry, the vault key, the update mirror, `/opt/cakeagent-docs`, `/opt/cakeagent-whisper` and `/opt/cakeagent` entirely (data included; restore from a backup if you reinstall). System packages stay.
+Removes the service and root jobs, the `cakeagent` users, the sudoers entry, the vault key, the update mirror, `/opt/cakeagent-docs`, `/opt/cakeagent-speech`, the swap file it added and `/opt/cakeagent` entirely (data included; restore from a backup if you reinstall). System packages stay.
 
 ---
 
 ## Architecture
 
 ```
-┌──────────────┐     ┌───────────────┐     ┌───────────────┐
-│   Telegram   │────▶│  Orchestrator │────▶│  Claude Agent │
-│  (raw fetch) │◀────│  (index.ts)   │◀────│  SDK query()  │
-└──────────────┘     └───────┬───────┘     └──────┬────────┘
-                             │                    │
-       ┌─────────────────────┼────────────────────┤
-       │                     │                    │
-┌──────┴──────┐       ┌──────┴──────┐      ┌──────┴──────────┐
-│   SQLite    │       │    Voice    │      │ Security Hooks  │
-│ (store.ts)  │       │  STT / TTS  │      │  (7 PreToolUse  │
-└─────────────┘       └─────────────┘      │  + SubagentStart│
-                                           │   + PreCompact) │
-                                           └──────┬──────────┘
-       ┌──────────────────────────────────────────┴┐
-       │              Tool Layer                   │
-       │                                           │
-       │  ┌─────────────┐ ┌───────────┐ ┌───────┐  │
-       │  │ ~70 Built-in│ │ External  │ │Skills │  │
-       │  │  MCP Tools  │ │ MCP (.mcp)│ │(.sh)  │  │
-       │  └─────────────┘ └───────────┘ └───────┘  │
-       └───────────────────────────────────────────┘
+ Telegram ◀──▶ Orchestrator (one Node.js process, user cakeagent) ◀──▶ mail, calendar, contacts, drive
+                │  polling, commands, buttons, cards, scheduler, two lanes
+                ├─ SQLite: messages, tasks, schedules, cards, audit log; encrypted vault
+                ├─ data/memory: topic files     data/receipts: archive
+                │
+                │  one process per answer or task
+                ├──▶ Claude Code (user cakeagent-agent): model, shell, files in workspace/
+                │      ├─ security hooks check every tool call
+                │      ├─ ~80 built-in tools ─────▶ run inside the orchestrator
+                │      ├─ external MCP servers ───▶ through a relay in the orchestrator:
+                │      │                             hosted ones by https, local ones as cakeagent-mcp
+                │      └─ model requests ─────────▶ key relay (127.0.0.1) ──▶ Anthropic or OpenRouter
+                │
+                ├──▶ speech recognition (TinyASR, a process per voice message)
+                ├──▶ browser (rootless Podman, own filter for outgoing traffic)
+                └──▶ root helper setup.sh: admin commands and five fixed jobs, only after your ✅
 ```
+
+The three users are the privilege split: the agent's shell can read neither your keys nor the bot's data, and installed tool servers can read neither. The passwords and the real model key stay in the orchestrator.
+
+| Part | Files |
+|---|---|
+| Orchestrator, Telegram | `src/index.ts`, `channels/telegram.ts`, `src/scheduler.ts`, `src/cron.ts` |
+| Agent runs | `src/agent.ts`, `src/provider.ts`, `src/keyrelay.ts`, `src/privsep.ts`, `src/usage.ts` |
+| Rules and approvals | `src/hooks.ts`, `src/policy.ts`, `src/approvals.ts`, `src/rules.ts`, `src/security.ts` |
+| Tools | `src/tools.ts` (core), `src/connectors/` (mail, calendar, contacts, drive), one file per feature |
+| Integrations | `src/mcpproxy.ts`, `src/mcpauth.ts` |
+| Storage | `src/store.ts`, `src/vault.ts`, `src/secrets.ts`, `src/memory.ts` |
+| Root side | `setup.sh`, `src/jobs.ts` |
+
+`CLAUDE.md` describes every file and the security decisions behind it.
 
 Messages go through three layers. Most never reach the Claude API:
 
-1. **Settings callbacks** (inline keyboard buttons) — handled directly in the orchestrator
-2. **Commands** (`/status`, `/settings`, `/update`, etc.) — handled in the orchestrator
+1. **Buttons** (settings, cards, task list) — handled directly in the orchestrator
+2. **Commands** (`/status`, `/settings`, `/update`, etc.) — handled in the orchestrator, at once, also while a task runs
 3. **Everything else** — sent to Claude as a prompt with conversation context and persistent memory
 
-Two lanes run side by side: **chat** (your messages) and **background** (scheduled tasks, mail triage, memory upkeep). A long background job never blocks a reply. `/stop` ends whatever is running now; `/pause` holds all background work until `/resume`.
+Two lanes run side by side: **chat** (your messages) and **background** (scheduled tasks, mail triage, memory upkeep). A long background job never blocks a reply. On a server with little memory background jobs wait until nothing else runs. `/stop` ends whatever is running now; `/pause` holds all background work until `/resume`.
 
 ---
 
@@ -153,16 +176,15 @@ Responses are streamed as the agent works. Intermediate text (thinking, progress
 
 ### Memory and autonomous behavior
 
-Memory is a small index plus topic files (`data/memory/<topic>.md`, e.g. `profile`, `work`, `health`). Every prompt gets the index — one summary line per topic — and the agent reads a topic in full only when it needs it. This keeps prompts short as memory grows. When you say "remember that..." it writes to the right topic. Memory survives restarts and `/reset`. `/memory` shows every topic with 📖 read and 🗑 forget buttons; the agent can search all topics at once.
+Memory is a small index plus topic files (`data/memory/<topic>.md`, e.g. `profile`, `work`, `health`). Every conversation starts with the index — one summary line per topic, sent again when it changes — and the agent reads a topic in full only when it needs it. This keeps prompts short as memory grows. When you say "remember that..." it writes to the right topic. Memory survives restarts and `/reset`. `/memory` shows every topic with 📖 read and 🗑 forget buttons; the agent can search all topics at once.
 
-Three system tasks run automatically (configurable via settings, disable by setting cron to empty string):
+Three system tasks run automatically (turn the first two off in `/settings`; tell the agent to change a time):
 
 | Task | Default schedule | What it does |
 |------|-----------------|-------------|
 | **Morning check-in** | 8:57am daily | Today's appointments with one line of prep per meeting (from your latest mail with those people), due tasks, quiet follow-ups, mail that needs you — and, if there is something good, 1–3 ideas with ➕ buttons |
 | **Evening note** | 8:47pm daily | A short, humble wrap-up: what happened, what is coming tomorrow. On quiet days just a short good night |
 | **Dream** | 3:23am daily | Tidies memory topics — removes outdated entries, merges duplicates, fixes contradictions |
-
 
 Scheduling uses standard 5-field cron expressions (`minute hour day month weekday`). Missed tasks are recovered on restart — one-shot tasks fire, recurring tasks silently advance.
 
@@ -276,11 +298,11 @@ Addresses and similar details you want reused ("my home address", "the office") 
 
 ### Voice
 
-Two separate toggles in `/settings` — **Voice In** (speech-to-text) and **Voice Out** (text-to-speech). The first time, the server installs ffmpeg, builds whisper.cpp from a pinned release and downloads the speech model (checksum-checked) into a root-owned folder, `/opt/cakeagent-whisper`; this takes a few minutes. Speech models: `tiny`, `base` (default), `small`, `medium`, `large-v3-turbo`, `large-v3` — after changing `voiceSttModel`, ask "set up voice" again.
+Two separate toggles in `/settings` — **Voice In** (speech-to-text) and **Voice Out** (text-to-speech). The first time, the server installs ffmpeg and downloads the speech model (70 MB, checksum-checked) into a root-owned folder, `/opt/cakeagent-speech`; this takes a minute or two. **Voice In understands English, German and Russian** and finds the language by itself; if it does not understand a message (very short ones, other languages), it asks you to repeat or write. A 15-second message takes about 4 seconds on one CPU core and 170 MB of memory while it runs.
 
 | | Provider | Runs where |
 |---|---|---|
-| **Speech-to-text** | whisper.cpp | Local (audio never leaves the server) |
+| **Speech-to-text** | [TinyASR](https://github.com/dkaraush/tinyasr) (GPL-3.0, downloaded from its author, not part of this repository) | Local (audio never leaves the server) |
 | **Text-to-speech** | Edge TTS | Microsoft (free, no API key, no account) |
 
 **Recordings.** Send a meeting recording (5 min or more, as voice, audio or an audio file up to Telegram's 20 MB bot limit). It is transcribed in the background on your server, then you get a summary, decisions and action items; your to-dos and what others owe you go on your task list, and it offers a recap mail.
@@ -315,6 +337,7 @@ CakeAgent:  Installed. Available now.
 | `install_tool` / `remove_tool` / `list_tools` | Manage MCP servers |
 | `install_skill` / `remove_skill` / `list_skills` / `read_skill` | Manage skills.sh integrations |
 | `update_settings` | Change settings |
+| `admin_command` | One admin command as root (packages, services, firewall, config files, certificates); each needs your ✅ |
 | `update_memory` / `read_memory` / `rewrite_memory` | Topic memory |
 | `search_messages` | Search past conversations |
 | `list_audit_events` | What was blocked, approved or installed |
@@ -376,7 +399,7 @@ Additional hooks: **SubagentStart** logs all subagent launches to audit. **PreCo
 
 Prompt-injection behaviour has its own regression tests (`tests/injection.test.ts`).
 
-**Known limits.** The agent's main-chat shell is powerful by design; approvals and the taint rule reduce, not remove, the risk of a hostile page talking it into something. Taint lasts for one task: the conversation keeps what the agent read, so a later task you start yourself is not tainted even if it builds on that earlier answer. Network access is recognised by the command (`curl`, `git clone`, an `https://` address …); a script that fetches something by itself is not noticed. Anything lasting or risky still asks or is refused (see above), and the shell rules apply to every task.
+**Known limits.** The agent's main-chat shell is powerful by design; approvals and the taint rule reduce, not remove, the risk of a hostile page talking it into something. Taint lasts for one task: the conversation keeps what the agent read, so a later task you start yourself is not tainted even if it builds on that earlier answer. Network access is recognised by the command (`curl`, `git clone`, an `https://` address …); it also looks into the scripts of the workspace a command names. Not noticed: network use hidden in a module such a script imports or in an installed program, what a command left running in the background writes later, and an old folder moved into the workspace. Anything lasting or risky still asks or is refused (see above), and the shell rules apply to every task.
 
 Shell commands (allowed and denied), approvals, installs and every change a tool makes are logged to the SQLite `audit_log` table (plain reads are not). Injection attempts are logged with sender and content.
 
@@ -387,7 +410,7 @@ Shell commands (allowed and denied), approvals, installs and every change a tool
 | Command | What it does |
 |---------|-------------|
 | `/status` | Model, uptime, skills, active tasks, voice status |
-| `/settings` | Inline keyboard — model (Haiku/Sonnet/Opus), thinking level, voice in/out, morning brief |
+| `/settings` | Inline keyboard — model (Haiku/Sonnet/Opus), thinking level, voice in/out, morning brief, evening note |
 | `/skills` | List installed skills with source and install date |
 | `/tasks` | Your to-dos, waiting-on and promises, with ✓ / 💤 buttons |
 | `/activity` | What I did today, what was blocked, what's coming up |
@@ -406,7 +429,7 @@ Shell commands (allowed and denied), approvals, installs and every change a tool
 sudo bash /usr/local/lib/cakeagent/setup.sh update    # Same as /update (which runs it as a root job)
 sudo bash /usr/local/lib/cakeagent/setup.sh browser   # Install Podman and build the browser container
 sudo bash /usr/local/lib/cakeagent/setup.sh privsep   # Turn the privilege split on again (default at install) or repair it
-sudo bash /usr/local/lib/cakeagent/setup.sh voice     # Speech recognition (ffmpeg, whisper.cpp, model)
+sudo bash /usr/local/lib/cakeagent/setup.sh voice     # Speech recognition (ffmpeg, TinyASR and its models)
 sudo journalctl -u cakeagent -f             # Live logs
 sudo systemctl status cakeagent             # Service status
 ```

@@ -16,7 +16,7 @@
 // before timed events.
 
 import type { ImapFlow } from 'imapflow';
-import { untrustedBlock } from './security.js';
+import { cardLine, untrustedBlock } from './security.js';
 import { ownerOkIfTainted } from './approvals.js';
 import { getDb, getKv, setKv, logAudit } from './store.js';
 import { log } from './logger.js';
@@ -317,7 +317,7 @@ export class MailWatcher {
     }
     if (!push) return;
     const icon = MAIL_ALERT_ICON[r.importance === 'urgent' ? 'urgent' : 'important'];
-    const text = `${icon} *${displayName(m.from)}*: ${m.subject}${r.summary ? `\n${r.summary}` : ''}`;
+    const text = `${icon} *${cardLine(displayName(m.from))}*: ${cardLine(m.subject)}${r.summary ? `\n${cardLine(r.summary)}` : ''}`;
     await this.deps.sendButtons(text, [[
       { text: '👍 Important', data: `fb:${id}:u` },
       { text: '👎 Not important', data: `fb:${id}:d` },
@@ -360,7 +360,7 @@ export async function checkCalendar(deps: Pick<WatcherDeps, 'send' | 'isPaused' 
     const key = `watch:cal:${e.uid}:${e.start}`;
     if (getKv(key)) continue;
     setKv(key, String(now.getTime()));
-    await deps.send(`📅 In ${mins} min: ${e.summary}${e.location ? ` — ${e.location}` : ''}`, { silent: true });
+    await deps.send(`📅 In ${mins} min: ${cardLine(e.summary)}${e.location ? ` — ${cardLine(e.location)}` : ''}`, { silent: true });
     deps.onEventSoon?.(e, startMs);
     sent++;
   }

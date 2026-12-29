@@ -18,7 +18,7 @@ import { oneLine } from './security.js';
 const TASK_KINDS = ['todo', 'waiting', 'promised'] as const;
 type TaskKind = typeof TASK_KINDS[number];
 
-export interface Task {
+interface Task {
   id: number;
   kind: TaskKind;
   title: string;

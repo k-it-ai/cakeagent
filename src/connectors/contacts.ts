@@ -4,7 +4,7 @@
 import type { DAVClient } from 'tsdav';
 import { davClient, davConfigured, textLines, unescapeText } from './dav.js';
 
-export interface Contact {
+interface Contact {
   name: string;
   org?: string;
   emails: string[];

@@ -123,17 +123,17 @@ const STANDING = {
   send_mail: 'send mail without asking to',
 };
 type StandingKind = keyof typeof STANDING;
-export interface Standing { kind: StandingKind; who: string; perDay: number }
+interface Standing { kind: StandingKind; who: string; perDay: number }
 
 export const loadStanding = (): Standing[] => (getKvJson<Standing[]>(STANDING_KEY) ?? []).filter(s => s.kind in STANDING);
-export const standingText = (s: Standing) => `${STANDING[s.kind]} ${s.who} (at most ${s.perDay} a day)`;
+const standingText = (s: Standing) => `${STANDING[s.kind]} ${s.who} (at most ${s.perDay} a day)`;
 
 export function addStanding(s: Standing): void {
   setKv(STANDING_KEY, JSON.stringify([...loadStanding().filter(x => x.kind !== s.kind || x.who !== s.who), s]));
   logAudit('standing_added', standingText(s));
 }
 
-export function removeStanding(kind: string, who: string): boolean {
+function removeStanding(kind: string, who: string): boolean {
   const all = loadStanding(), next = all.filter(s => s.kind !== kind || s.who !== who);
   if (next.length === all.length) return false;
   setKv(STANDING_KEY, JSON.stringify(next));

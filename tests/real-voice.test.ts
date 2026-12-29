@@ -1,19 +1,18 @@
-// Real audio: ffmpeg conversion, whisper.cpp transcription (when
-// $WHISPER_CLI_TEST and $WHISPER_MODEL_TEST point at a binary and a ggml
-// model), and the TTS pipeline with a stand-in edge-tts that records its
-// arguments (the real one needs Microsoft's speech service).
+// Real audio: speech recognition with the real model (installed by `sudo bash
+// setup.sh voice`, or a folder named in $SPEECH_DIR), and the TTS pipeline with
+// a stand-in edge-tts that records its arguments (the real one needs
+// Microsoft's speech service).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { basename, join } from 'node:path';
+import { join } from 'node:path';
 import { DEFAULT_SETTINGS } from '../src/types.js';
+import { SPEECH_FILES } from '../src/stt.js';
+import { synthesizeSpeech, transcribeAudio, voiceReady } from '../src/voice.js';
 
-// voice.ts reads the whisper path once, when it is loaded.
-const whisper = process.env.WHISPER_CLI_TEST, model = process.env.WHISPER_MODEL_TEST;
 const dir = mkdtempSync(join(tmpdir(), 'cake-real-voice-'));
-process.env.WHISPER_CLI = whisper ?? join(dir, 'whisper-cli');
 const noFfmpeg = spawnSync('ffmpeg', ['-version']).error ? 'ffmpeg not installed' : false;
 const voiceDirs = () => readdirSync(tmpdir()).filter(n => n.startsWith('cakeagent-voice-'));
 
@@ -26,7 +25,6 @@ exec ffmpeg -loglevel error -f lavfi -i sine=frequency=440:duration=1 -y "$out"
 `);
   chmodSync(fake, 0o755);
   process.env.EDGE_TTS_BIN = fake;
-  const { synthesizeSpeech } = await import('../src/voice.js');
   const before = voiceDirs().length;
   const ogg = await synthesizeSpeech('-5 °C today. Take a coat.', { ...DEFAULT_SETTINGS, voiceTtsVoice: 'de-DE-KatjaNeural' });
   assert.ok(ogg && ogg.subarray(0, 4).toString() === 'OggS', 'an Ogg file');
@@ -37,48 +35,39 @@ exec ffmpeg -loglevel error -f lavfi -i sine=frequency=440:duration=1 -y "$out"
   assert.equal(voiceDirs().length, before, 'temp folder removed');
 });
 
-test('voice: whisper-cli is told to detect the language (its default is English)', { skip: noFfmpeg || (whisper ? 'the real whisper-cli is used' : false) }, async () => {
-  const { initVoice, transcribeAudio } = await import('../src/voice.js');
-  writeFileSync(process.env.WHISPER_CLI!, `#!/bin/sh
-printf '%s\\n' "$@" > "${join(dir, 'whisper-args.txt')}"
-prev=""; for a in "$@"; do [ "$prev" = "-of" ] && out="$a"; prev="$a"; done
-echo '{"transcription":[{"text":" Привет"}]}' > "$out.json"
-`, { mode: 0o755 });
-  mkdirSync(join(dir, 'models'), { recursive: true });
-  writeFileSync(join(dir, 'models', 'ggml-base.bin'), '');
-  initVoice(dir);
-  const ogg = execFileSync('ffmpeg', ['-loglevel', 'error', '-f', 'lavfi', '-i', 'sine=duration=1', '-c:a', 'libopus', '-f', 'ogg', 'pipe:1']);
-  assert.equal(await transcribeAudio(ogg, { ...DEFAULT_SETTINGS, voiceSttModel: 'base' }), 'Привет');
-  const args = readFileSync(join(dir, 'whisper-args.txt'), 'utf-8').split('\n');
-  assert.equal(args[args.indexOf('-l') + 1], 'auto');
+const speech = process.env.SPEECH_DIR || '/opt/cakeagent-speech';
+const noModel = noFfmpeg || (SPEECH_FILES.every(f => existsSync(join(speech, f))) ? false : 'speech model not installed (setup.sh voice)');
+const note = (name: string) => readFileSync(new URL(`./fixtures/speech/${name}.ogg`, import.meta.url));
+const ff = (...args: string[]) => execFileSync('ffmpeg', ['-loglevel', 'error', ...args, '-c:a', 'libopus', '-f', 'ogg', 'pipe:1'], { maxBuffer: 1e8 });
+const heard = async (audio: Buffer, opts = {}) => {
+  const r = await transcribeAudio(audio, opts);
+  return 'text' in r ? r.text : `PROBLEM ${r.problem}`;
+};
+
+test('voice: English, German and Russian notes are each understood in their own language', { skip: noModel }, async () => {
+  assert.equal((await voiceReady()).stt, true);
+  const before = voiceDirs().length;
+  assert.match(await heard(note('en')), /dinosaurs because they have feathers/i);
+  assert.match(await heard(note('de')), /Orte zum Shoppen in ganz Marokko/i);
+  assert.match(await heard(note('ru')), /сообщается о белом дыме, идущем от завода/i);
+  // Two seconds are enough.
+  assert.match(await heard(ff('-ss', '2.5', '-t', '2.5', '-i', new URL('./fixtures/speech/de.ogg', import.meta.url).pathname)), /Marokko|Shoppen/i);
+  assert.equal(voiceDirs().length, before, 'temp folders removed');
 });
 
-const noWhisper = noFfmpeg || (!whisper || !model || !existsSync(whisper) || !existsSync(model) ? 'set WHISPER_CLI_TEST and WHISPER_MODEL_TEST' : false)
-  || (spawnSync('espeak-ng', ['--version']).error ? 'espeak-ng not installed (makes the test voice)' : false);
+test('voice: silence, a broken file and a playlist end in words for the owner', { skip: noModel }, async () => {
+  assert.match(await heard(ff('-f', 'lavfi', '-t', '3', '-i', 'anullsrc=r=48000:cl=mono')), /^PROBLEM I could not make out any words/);
+  assert.match(await heard(Buffer.from('not audio')), /^PROBLEM The speech recognition failed/);
+  // ffmpeg would open the files a playlist names.
+  const wav = join(dir, 'secret.wav');
+  execFileSync('ffmpeg', ['-loglevel', 'error', '-y', '-i', new URL('./fixtures/speech/en.ogg', import.meta.url).pathname, wav]);
+  assert.match(await heard(Buffer.from(`ffconcat version 1.0\nfile '${wav}'\n`)), /^PROBLEM The speech recognition failed/);
+});
 
-test('voice: a spoken voice note is transcribed by whisper.cpp', { skip: noWhisper }, async () => {
-  const { initVoice, transcribeAudio, checkVoiceDeps } = await import('../src/voice.js');
-  mkdirSync(join(dir, 'models'), { recursive: true });
-  const name = basename(model!).replace(/^ggml-|\.bin$/g, '');
-  copyFileSync(model!, join(dir, 'models', `ggml-${name}.bin`));
-  initVoice(dir);
-  const settings = { ...DEFAULT_SETTINGS, voiceSttModel: name };
-  const deps = await checkVoiceDeps(settings);
-  assert.equal(deps.stt, true, deps.missing.join(', '));
-
-  const wav = join(dir, 'note.wav'), ogg = join(dir, 'note.ogg');
-  execFileSync('espeak-ng', ['-w', wav, 'Remind me to call the landlord on Friday.']);
-  execFileSync('ffmpeg', ['-loglevel', 'error', '-y', '-i', wav, '-c:a', 'libopus', ogg]);
-  const before = voiceDirs().length;
-  const text = await transcribeAudio(readFileSync(ogg), settings);
-  // The tiny model on a robot voice gets the gist, not every word.
-  assert.match((text ?? '').toLowerCase(), /remind me to call/);
-  assert.match((text ?? '').toLowerCase(), /friday/);
-  // Other languages stay what they are, instead of turning into English.
-  execFileSync('espeak-ng', ['-v', 'de', '-w', wav, 'Bitte erinnere mich am Freitag an den Termin beim Zahnarzt.']);
-  execFileSync('ffmpeg', ['-loglevel', 'error', '-y', '-i', wav, '-c:a', 'libopus', join(dir, 'de.ogg')]);
-  assert.match((await transcribeAudio(readFileSync(join(dir, 'de.ogg')), settings) ?? '').toLowerCase(), /freitag/);
-  const long = await transcribeAudio(readFileSync(ogg), settings, { long: true });
-  assert.match(long ?? '', /^\[00:00\] /, 'recordings get timestamps');
-  assert.equal(voiceDirs().length, before, 'temp folders removed');
+test('voice: a recording longer than the part that decides the language comes back whole, with timestamps', { skip: noModel }, async () => {
+  const en = new URL('./fixtures/speech/en.ogg', import.meta.url).pathname;
+  const text = await heard(ff('-stream_loop', '21', '-i', en, '-t', '95'), { long: true });
+  assert.match(text, /^\[00:0\d\] /);
+  assert.match(text, /\n\[01:\d\d\] /);
+  assert.ok((text.match(/dinosaurs/gi) ?? []).length >= 18, `${text.length} characters: ${text.slice(-200)}`);
 });

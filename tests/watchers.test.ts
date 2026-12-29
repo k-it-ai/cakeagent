@@ -68,6 +68,12 @@ test('watcher: rules, delivery levels, feedback, digest', async () => {
   assert.equal(ruleFor('evil@x.example'), 'ignore');
   assert.equal(ruleFor('boss@x.example'), null);
 
+  // A formatted link in a subject would hide where it leads.
+  sent.length = 0;
+  (w as unknown as { batch: unknown[] }).batch.push({ ...mk(1, 'eve@x.example'), subject: 'Your [bank.example](https://evil.example) account' });
+  await w.flush();
+  assert.match(sent[0]!.text, /Your \[bank\.example\]\u200B\(https:\/\/evil/);
+
   const digest = digestSince(Date.now() - 60_000);
   assert.match(digest, /\[normal\].*subj3/);
   assert.match(digest, /1 newsletters/);

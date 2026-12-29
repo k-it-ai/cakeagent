@@ -57,7 +57,7 @@ const ROW = `id, kind, vendor, date, total, currency, tax, category, payment_met
   due_date AS dueDate, notes, items, file_path AS filePath, remote_path AS remotePath, created_at AS createdAt,
   remind, paid_at AS paidAt, warranty_until AS warrantyUntil`;
 
-export function slug(s: string, max = 30): string {
+function slug(s: string, max = 30): string {
   return s.normalize('NFKD').replace(/[\u0300-\u036f]/g, '').replace(/[^A-Za-z0-9]+/g, '-')
     .replace(/^-+|-+$/g, '').slice(0, max) || 'unknown';
 }
@@ -211,7 +211,7 @@ export function cardButtons(r: Receipt): Button[][] {
   return row.length >= 3 ? [row, [undo]] : [[...row, undo]];
 }
 
-export function cardText(r: Receipt): string {
+function cardText(r: Receipt): string {
   const extra = [
     r.paidAt ? '✅ paid' : '',
     r.remind && !r.paidAt && r.dueDate ? `📅 reminder the day before ${r.dueDate}` : '',

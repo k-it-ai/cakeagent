@@ -1,4 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto';
+import { totalmem } from 'node:os';
 import * as store from './store.js';
 import { createTools, isAllowedOutboundFile } from './tools.js';
 import { createHooks } from './hooks.js';
@@ -22,10 +23,10 @@ import { closeRelays, mcpUser } from './mcpproxy.js';
 import { ruleEntries, ruleTools, rulesText, useStanding } from './rules.js';
 import { personaTools, pickAvatar } from './persona.js';
 import { secretTools, initSecretCapture, interceptSecret, cancelAllCaptures } from './secrets.js';
-import { initVoice, transcribeAudio, synthesizeSpeech, checkVoiceDeps, edgeTtsPath, EDGE_TTS_VERSION } from './voice.js';
+import { initVoice, transcribeAudio, synthesizeSpeech, voiceReady, edgeTtsOutdated, installEdgeTts } from './voice.js';
 import { createTelegramChannel, acquireTelegramLock } from '../channels/telegram.js';
 import { log } from './logger.js';
-import { canonicalPath, isPathInside, readFileNoFollow, sharedMode, untrustedBlock, writeShared } from './security.js';
+import { canonicalPath, cardLine, isPathInside, readFileNoFollow, sharedMode, untrustedBlock, writeShared } from './security.js';
 import { agentUser } from './privsep.js';
 import { startWatchdog } from './watchdog.js';
 import { existsSync, writeFileSync, readFileSync, mkdirSync, chmodSync, lstatSync } from 'node:fs';
@@ -447,10 +448,6 @@ if (isFreshInstall && !store.getKv('intro_done')) {
   telegram.send(config.telegramChatId, welcome).catch(() => {});
 }
 
-checkVoiceDeps(settings).then(({ missing }) => {
-  if (missing.length) log.warn({ context: 'voice', missing }, 'Voice dependencies missing');
-}).catch(err => log.warn({ context: 'voice', err: (err as Error).message }, 'Voice dependency check failed'));
-
 const DEBOUNCE_MS = 2000;
 let debounce: NodeJS.Timeout | null = null;
 let chatWaiting = false;
@@ -472,14 +469,9 @@ async function handleSettingsCallback(data: string, settings: CakeSettings, chat
   } else if (key === 'voiceReceive' || key === 'voiceSend') {
     const wasOn = settings[key];
     settings[key] = !settings[key];
-    if (!wasOn && settings[key]) {
-      const deps = await checkVoiceDeps(settings);
-      const needed = key === 'voiceReceive' ? deps.stt : deps.tts;
-      if (!needed) {
-        await telegram.send(chatId, 'Setting up voice — this may take a few minutes on first run...');
-        installVoiceDeps(chatId, key);
-        return settings;
-      }
+    if (!wasOn && !(await voiceReady())[key === 'voiceReceive' ? 'stt' : 'tts']) {
+      aside(setUpVoice(chatId, key), 'Voice setup');
+      return { ...settings, [key]: false };
     }
   }
 
@@ -521,52 +513,41 @@ async function offerUpdate(chatId: string): Promise<void> {
 let voiceSetupInProgress = false;
 const VOICE_TOGGLE_KEY = 'voice:toggle';
 
-// Speech recognition needs root (ffmpeg, a whisper.cpp build, the model), so
-// it runs as the "voice" job; when it is done the bot installs edge-tts into
-// its own venv and turns the setting on (onJobDone in main).
-async function installVoiceDeps(chatId: string, toggleKey: 'voiceReceive' | 'voiceSend' = 'voiceReceive'): Promise<void> {
+// ffmpeg and the speech model need root, so they come with the "voice" job;
+// when it is done this runs again (onJobDone in main), adds edge-tts for
+// spoken replies and turns the setting on.
+async function setUpVoice(chatId: string, key: 'voiceReceive' | 'voiceSend'): Promise<void> {
   if (voiceSetupInProgress) {
     await telegram.send(chatId, 'Voice setup is already running. Please wait for it to finish.');
     return;
   }
   voiceSetupInProgress = true;
   try {
-    if (!(await checkVoiceDeps(store.loadSettings())).stt) {
+    if (!(await voiceReady()).stt) {
       if (!jobsAvailable()) {
         await telegram.send(chatId, 'Voice needs one step as root on the server: sudo bash /usr/local/lib/cakeagent/setup.sh voice — then turn it on again.');
         return;
       }
-      store.setKv(VOICE_TOGGLE_KEY, toggleKey);
       await startJob('voice', chatId, (c, t) => telegram.send(c, t));
-      await telegram.send(chatId, 'Installing speech recognition on the server (a few minutes). I will tell you when it is ready.');
+      store.setKv(VOICE_TOGGLE_KEY, key);
+      await telegram.send(chatId, 'Installing speech recognition on the server (a minute or two). I will tell you when it is ready.');
       return;
     }
-
-    // TTS: Python edge-tts (the npm package is abandoned). Install into a
-    // project-local virtualenv because the systemd unit sets ProtectHome=true,
-    // which hides ~/.local from the running service.
-    const venvDir = join(config.dataDir, 'venv');
-    if (!existsSync(join(venvDir, 'bin', 'python'))) {
-      await runCmd('python3', ['-m', 'venv', venvDir], { timeout: 120_000 });
-    }
-    // Pinned: a new release reaches the server with a CakeAgent update, not on its own.
-    await runCmd(join(venvDir, 'bin', 'pip'), ['install', '--disable-pip-version-check', `edge-tts==${EDGE_TTS_VERSION}`], { timeout: 300_000 });
-    if (!existsSync(edgeTtsPath())) throw new Error('edge-tts installation did not produce a runnable binary');
-
-    const s = store.loadSettings();
-    s[toggleKey] = true;
-    store.saveSettings(s);
-
-    await telegram.send(chatId, 'Voice ready. Restarting...');
-    restartSoon();
+    if (key === 'voiceSend') await installEdgeTts();
+    store.saveSettings({ ...store.loadSettings(), [key]: true });
+    await telegram.send(chatId, key === 'voiceReceive' ? '🎙 Voice In is on: send me a voice message in English, German or Russian.' : '🔊 Voice Out is on: I answer with voice notes too.');
   } catch (err) {
-    const s = store.loadSettings();
-    s[toggleKey] = false;
-    try { store.saveSettings(s); } catch { /* best effort */ }
-    await telegram.send(chatId, `Voice setup failed: ${(err as Error).message.slice(0, 200)}`).catch(() => {});
+    await telegram.send(chatId, `Voice setup failed: ${redactSecrets((err as Error).message).slice(0, 200)}`);
   } finally {
     voiceSetupInProgress = false;
   }
+}
+
+// After an update: what this version needs for a voice setting that is on.
+async function refreshVoice(): Promise<void> {
+  const s = store.loadSettings();
+  if (s.voiceSend && edgeTtsOutdated()) await installEdgeTts();
+  if (s.voiceReceive && jobsAvailable() && !(await voiceReady()).stt) await setUpVoice(config.telegramChatId, 'voiceReceive');
 }
 
 // /rules: the owner's approval rules, one 🗑 button each. The button names
@@ -735,6 +716,26 @@ const busy: Record<Lane, boolean> = { chat: false, background: false };
 const activeRuns = new Map<AbortController, { lane: Lane; label: string }>();
 const inFlightTasks = new Set<number>();
 
+// Every run is a Claude Code process of about 150 MB. With little memory only
+// a chat answer may run beside another one; the rest waits its turn.
+const smallServer = process.env.SMALL_SERVER ? process.env.SMALL_SERVER === '1' : totalmem() < 1.8e9;
+const othersWait = () => smallServer && (activeRuns.size > 0 || helperBusy);
+
+// The bot's own small jobs (mail triage, drafts, memory, invoices from mail):
+// one after the other. Never await one from inside a run: it may be waiting
+// for that run to end.
+const helpers: Array<() => void> = [];
+let helperBusy = false;
+function helperTurn<T>(work: () => Promise<T>): Promise<T> {
+  return new Promise((resolve, reject) => {
+    helpers.push(() => {
+      helperBusy = true;
+      work().then(resolve, reject).finally(() => { helperBusy = false; drain(); });
+    });
+    drain();
+  });
+}
+
 function beginRun(lane: Lane, label: string): AbortController {
   const c = new AbortController();
   activeRuns.set(c, { lane, label });
@@ -815,7 +816,7 @@ function enqueueTask(task: ScheduledTask): void {
 function tryStartTask(task: ScheduledTask): boolean {
   if (inFlightTasks.has(task.id)) return true;
   const lane = taskLane(task);
-  if (busy[lane]) return false;
+  if (busy[lane] || othersWait()) return false;
   // People first: a waiting chat message beats a chat-lane task.
   if (lane === 'chat' && (chatWaiting || debounce)) return false;
   executeScheduledTask(task).catch(err => log.error({ context: 'scheduler', err: String(err) }, 'Task failed'));
@@ -825,6 +826,7 @@ function tryStartTask(task: ScheduledTask): boolean {
 /** Called whenever a run ends or a pause lifts: start whatever can run now. */
 function drain(): void {
   if (!busy.chat && chatWaiting) { chatWaiting = false; scheduleAgentRun(); }
+  if (!helperBusy && !othersWait()) helpers.shift()?.();
   if (getPause()) return;
   // Off the queue before it starts: a task that has nothing to do (deleted or
   // paused meanwhile) ends at once and calls drain() again from in here.
@@ -956,11 +958,9 @@ async function internalRun(label: string, tools: string[], prompt: string, setti
 
 // --- Auto memory extraction (inspired by Claude Code's extract-memories service) ---
 
-// One at a time and never awaited by a chat run: the owner's next message must
-// not wait for it.
-let extracting: Promise<void> = Promise.resolve();
+// Never awaited by a chat run: the owner's next message must not wait for it.
 function queueMemoryExtraction(): void {
-  extracting = extracting.then(() => extractMemory(config.telegramChatId));
+  void helperTurn(() => extractMemory(config.telegramChatId));
 }
 
 async function extractMemory(chatId: string): Promise<void> {
@@ -1316,7 +1316,7 @@ function ownerProfile(): string {
 }
 
 const replyDeps = {
-  ask: (label: string, prompt: string) => internalRun(label, [], prompt, { ...store.loadSettings(), agentTimeoutMs: 180_000 }),
+  ask: (label: string, prompt: string) => helperTurn(() => internalRun(label, [], prompt, { ...store.loadSettings(), agentTimeoutMs: 180_000 })),
   profile: ownerProfile,
 };
 
@@ -1342,8 +1342,8 @@ function maybeFollowUp(): void {
 // influence a label, never an action.
 async function triageMail(items: MailCandidate[], s: CakeSettings) {
   try {
-    const result = await internalRun('mail triage', [], triagePrompt(items, ownerProfile()),
-      { ...s, model: FAST_MODEL, thinkingLevel: 'off', agentTimeoutMs: 120_000 });
+    const result = await helperTurn(() => internalRun('mail triage', [], triagePrompt(items, ownerProfile()),
+      { ...s, model: FAST_MODEL, thinkingLevel: 'off', agentTimeoutMs: 120_000 }));
     return parseTriage(result, items.map(i => i.uid));
   } catch (err) {
     log.warn({ context: 'watch-mail', err: (err as Error).message }, 'Triage run failed');
@@ -1364,10 +1364,8 @@ const scanDeps = { extract: extractDocument, pdfText: pdfTextLayer, dataDir: con
 
 // Invoices that arrive by mail: asked once ("always / just this one / no"),
 // then filed silently in the background.
-// One after the other: each scan is a Claude Code process of its own.
-let filing: Promise<void> = Promise.resolve();
 function queueInvoice(m: MailCandidate): void {
-  filing = filing.then(() => fileInvoiceFromMail(m))
+  helperTurn(() => fileInvoiceFromMail(m))
     .catch(err => log.warn({ context: 'receipts', err: (err as Error).message }, 'Filing mail invoice failed'));
 }
 
@@ -1378,7 +1376,7 @@ async function fileInvoiceFromMail(m: MailCandidate): Promise<void> {
     const ext = part.type === 'application/pdf' ? '.pdf' : part.type === 'image/png' ? '.png' : '.jpg';
     const path = writeShared(downloadsDir, `mail-${m.uid}-${part.part.replace(/[^0-9.]/g, '')}${ext}`, att.data);
     const r = await scanDocument(scanDeps, path);
-    const from = displayName(m.from);
+    const from = cardLine(displayName(m.from));
     if (r.status === 'filed' && !r.carded) await telegram.send(config.telegramChatId, `${confirmationLine(r.receipt!)}\n_Filed from mail (${from})._`, { silent: true });
     else if (r.status === 'incomplete') await telegram.send(config.telegramChatId, `🧾 Invoice from ${from}: ${r.message} It is saved at ${path} — tell me the missing details and I'll file it.`, { silent: true });
     else if (r.status === 'duplicate') log.info({ context: 'receipts', uid: m.uid }, 'Mail invoice already filed');
@@ -1394,7 +1392,7 @@ function onInvoiceMail(m: MailCandidate, itemId: number): void {
   }
   store.setKv(`inv:${itemId}`, JSON.stringify({ uid: m.uid, from: m.from, subject: m.subject, docParts: m.docParts }));
   telegram.sendButtons(config.telegramChatId,
-    `🧾 *${displayName(m.from)}* sent what looks like an invoice: ${m.subject}\nShall I file invoices from mail automatically (archive + cloud folder)?`,
+    `🧾 *${cardLine(displayName(m.from))}* sent what looks like an invoice: ${cardLine(m.subject)}\nShall I file invoices from mail automatically (archive + cloud folder)?`,
     [[{ text: '✅ Always', data: `inv:${itemId}:a` }, { text: 'Just this one', data: `inv:${itemId}:o` }, { text: '❌ No', data: `inv:${itemId}:n` }]],
     { silent: true }).catch(() => {});
 }
@@ -1491,9 +1489,12 @@ async function main() {
   onJobDone('voice', async (ok, chatId) => {
     const key = store.getKv(VOICE_TOGGLE_KEY);
     store.setKv(VOICE_TOGGLE_KEY, '');
-    if (ok && (key === 'voiceReceive' || key === 'voiceSend')) await installVoiceDeps(chatId, key);
+    if (ok && (key === 'voiceReceive' || key === 'voiceSend')) await setUpVoice(chatId, key);
   });
+  onJobDone('update', refreshVoice);
   if (pendingJob()) watchPendingJob((c, t) => telegram.send(c, t));
+  // Updated over SSH: once the update has seen this version run.
+  else setTimeout(() => { if (!pendingJob()) aside(refreshVoice(), 'Voice refresh'); }, 90_000).unref();
   const restored = takeRestoreNote();
   if (restored) {
     // Buttons in older messages carry ids of the replaced database.
@@ -1710,7 +1711,7 @@ async function receive(msg: IncomingMessage): Promise<void> {
   if (msg.voiceFileId) {
     if (currentSettings.voiceReceive) {
       if (!withinRate()) return;
-      msg.text = await transcribeVoice(msg.voiceFileId, msg.chatId, currentSettings);
+      msg.text = await transcribeVoice(msg.voiceFileId, msg.chatId);
     } else {
       msg.text = '[Voice message received — voice transcription is disabled. Enable "Voice In" via /settings or say "enable voice receive".]';
     }
@@ -1761,29 +1762,21 @@ async function receive(msg: IncomingMessage): Promise<void> {
 }
 
 /** A voice message as prompt text: the transcript, or what went wrong. */
-async function transcribeVoice(fileId: string, chatId: string, s: CakeSettings): Promise<string> {
+async function transcribeVoice(fileId: string, chatId: string): Promise<string> {
+  telegram.startTyping(chatId);
   try {
-    telegram.startTyping(chatId);
-    const transcript = await transcribeAudio(await telegram.downloadFile(fileId), s);
-    if (transcript) return `[Voice message]: ${transcript}`;
-    const deps = await checkVoiceDeps(s);
-    return deps.missing.length > 0
-      ? `[Voice message — transcription failed. Missing: ${deps.missing.join(', ')}. Install them now.]`
-      : '[Voice message — transcription returned empty]';
+    const r = await transcribeAudio(await telegram.downloadFile(fileId));
+    return 'text' in r ? `[Voice message]: ${r.text}` : `[Voice message, not understood. Tell the owner: ${r.problem}]`;
   } catch (err) {
-    const errMsg = (err as Error).message;
-    log.error({ context: 'voice', err: errMsg }, 'Transcription error');
-    const deps = await checkVoiceDeps(s);
-    return deps.missing.length > 0
-      ? `[Voice message — error: ${errMsg.slice(0, 100)}. Missing: ${deps.missing.join(', ')}. Install them now.]`
-      : `[Voice message — transcription error: ${errMsg.slice(0, 100)}]`;
+    log.error({ context: 'voice', err: (err as Error).message }, 'Voice message download failed');
+    return '[Voice message, could not be downloaded. Ask the owner to send it again.]';
   } finally {
     telegram.stopTyping();
   }
 }
 
 // --- Long recordings ---------------------------------------------------------
-// One at a time (whisper uses every core). The transcript is saved as a file
+// One at a time. The transcript is saved as a file
 // and arrives in the chat as a new message, marked so the run is tainted:
 // other people's words are outside content.
 const LONG_AUDIO_SECONDS = 5 * 60;
@@ -1796,15 +1789,12 @@ function isLongRecording(msg: IncomingMessage): boolean {
 
 function queueLongTranscription(msg: IncomingMessage): void {
   transcribing = transcribing.then(async () => {
-    let text: string | null = null;
+    let text = '';
     let problem = '';
     try {
-      const audio = await telegram.downloadFile(msg.voiceFileId!);
-      text = await transcribeAudio(audio, store.loadSettings(), { long: true });
-      if (!text) {
-        const deps = await checkVoiceDeps(store.loadSettings());
-        problem = deps.missing.length ? `Missing: ${deps.missing.join(', ')}.` : 'The transcript came back empty.';
-      }
+      const r = await transcribeAudio(await telegram.downloadFile(msg.voiceFileId!), { long: true });
+      if ('text' in r) text = r.text;
+      else problem = r.problem;
     } catch (err) {
       const m = (err as Error).message;
       problem = /too large/i.test(m) ? 'Telegram only lets bots download files up to 20 MB — send it in parts or compressed (e.g. m4a/opus).' : m.slice(0, 150);
