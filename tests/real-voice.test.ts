@@ -12,8 +12,8 @@ import { DEFAULT_SETTINGS } from '../src/types.js';
 
 // voice.ts reads the whisper path once, when it is loaded.
 const whisper = process.env.WHISPER_CLI_TEST, model = process.env.WHISPER_MODEL_TEST;
-if (whisper) process.env.WHISPER_CLI = whisper;
 const dir = mkdtempSync(join(tmpdir(), 'cake-real-voice-'));
+process.env.WHISPER_CLI = whisper ?? join(dir, 'whisper-cli');
 const noFfmpeg = spawnSync('ffmpeg', ['-version']).error ? 'ffmpeg not installed' : false;
 const voiceDirs = () => readdirSync(tmpdir()).filter(n => n.startsWith('cakeagent-voice-'));
 
@@ -37,6 +37,22 @@ exec ffmpeg -loglevel error -f lavfi -i sine=frequency=440:duration=1 -y "$out"
   assert.equal(voiceDirs().length, before, 'temp folder removed');
 });
 
+test('voice: whisper-cli is told to detect the language (its default is English)', { skip: noFfmpeg || (whisper ? 'the real whisper-cli is used' : false) }, async () => {
+  const { initVoice, transcribeAudio } = await import('../src/voice.js');
+  writeFileSync(process.env.WHISPER_CLI!, `#!/bin/sh
+printf '%s\\n' "$@" > "${join(dir, 'whisper-args.txt')}"
+prev=""; for a in "$@"; do [ "$prev" = "-of" ] && out="$a"; prev="$a"; done
+echo '{"transcription":[{"text":" Привет"}]}' > "$out.json"
+`, { mode: 0o755 });
+  mkdirSync(join(dir, 'models'), { recursive: true });
+  writeFileSync(join(dir, 'models', 'ggml-base.bin'), '');
+  initVoice(dir);
+  const ogg = execFileSync('ffmpeg', ['-loglevel', 'error', '-f', 'lavfi', '-i', 'sine=duration=1', '-c:a', 'libopus', '-f', 'ogg', 'pipe:1']);
+  assert.equal(await transcribeAudio(ogg, { ...DEFAULT_SETTINGS, voiceSttModel: 'base' }), 'Привет');
+  const args = readFileSync(join(dir, 'whisper-args.txt'), 'utf-8').split('\n');
+  assert.equal(args[args.indexOf('-l') + 1], 'auto');
+});
+
 const noWhisper = noFfmpeg || (!whisper || !model || !existsSync(whisper) || !existsSync(model) ? 'set WHISPER_CLI_TEST and WHISPER_MODEL_TEST' : false)
   || (spawnSync('espeak-ng', ['--version']).error ? 'espeak-ng not installed (makes the test voice)' : false);
 
@@ -58,6 +74,10 @@ test('voice: a spoken voice note is transcribed by whisper.cpp', { skip: noWhisp
   // The tiny model on a robot voice gets the gist, not every word.
   assert.match((text ?? '').toLowerCase(), /remind me to call/);
   assert.match((text ?? '').toLowerCase(), /friday/);
+  // Other languages stay what they are, instead of turning into English.
+  execFileSync('espeak-ng', ['-v', 'de', '-w', wav, 'Bitte erinnere mich am Freitag an den Termin beim Zahnarzt.']);
+  execFileSync('ffmpeg', ['-loglevel', 'error', '-y', '-i', wav, '-c:a', 'libopus', join(dir, 'de.ogg')]);
+  assert.match((await transcribeAudio(readFileSync(join(dir, 'de.ogg')), settings) ?? '').toLowerCase(), /freitag/);
   const long = await transcribeAudio(readFileSync(ogg), settings, { long: true });
   assert.match(long ?? '', /^\[00:00\] /, 'recordings get timestamps');
   assert.equal(voiceDirs().length, before, 'temp folders removed');
