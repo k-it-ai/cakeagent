@@ -89,7 +89,8 @@ export async function transcribeAudio(
     const outPrefix = join(dir, 'out');
     // A meeting recording may take a while on a small server (base model,
     // roughly 5–20× faster than real time on CPU).
-    await execAsync(WHISPER_LOCAL, ['-m', modelPath, '-f', wavFile, '-oj', '-of', outPrefix, '-np'], opts.long ? 90 * 60_000 : 120_000);
+    // -l auto: without it whisper-cli takes everything for English and translates it.
+    await execAsync(WHISPER_LOCAL, ['-m', modelPath, '-l', 'auto', '-f', wavFile, '-oj', '-of', outPrefix, '-np'], opts.long ? 90 * 60_000 : 120_000);
 
     const jsonFile = outPrefix + '.json';
     if (existsSync(jsonFile)) {
