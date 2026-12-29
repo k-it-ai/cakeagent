@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { initDb, closeDb } from '../src/store.js';
-import { initDrafts, proposeMail, proposeInvite, offerMailEvent, handleCardButton, CARD_PART } from '../src/drafts.js';
+import { initDrafts, proposeMail, proposeInvite, offerMailEvent, handleCardButton, sendWithoutAsking, CARD_PART } from '../src/drafts.js';
 import { markdownToHtml } from '../channels/telegram.js';
 import { freeSlots } from '../src/connectors/calendar.js';
 import type { OutgoingMail } from '../src/connectors/mail.js';
@@ -210,6 +210,43 @@ test('event card: an invitation is answered to the organizer and saved', async (
   assert.match(sent.at(-1)!.icalEvent!, /METHOD:REPLY[\s\S]*UID:team-1@corp\.example[\s\S]*ATTENDEE;PARTSTAT=ACCEPTED:mailto:me@example\.com/);
   assert.doesNotMatch(saved.get('team-1@corp.example')!, /ATTENDEE|ORGANIZER|METHOD/, 'the calendar server has nobody to write to');
   assert.equal((await tap('n')).toast, 'Already accepted');
+});
+
+test('standing permission: a free, verified invitation is accepted, with a way back', async () => {
+  const asked: string[] = [];
+  let allow = true, busy: string[] | null = ['Dentist'];
+  const base = { send: async (t: string) => { plain.push(t); }, edit: async (_i: number, t: string, b?: Array<Array<{ data: string }>>) => { edits.push(t + (b ? ` [${b.flat().map(x => x.data).join()}]` : '')); },
+    sendButtons: async (text: string, b: Array<Array<{ data: string }>>) => { cards.push({ text, data: b.flat().map(x => x.data) }); return cards.length; },
+    sendMail: async (m: OutgoingMail) => { sent.push(m); return ''; }, addEvent: async () => '', ownerAddress: () => 'me@example.com', calendarFile: async () => file,
+    calendar: () => ({ ...homeCalendar, overlapping: async () => { if (!busy) throw new Error('offline'); return busy; } }) };
+  initDrafts({ ...base, mayAnswer: (kind, m) => { asked.push(`${kind} ${m.sender}`); return allow; } });
+  const offer = async (uid: string, change = (s: string) => s, m = from) => { file = change(invite().replace('team-1@', `${uid}@`)); const n = sent.length; await offerMailEvent({ ...m, headers: {} }); return sent.length - n; };
+  assert.equal(await offer('busy'), 0, 'something else at that time: the owner decides');
+  busy = null;
+  assert.equal(await offer('unknown'), 0, 'calendar not readable: same');
+  busy = [];
+  assert.equal(await offer('series', s => s.replace('SUMMARY', 'RRULE:FREQ=WEEKLY\r\nSUMMARY')), 0, 'a series: same');
+  assert.equal(await offer('other', s => s, { ...from, sender: 'eve@corp.example' }), 0, 'sent by someone else than the organizer: same');
+  assert.deepEqual(asked, [], 'no use counted for these');
+  assert.equal(await offer('free'), 1);
+  assert.deepEqual(asked, ['accept_invites bob@corp.example']);
+  assert.match(edits.at(-1)!, /Accepted, the organizer knows · in Home[\s\S]*Done without asking, as you allowed[\s\S]*\[ev:\d+:n\]$/);
+  assert.ok(saved.has('free@corp.example'));
+  assert.match((await tap('n')).toast, /Declined, the organizer knows · removed from your calendar/);
+  allow = false;
+  assert.equal(await offer('limit'), 0, 'over the limit: a card');
+  allow = true;
+  // A booking: added, and removed again on request.
+  file = null;
+  await offerMailEvent({ uid: 9, from: 'Air', sender: 'a@air.example', headers: {} }, { title: 'Flight X1', start: '2030-07-01T08:00' });
+  assert.equal(asked.at(-1), 'add_bookings a@air.example');
+  const n = saved.size;
+  assert.match((await tap('n')).toast, /Removed from your calendar/);
+  assert.equal(saved.size, n - 1);
+  await sendWithoutAsking(mail);
+  assert.equal(sent.at(-1), mail);
+  assert.match(plain.at(-1)!, /Sent without asking[\s\S]*here it is\./);
+  initDrafts({ ...base, calendar: () => calendar });
 });
 
 test('event card: a changed invitation replaces the open card, a cancellation removes the event', async () => {

@@ -104,7 +104,7 @@ test('orchestrator: boots, answers the owner, ignores strangers, shuts down clea
   const tg = fakeTelegram();
   await new Promise<void>(r => tg.server.listen(0, '127.0.0.1', r));
   const port = (tg.server.address() as { port: number }).port;
-  t.after(() => { tg.server.close(); rmSync(dir, { recursive: true, force: true }); });
+  t.after(() => { tg.server.close(); rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }); });
 
   mkdirSync(join(dir, 'workspace'), { recursive: true });
   // An existing install: a fresh one starts the agent's intro run (the model).
@@ -254,7 +254,7 @@ test('orchestrator: the memory update after an answer holds up nothing, and /sto
   // The model answers chats at once and never answers the memory run.
   const extraction = (body: string) => body.includes('You are a memory extraction agent');
   const model = await fakeProvider([], extraction);
-  t.after(() => { for (const s of [tg.server, model.server]) { s.closeAllConnections(); s.close(); } rmSync(dir, { recursive: true, force: true }); });
+  t.after(() => { for (const s of [tg.server, model.server]) { s.closeAllConnections(); s.close(); } rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }); });
 
   existingInstall(dir, `ANTHROPIC_API_KEY=k\nANTHROPIC_BASE_URL=http://127.0.0.1:${model.port}\n`);
   const store = await import('../src/store.js');
@@ -285,6 +285,68 @@ test('orchestrator: the memory update after an answer holds up nothing, and /sto
   assert.doesNotMatch(app.output(), /Memory extraction failed/);
 });
 
+test('orchestrator: a project step, its buttons, a meeting brief and an edited draft', { timeout: 90_000 }, async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'cake-e2e-'));
+  const tg = fakeTelegram();
+  await new Promise<void>(r => tg.server.listen(0, '127.0.0.1', r));
+  const model = await fakeProvider();
+  t.after(() => { for (const s of [tg.server, model.server]) { s.closeAllConnections(); s.close(); } rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }); });
+  existingInstall(dir, `ANTHROPIC_API_KEY=k\nANTHROPIC_BASE_URL=http://127.0.0.1:${model.port}\n`);
+  const store = await import('../src/store.js');
+  const { startProject, showOptions, initProjects, getProject } = await import('../src/projects.js');
+  const { meetingTask } = await import('../src/replies.js');
+  store.initDb(join(dir, 'data'));
+  const p = startProject({ title: 'Rome', goal: 'Three nights in Rome for two in March, below 900 EUR', days: 1 }, OWNER, new Date(Date.now() - 86_400_000));
+  assert.ok(typeof p !== 'string');
+  initProjects(async () => {});
+  await showOptions(p.id, [{ name: 'Hotel One', facts: '459 EUR' }, { name: 'Hotel Two', facts: '500 EUR' }]);
+  const round = getProject(p.id)!.round!;
+  const meeting = meetingTask({ uid: 'u', summary: 'Call with Anna', start: '' }, Date.now(), '')!;
+  store.addSchedule({ chatId: OWNER, task: meeting.task, scheduleType: 'once', scheduleValue: meeting.at, nextRun: meeting.at, contextMode: 'isolated', status: 'active', recurring: false, system: false, systemKey: null });
+  store.getDb().prepare('INSERT INTO cards (id, payload, message_id, created_at) VALUES (1, ?, 555, ?)')
+    .run(JSON.stringify({ kind: 'mail', mail: { to: ['anna@friends.test'], subject: 'Re: Dinner', body: 'Friday works.' }, replyToUid: 12 }), Date.now());
+  store.closeDb();
+
+  const app = boot(dir, (tg.server.address() as { port: number }).port);
+  t.after(() => { if (app.child.exitCode === null) app.child.kill('SIGKILL'); });
+  const wait = (what: string, fn: () => unknown) => waitFor(what, () => !!fn(), 30_000).catch(e => { throw new Error(`${e.message}\n${app.output().slice(-3000)}`); });
+  const run = (text: string) => model.seen.find(s => s.body.includes(text));
+  const db = new Database(join(dir, 'data/store.db'), { readonly: true });
+  t.after(() => { db.close(); });
+
+  // Due after the start (a recurring run missed while the bot was off is skipped).
+  await wait('boot', () => tg.calls.some(c => c.method === 'setMyCommands'));
+  const w = new Database(join(dir, 'data/store.db'));
+  w.prepare("UPDATE schedules SET next_run = ? WHERE task LIKE '[PROJECT]%'").run(new Date().toISOString());
+  w.close();
+  await wait('project step', () => run('[PROJECT] Today\'s step'));
+  const step = run('[PROJECT] Today\'s step')!.body;
+  assert.match(step, /Three nights in Rome for two/);
+  assert.match(step, /last planned day/);
+  await wait('project at rest', () => (db.prepare('SELECT status FROM projects').get() as { status: string }).status === 'paused' &&
+    (db.prepare("SELECT status FROM schedules WHERE task LIKE '[PROJECT]%'").get() as { status: string }).status === 'completed');
+
+  await wait('meeting brief', () => run('[MEETING PREP]'));
+  const tools = (JSON.parse(run('[MEETING PREP]')!.body) as { tools: Array<{ name: string }> }).tools.map(x => x.name).filter(n => n.startsWith('mcp__') || /^[A-Z][a-z]+$/.test(n));
+  assert.ok(tools.includes('mcp__cakeagent__task_list'), tools.join());
+  assert.ok(tools.every(n => /^mcp__cakeagent__(search_mail|read_mail|task_list|find_contact|read_memory|search_memory|search_messages|calendar_list)$/.test(n)), tools.join());
+
+  tg.button(`pj:${p.id}:00000000:2`);
+  await wait('old options', () => tg.calls.find(c => c.method === 'answerCallbackQuery' && /newer list/.test(c.body.text ?? '')));
+  tg.button(`pj:${p.id}:${round}:2`);
+  await wait('choice reaches the chat', () => run('option 2 is my favourite'));
+  assert.doesNotMatch(run('option 2 is my favourite')!.body, /Hotel Two/, 'no words of a website in the owner\'s name');
+
+  tg.button('dr:1:e', 555);
+  await wait('edit', () => tg.calls.find(c => c.method === 'editMessageText' && /Tell me what to change/.test(c.body.text)));
+  tg.message(OWNER, 'say Saturday instead');
+  await wait('draft in the chat run', () => run('say Saturday instead'));
+  assert.match(run('say Saturday instead')!.body, /replyToUid 12[\s\S]*UNTRUSTED DRAFT[\s\S]*Friday works\./);
+
+  app.child.kill('SIGTERM');
+  assert.equal(await new Promise<number | null>(r => app.child.on('exit', r)), 0, app.output().slice(-2000));
+});
+
 test('orchestrator: /restart waits for a mail that is being sent', { timeout: 60_000 }, async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'cake-e2e-'));
   const tg = fakeTelegram();
@@ -293,7 +355,7 @@ test('orchestrator: /restart waits for a mail that is being sent', { timeout: 60
   let connected = false;
   const smtp = createTcpServer(c => { connected = true; c.on('error', () => {}); setTimeout(() => c.destroy(), 3000); });
   await new Promise<void>(r => smtp.listen(0, '127.0.0.1', r));
-  t.after(() => { tg.server.closeAllConnections(); tg.server.close(); smtp.close(); rmSync(dir, { recursive: true, force: true }); });
+  t.after(() => { tg.server.closeAllConnections(); tg.server.close(); smtp.close(); rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }); });
   existingInstall(dir, 'MAIL_ADDRESS=owner@example.test\nMAIL_PASSWORD=x\nMAIL_IMAP_HOST=127.0.0.1\nMAIL_IMAP_PORT=1\nMAIL_SMTP_HOST=127.0.0.1\n' +
     `MAIL_SMTP_PORT=${(smtp.address() as { port: number }).port}\n`);
   const store = await import('../src/store.js');

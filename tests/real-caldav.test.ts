@@ -94,6 +94,14 @@ test('caldav: login test, add events, list them, free slots skip busy times, rem
   assert.equal(await cal.removeIcs('invite/1@corp.example'), false);
   assert.deepEqual(await titles(), []);
 
+  // Who takes part: every guest of an event another app made, and those of our own invitations.
+  await cal.saveIcs('guests-1', cal.buildEventIcs({ uid: 'guests-1', summary: 'Team', start: busyStart, end: busyEnd, invite: { organizer: 'bob@corp.example', attendees: ['owner@example.test', 'Anna@friends.test'] } }).replace(/METHOD:REQUEST\r\n/, ''));
+  await cal.addEvent({ summary: 'Ours', start: busyStart, end: busyEnd, uid: 'guests-2', notes: 'Bring notes, ask help@zoom.example\nInvited: tom@friends.test, eva@friends.test' });
+  const people = Object.fromEntries((await cal.listEvents(monday.toISOString(), dayEnd.toISOString())).map(e => [e.summary, e.people]));
+  assert.deepEqual(people.Team, ['bob@corp.example', 'owner@example.test', 'anna@friends.test']);
+  assert.deepEqual(people.Ours, ['tom@friends.test', 'eva@friends.test']);
+  await cal.removeIcs('guests-1'); await cal.removeIcs('guests-2');
+
   // The address book on the same server.
   const base = new URL(url);
   const auth = { Authorization: `Basic ${Buffer.from('owner:pw-123').toString('base64')}` };

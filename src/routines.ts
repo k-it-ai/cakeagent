@@ -144,13 +144,31 @@ export function routineMatches(r: Routine, sender: string, subject: string): boo
   return who && (!r.subject || subject.toLowerCase().includes(r.subject.toLowerCase()));
 }
 
+/** Did our mail provider confirm that this mail comes from its From address? */
+export function verifiedSender(m: { sender: string; headers: Record<string, string> }): boolean {
+  const top = m.headers['authentication-results'];
+  const ours = getKv(authservKey());
+  return ours !== null && !!top && authservId(top) === ours && authenticatedSender(top, m.sender);
+}
+
+/** Make sure verifiedSender can work: learn the provider's mark once. Null, or why not. */
+export async function learnSenderMark(): Promise<string | null> {
+  if (getKv(authservKey()) !== null) return null;
+  const { recentAuthResults } = await import('./connectors/mail.js');
+  const id = learnAuthserv(await recentAuthResults().catch(() => []));
+  if (id === null) {
+    return 'Not saved: this needs the mail provider to mark verified senders on incoming mail (an Authentication-Results header), ' +
+      'and the newest inbox mails do not show that consistently. Try again once a few new mails have arrived.';
+  }
+  setKv(authservKey(), id);
+  return null;
+}
+
 /** Routines this mail triggers (authenticated, under the daily cap). Counts the firing. */
 export function routinesFor(m: { sender: string; subject: string; headers: Record<string, string> }, now = new Date()): Routine[] {
   const hits = listRoutines().filter(r => routineMatches(r, m.sender, m.subject));
   if (!hits.length) return [];
-  const top = m.headers['authentication-results'];
-  const ours = getKv(authservKey());
-  if (ours === null || !top || authservId(top) !== ours || !authenticatedSender(top, m.sender)) {
+  if (!verifiedSender(m)) {
     logAudit('routine_unauthenticated', `${m.sender} — not run`);
     return [];
   }
@@ -207,15 +225,8 @@ export function routineTools(state: RunState): Array<SdkMcpToolDefinition<any>> 
         if (!loadSettings().watchMail) return text('Not saved: mail watching is off, so no routine would run. Ask the owner, then set watchMail to true first.');
         const sender = normSender(a.sender);
         if (!sender) return text('sender must be an address (anna@example.com) or a domain (@example.com).');
-        if (getKv(authservKey()) === null) {
-          const { recentAuthResults } = await import('./connectors/mail.js');
-          const id = learnAuthserv(await recentAuthResults().catch(() => []));
-          if (id === null) {
-            return text('Not saved: routines need the mail provider to mark verified senders on incoming mail (an Authentication-Results header), ' +
-              'and the newest inbox mails do not show that consistently. Try again once a few new mails have arrived.');
-          }
-          setKv(authservKey(), id);
-        }
+        const unmarked = await learnSenderMark();
+        if (unmarked) return text(unmarked);
         const d = await requestApproval({
           title: `New mail routine for ${sender}${a.subject ? ` (subject contains "${a.subject}")` : ''}`,
           detail: a.action,

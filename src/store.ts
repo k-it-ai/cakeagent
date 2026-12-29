@@ -87,6 +87,9 @@ export function initDb(dir: string): void {
     CREATE TABLE IF NOT EXISTS price_watches (
       id INTEGER PRIMARY KEY AUTOINCREMENT, item TEXT NOT NULL, url TEXT NOT NULL, target REAL, currency TEXT,
       last_price REAL, lowest REAL, notified_price REAL, schedule_id INTEGER, created_at INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS projects (
+      id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, goal TEXT NOT NULL, notes TEXT NOT NULL,
+      status TEXT NOT NULL, options TEXT, round TEXT, schedule_id INTEGER, until TEXT NOT NULL, created_at INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS mail_routines (
       id INTEGER PRIMARY KEY AUTOINCREMENT, sender TEXT NOT NULL, subject TEXT,
       action TEXT NOT NULL, created_at INTEGER NOT NULL);
@@ -466,7 +469,7 @@ export function pruneOldData(retentionDays = 30): void {
   // Per-session usage totals and "already told you" markers (values carry the time).
   db.prepare(`DELETE FROM kv WHERE (key LIKE 'usage:session:%' OR key LIKE 'unsub:%')
     AND (CASE WHEN json_valid(value) THEN COALESCE(json_extract(value, '$.at'), 0) ELSE 0 END) < ?`).run(cutoff);
-  db.prepare(`DELETE FROM kv WHERE (key LIKE 'ratelimit:notified:%' OR key LIKE 'budget:notified:%' OR key LIKE 'watch:cal:%') AND CAST(value AS INTEGER) < ?`).run(cutoff);
+  db.prepare(`DELETE FROM kv WHERE (key LIKE 'ratelimit:notified:%' OR key LIKE 'budget:notified:%' OR key LIKE 'watch:cal:%' OR key LIKE 'followup:%') AND CAST(value AS INTEGER) < ?`).run(cutoff);
   // /usage looks back a week; keep three months for the record.
   db.prepare(`DELETE FROM usage_log WHERE ts < ?`).run(Date.now() - 90 * 86_400_000);
   // Sent, discarded or expired draft and invite cards (they hold whole mails).

@@ -274,6 +274,38 @@ test('mail: login test, read, search, attachments, move, drafts, watcher, routin
   });
   assert.equal(copies.length, 3);
 
+  // Follow-ups: only the mail nobody answered, wherever the answer went.
+  const dayAgo = (d: number) => new Date(Date.now() - d * 86_400_000);
+  const put = (folder: string, h: Record<string, string>, body: string, at: Date) => mail.withImap(c => c.append(folder, raw({ Date: at.toUTCString(), ...h }, body), ['\\Seen'], at));
+  const mine = (to: string, subject: string, d: number) => put('Sent', { From: 'owner@example.test', To: to, Subject: subject, 'Message-ID': `<s-${subject.replace(/\W/g, '')}@example.test>` }, `Question about ${subject}?`, dayAgo(d));
+  await mine('carl@quiet.test', 'Offer', 4);
+  await mine('dora@answers.test', 'Lunch', 4);
+  await mine('emil@filed.test', 'Contract', 5);
+  await mine('fay@fresh.test', 'Yesterday', 1);
+  await mine('gus@again.test', 'First', 5);
+  await mine('gus@again.test', 'Second', 1);
+  await mine('old@long.test', 'Ages ago', 20);
+  await mine('no-reply@shop.test', 'Order', 4);
+  await mine('x@team.test, y@team.test', 'All', 4);
+  await put('INBOX', { From: 'Dora <dora@answers.test>', To: 'owner@example.test', Subject: 'Something else' }, 'Yes', dayAgo(3));
+  await put('Archive', { From: 'emil@filed.test', To: 'owner@example.test', Subject: 'Re: Contract' }, 'Signed', dayAgo(3));
+  assert.deepEqual((await mail.unanswered(3)).map(m => [m.address, m.subject]), [['carl@quiet.test', 'Offer']]);
+
+  const { draftReply, followUps } = await import('../src/replies.js');
+  const cards: string[] = []; const asked: string[] = [];
+  initDrafts({ send: async () => {}, edit: async () => {}, sendButtons: async (t) => { cards.push(t); return 1; },
+    sendMail: mail.sendMail, addEvent: async () => '', ownerAddress: mail.ownerAddress, calendar: () => null, calendarFile: async () => null });
+  const replyDeps = { profile: () => 'Alex', ask: async (_l: string, p: string) => { asked.push(p); return '[{"id":1,"body":"Hi,\\nany news on this?\\nAlex"}]'; } };
+  assert.equal(await followUps(replyDeps, 3), 1);
+  assert.match(cards[0]!, /^⏳ \*No answer since \d{4}-\d{2}-\d{2} — send a reminder\?\*\n```\nTo: carl@quiet\.test\nSubject: Re: Offer\n\nHi,\nany news/);
+  assert.equal(await followUps(replyDeps, 3), 0, 'one reminder per conversation');
+  assert.equal(asked.length, 1, 'and no second model call');
+  const dinner = (await mail.searchMail('Friday'))[0]!;
+  assert.equal(await draftReply(replyDeps, { uid: dinner.uid, sender: 'anna@friends.test' }), true);
+  assert.match(cards[1]!, /^↩️ \*Reply ready\*\n```\nTo: anna@friends\.test\nSubject: Re: Dinner on Friday\?/);
+  const stored = store.getDb().prepare('SELECT payload FROM cards ORDER BY id DESC LIMIT 1').get() as { payload: string };
+  assert.equal(JSON.parse(stored.payload).mail.inReplyTo, '<m1@friends.test>', 'it stays in the conversation');
+
   // A wrong SMTP password is refused by the server.
   process.env.MAIL_PASSWORD = 'bad';
   await assert.rejects(mail.sendMail({ to: ['a@b.test'], subject: 's', body: 'b' }), /Invalid login|535|auth/i);

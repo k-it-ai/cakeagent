@@ -10,14 +10,21 @@
 //    actions in the owner's name (mail, calls, root jobs, restore, secrets,
 //    admin commands) do not use rules: they always ask.
 //
+// Standing permissions are the one exception, for three of the bot's own
+// actions and one person each: accept invitations from them, put their
+// bookings into the calendar, send them mail. Only a card creates one; each
+// has a daily limit, the sender of the mail must be verified, and mail goes
+// out without a tap only from a run that read nothing from outside.
+//
 // Targets: "<server>" or "<server>:<tool>" for integrations (.mcp.json),
 // "cakeagent:<tool>" for built-in tools (block only).
 
 import { tool } from '@anthropic-ai/claude-agent-sdk';
 import type { SdkMcpToolDefinition } from '@anthropic-ai/claude-agent-sdk';
 import * as z from 'zod';
-import { getKvJson, logAudit, setKv } from './store.js';
+import { checkRateLimit, getKvJson, logAudit, setKv } from './store.js';
 import { requestApproval } from './approvals.js';
+import { learnSenderMark, normSender } from './routines.js';
 import type { RunState } from './types.js';
 import { toolText as text } from './types.js';
 
@@ -107,13 +114,58 @@ export function ruleFor(server: string, toolName: string, rules = loadRules()): 
   return a;
 }
 
-export function rulesText(rules = loadRules()): string {
-  if (!rules.length) {
+// --- Standing permissions -----------------------------------------------------------
+
+const STANDING_KEY = 'standing_permissions';
+const STANDING = {
+  accept_invites: 'accept invitations from',
+  add_bookings: 'add bookings to the calendar from',
+  send_mail: 'send mail without asking to',
+};
+type StandingKind = keyof typeof STANDING;
+export interface Standing { kind: StandingKind; who: string; perDay: number }
+
+export const loadStanding = (): Standing[] => (getKvJson<Standing[]>(STANDING_KEY) ?? []).filter(s => s.kind in STANDING);
+export const standingText = (s: Standing) => `${STANDING[s.kind]} ${s.who} (at most ${s.perDay} a day)`;
+
+export function addStanding(s: Standing): void {
+  setKv(STANDING_KEY, JSON.stringify([...loadStanding().filter(x => x.kind !== s.kind || x.who !== s.who), s]));
+  logAudit('standing_added', standingText(s));
+}
+
+export function removeStanding(kind: string, who: string): boolean {
+  const all = loadStanding(), next = all.filter(s => s.kind !== kind || s.who !== who);
+  if (next.length === all.length) return false;
+  setKv(STANDING_KEY, JSON.stringify(next));
+  logAudit('standing_removed', `${kind} ${who}`);
+  return true;
+}
+
+/** May this happen without a tap? Counts toward the day's limit when it may. */
+export function useStanding(kind: StandingKind, address: string): boolean {
+  const a = address.toLowerCase();
+  const s = loadStanding().find(x => x.kind === kind && (x.who === a || (x.who.startsWith('@') && a.endsWith(x.who))));
+  if (!s || !checkRateLimit(`standing:${s.kind}:${s.who}`, s.perDay, 86_400_000)) return false;
+  logAudit('standing_used', `${kind} ${a}`);
+  return true;
+}
+
+/** Everything /rules shows, each with what removes it. */
+export function ruleEntries(): Array<{ label: string; target: string; remove(): void }> {
+  return [
+    ...loadRules().map(r => ({ label: `${r.action} ${r.target}`, target: r.target, remove: () => { removeRule(r.target); } })),
+    ...loadStanding().map(s => ({ label: standingText(s), target: `${s.kind} ${s.who}`, remove: () => { removeStanding(s.kind, s.who); } })),
+  ];
+}
+
+export function rulesText(rules = loadRules(), standing = loadStanding()): string {
+  if (!rules.length && !standing.length) {
     return 'No rules yet. When an integration asks for approval, tap ♾ Always or 🚫 Never on the card, or tell me ("never let Notion delete pages").';
   }
   const icon: Record<RuleAction, string> = { allow: '♾', ask: '❓', block: '🚫' };
   return ['Your approval rules (tap to remove):',
-    ...rules.map(r => `${icon[r.action]} ${r.action} — ${r.target}`)].join('\n');
+    ...rules.map(r => `${icon[r.action]} ${r.action} — ${r.target}`),
+    ...standing.map(s => `🤝 ${standingText(s)}`)].join('\n');
 }
 
 // --- Agent tool -------------------------------------------------------------------
@@ -157,6 +209,33 @@ export function ruleTools(state: RunState): Array<SdkMcpToolDefinition<any>> { /
         }
         const err = setRule(a.target, a.action);
         return text(err ?? `Saved: ${a.action} ${a.target}.`);
+      },
+    ),
+    tool(
+      'standing_permission',
+      'Let the assistant do one thing for one person without asking each time, when the owner says so ("always accept invitations from Anna"). ' +
+      'kind: accept_invites (only when the owner is free then), add_bookings (also a whole domain such as @airline.com), send_mail (not in a task that read outside content; that still shows a draft card). ' +
+      'op add (the owner confirms on a card), list, remove.',
+      {
+        op: z.enum(['add', 'list', 'remove']),
+        kind: z.enum(Object.keys(STANDING) as [StandingKind, ...StandingKind[]]).optional(),
+        who: z.string().max(120).optional().describe('anna@example.com'),
+        perDay: z.number().int().min(1).max(20).optional().describe('Limit per day, default 3'),
+      },
+      async (a) => {
+        if (a.op === 'list') { const all = loadStanding(); return text(all.length ? all.map(standingText).join('\n') : 'No standing permissions.'); }
+        const who = a.who ? normSender(a.who) : null;
+        if (!a.kind || !who) return text('Need kind and who (an address such as anna@example.com).');
+        // Taking one back only tightens.
+        if (a.op === 'remove') return text(removeStanding(a.kind, who) ? 'Removed. I ask again from now on.' : 'There is no such permission.');
+        if (who.startsWith('@') && a.kind !== 'add_bookings') return text('This one is for one address, not a whole domain.');
+        if (loadStanding().length >= 20) return text('At most 20 standing permissions. Remove one first (/rules).');
+        if (a.kind !== 'send_mail') { const problem = await learnSenderMark(); if (problem) return text(problem); }
+        const s: Standing = { kind: a.kind, who, perDay: a.perDay ?? 3 };
+        const d = await requestApproval({ title: '🤝 Standing permission', detail: `From now on, without asking you:\n${standingText(s)}`, reason: 'You see each time what I did. /rules takes it back.' }, state);
+        if (d !== 'approved') return text('Not saved: the owner did not confirm.');
+        addStanding(s);
+        return text(`Saved: ${standingText(s)}.`);
       },
     ),
   ];

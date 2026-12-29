@@ -50,10 +50,13 @@ src/update.ts       — /update preview (target: signed tag or branch, commit li
 src/privsep.ts      — Privilege split (on by default): spawn Claude Code as cakeagent-agent via sudo
 src/mcpproxy.ts     — Hosted MCP servers always, local ones under privsep (as cakeagent-mcp via sudo): relayed in-process (McpServer per run, pooled clients)
 src/mcpauth.ts      — Hosted MCP sign-in: OAuth with PKCE, loopback redirect pasted/shared back (oauth_reply), client + tokens in the vault
-src/rules.ts        — Approval rules (allow/ask/block per MCP tool or integration), never-allow list, /rules, set_rule
+src/rules.ts        — Approval rules (allow/ask/block per MCP tool or integration), never-allow list, /rules, set_rule; standing permissions (own actions, per person)
 src/tasks.ts        — Tasks (todo/waiting/promised), /tasks buttons (tk:), offer_ideas (id:), parcels (waiting tasks, source parcel:<number>)
 src/routines.ts     — Mail routines: verified sender (Authentication-Results), daily cap, one-shot tainted task
 src/money.ts        — find_subscriptions (recurring receipts), price_watch (constrained daily task, [QUIET])
+src/projects.ts     — Projects over days: goal (owner's words) + notes/options (untrusted), one tainted background step a day ([PROJECT], prompt built when it runs), option buttons (pj:)
+src/travel.ts       — flight_prices: Ryanair fare finder, Aviasales (Travelpayouts token)
+src/replies.ts      — Prepared ahead: reply drafts, reminders for unanswered mail (tool-less runs → draft cards), meeting briefs ([MEETING PREP], reading tools only)
 src/activity.ts     — /memory (mm:) and /activity
 src/documents.ts    — documents_guide: tested recipes; Python in /opt/cakeagent-docs
 src/drafts.ts       — Draft cards (dr:), invite cards (iv:, iMIP) and event cards (ev:: answer an invitation, cancellation, booking); the tap is the approval
@@ -143,6 +146,9 @@ npm test             # Run test suite (tsx)
 - **Event cards**: from the mail's calendar file (`parseMailedEvent`) or the triage's clamped `booking`; one card per uid, version and kind, a newer one closes the older; guests, organizer, alarms and attachments never reach the calendar; the answer goes to the ORGANIZER of the file, shown on the card when it is not the sender; counts toward the 20 mails/h; single dates of a series are not handled (normal alert)
 - **Unsubscribe**: only the List-Unsubscribe header, never links in the body; POST through `safeFetch` without redirects, only when the sender offers one-click; mail subject only a code or a request to leave, fixed body
 - **Approval rules** (`src/rules.ts`): KV `approval_rules`; tool rule beats integration rule; NEVER_ALLOW (pay/delete/send/share/permission… word parts) can't be allowed; own `cakeagent:` tools can only be blocked
+- **Standing permissions** (`src/rules.ts`, KV `standing_permissions`): only accept_invites, add_bookings, send_mail; created only by an approval card, one address (add_bookings also a domain), daily limit. Events need `verifiedSender` (routines.ts), a free slot that could be checked, a single date and organizer = sender; mail only from an untainted run to one recipient. Every use is shown and audited; an accepted event keeps a button to undo it
+- **Projects**: the goal changes only by the owner (card when tainted); a step may write only its own project's notes and options; a button puts a message with numbers only into the chat, never text from a website
+- **Mail written ahead** (`src/replies.ts`): tool-less run over fenced mail, text with placeholders is dropped, 15 replies/day, 3 reminders/day, one reminder per conversation in 30 days; goes out only by the 📤 tap. ✏️ hands the draft to the next chat run as untrusted data (and taints it)
 - **MCP user**: with privsep, stdio MCP servers run as `cakeagent-mcp` (`sudo -n -u cakeagent-mcp --preserve-env=NAMES`), home `/var/lib/cakeagent-mcp` 0700, own subuid range 300000–365535 for rootless podman, `.mcp.json` 0600
 - **Browser egress**: Chromium only through `container/egress-proxy.mjs` (net.BlockList, plus the server's own addresses via `EGRESS_BLOCK`; resolve once, connect to the checked IP); WebRTC non-proxied UDP off; image label `cakeagent.browser.version` — outdated images refused and rebuilt, weekly refresh
 - **Browser per lane**: the chat and each background task get their own browser (a switch restarts the container; a background task does not take it while the chat used it in the last 2 minutes or waits for a hand-off); background runs cannot hand off, fill or capture secrets
