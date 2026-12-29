@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import * as store from '../src/store.js';
 import { finishProject, getProject, handleProjectButton, initProjects, PROJECT_MARK, projectRun, projectTools, showOptions, startProject } from '../src/projects.js';
-import { aviasalesPrices, ryanairPrices } from '../src/travel.js';
+import { aviasalesPrices, ryanairPrices, travelTools } from '../src/travel.js';
 import { draftPrompt, followUpsDue, meetingTask, parseDrafts } from '../src/replies.js';
 import { addStanding, loadStanding, ruleEntries, rulesText, ruleTools, useStanding } from '../src/rules.js';
 import { initApprovals, resolveApproval } from '../src/approvals.js';
@@ -112,6 +112,19 @@ test('flight prices: Ryanair\'s own fare and recent Aviasales prices', async () 
   assert.match(av, /180 EUR per person — TK414 VKO→IST 2027-03-12 10:00, 0 stops https:\/\/www\.aviasales\.com\/search\/MOW1203IST1\?t=x/);
   assert.doesNotMatch(av, /evil/);
   assert.match(await aviasalesPrices(q, 't', async () => ({ success: false })), /does not mean there are no flights/);
+});
+
+test('flight prices: euros at Ryanair, roubles at Aviasales, unless the owner says otherwise', async () => {
+  const asked: string[] = [];
+  const tool = travelTools(async (u) => { asked.push(u); return {}; });
+  process.env.TRAVELPAYOUTS_TOKEN = 't0k';
+  try {
+    await call(tool, 'flight_prices', { from: 'MOW', to: 'IST', depart: '2099-03-12' });
+    await call(tool, 'flight_prices', { from: 'MOW', to: 'IST', depart: '2099-03-12', currency: 'usd' });
+  } finally { delete process.env.TRAVELPAYOUTS_TOKEN; }
+  const currency = (host: string) => asked.filter(u => u.includes(host)).map(u => new URL(u).searchParams.get('currency'));
+  assert.deepEqual(currency('ryanair.com'), ['EUR', 'USD']);
+  assert.deepEqual(currency('travelpayouts.com'), ['rub', 'usd']);
 });
 
 test('mail written ahead: fenced input, only complete texts', () => {
