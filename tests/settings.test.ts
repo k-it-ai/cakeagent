@@ -70,8 +70,10 @@ test('settings: a run under way cannot bring back the conversation a switch has 
   const current = store.getSession();
   store.replaceSession(started, 'written-by-the-old-run');
   assert.equal(store.getSession(), current);
+  assert.equal(store.resumable(current ?? undefined), undefined, 'the mark is no conversation');
   store.replaceSession(current ?? undefined, 'next');
   assert.equal(store.getSession(), 'next');
+  assert.equal(store.resumable('next'), 'next');
 });
 
 test('settings: the model list keeps what can do this work', () => {

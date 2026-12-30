@@ -1,6 +1,6 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync, existsSync } from 'node:fs';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { remember, rewriteTopic, readTopic, buildIndex, listTopics, normalizeTopic, MAX_TOPIC_BYTES, MAX_TOPICS } from '../src/memory.js';

@@ -14,7 +14,7 @@ import { getDb, logAudit, addSchedule, deleteSchedule } from './store.js';
 import { listReceipts } from './receipts.js';
 import type { Receipt } from './receipts.js';
 import { isSafeOutboundUrl, oneLine, untrustedBlock } from './security.js';
-import { parseCronExpression, computeNextCronRun } from './cron.js';
+import { nextRunOf } from './scheduler.js';
 import type { RunState } from './types.js';
 import { ownerOkIfTainted } from './approvals.js';
 import { toolText as text } from './types.js';
@@ -140,10 +140,10 @@ export function addWatch(w: { item: string; url: string; target?: number; curren
   const id = Number(info.lastInsertRowid);
   // Once a day at a random minute between 10 and 11, so many watches do not hit at once.
   const cron = `${randomInt(0, 60)} 10 * * *`;
-  const next = computeNextCronRun(parseCronExpression(cron)!, now)!;
+  const { next } = nextRunOf('cron', cron, now) as { next: string };
   const scheduleId = addSchedule({
     chatId, task: watchPrompt(getWatch(id)!), scheduleType: 'cron', scheduleValue: cron,
-    contextMode: 'isolated', nextRun: next.toISOString(), status: 'active', recurring: true, system: false, systemKey: null,
+    contextMode: 'isolated', nextRun: next, status: 'active', recurring: true, system: false, systemKey: null,
   });
   getDb().prepare('UPDATE price_watches SET schedule_id = ? WHERE id = ?').run(scheduleId, id);
   logAudit('price_watch_added', `#${id} ${w.url.slice(0, 200)}`);

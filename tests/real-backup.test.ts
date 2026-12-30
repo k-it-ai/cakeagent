@@ -3,8 +3,8 @@
 // Skipped when restic or rclone is not installed.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawn } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -60,6 +60,18 @@ test('backup on server A, restore on server B (new vault key), drive copy', { sk
   assert.equal(check.ok, true, check.error);
   const snaps = await listSnapshots(a.root, a.data);
   assert.equal(snaps.length, 1);
+
+  // A restic that was killed leaves its lock behind: the next run goes on.
+  const cut = spawn('restic', ['backup', '--stdin'], {
+    stdio: ['pipe', 'ignore', 'ignore'],
+    env: { ...process.env, RESTIC_REPOSITORY: repo, RESTIC_CACHE_DIR: join(base, 'cut-cache') },
+  });
+  while (!readdirSync(join(repo, 'locks')).length) await new Promise(r => setTimeout(r, 50));
+  cut.kill('SIGKILL');
+  await new Promise(r => cut.on('close', r));
+  const second = await runBackupCheck(a.root, a.data);
+  assert.equal(second.ok, true, second.error);
+  assert.equal(second.subset, '2/12');
 
   // Drive helpers on the same local remote.
   const up = join(a.data, 'tmp', 'invoice.pdf');

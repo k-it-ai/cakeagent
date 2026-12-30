@@ -118,6 +118,8 @@ export async function maybeRefreshBrowser(rootDir: string, now = new Date()): Pr
     const ctx = join(rootDir, 'container');
     await podman(['build', '--quiet', '--pull=always', '-t', 'cakeagent-browser', '-f', join(ctx, 'browser.Containerfile'), ctx], 30 * 60_000);
     setKv('browser:built_at', String(now.getTime()));
+    // The replaced image would stay on the disk: one more every week.
+    await podman(['image', 'prune', '-f'], 5 * 60_000).catch(() => {});
     available = null; outdated = false;
     logAudit('browser_rebuild', wasOutdated ? 'outdated image' : 'weekly');
     return wasOutdated && await browserAvailable() ? 'The browser got its security update and is ready again.' : null;

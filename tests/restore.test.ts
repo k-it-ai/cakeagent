@@ -11,9 +11,12 @@ import { initVault, initVaultWithKey, vaultGet, vaultSet, reencryptVault } from 
 import { checkDue, checkSubset, backupExcludes, runBackup } from '../src/backup.js';
 import { parseSnapshots, locateRestored, cleanupPreRestore, listSnapshots, restoreBackup, shareTree, takeRestoreNote } from '../src/restore.js';
 
-test('backup check: monthly subset rotates through the year', () => {
-  assert.equal(checkSubset(new Date(2026, 0, 5)), '1/12');
-  assert.equal(checkSubset(new Date(2026, 11, 5)), '12/12');
+test('backup check: each one reads the next twelfth, a failed one again', () => {
+  const last = (subset: string, ok = true) => ({ at: '', ok, subset });
+  assert.equal(checkSubset(null), '1/12');
+  assert.equal(checkSubset(last('1/12')), '2/12');
+  assert.equal(checkSubset(last('12/12')), '1/12');
+  assert.equal(checkSubset(last('7/12', false)), '7/12');
 });
 
 test('backup check: due monthly after a good backup, retried daily after a failure', () => {

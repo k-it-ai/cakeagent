@@ -1,10 +1,11 @@
-import { trackParcel, test, before, after } from 'node:test';
+import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { trackParcel, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { trackParcel, tmpdir } from 'node:os';
-import { trackParcel, join } from 'node:path';
-import { trackParcel, initDb, closeDb } from '../src/store.js';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { initDb, closeDb } from '../src/store.js';
 import { trackParcel, addTask, listTasks, completeTask, updateTask, snoozeTask, tasksView, handleTaskButton, taskLine, realDate, taskTools } from '../src/tasks.js';
+import type { ToolText } from '../src/types.js';
 import { fileReceipt, handleReceiptButton, cardButtons } from '../src/receipts.js';
 
 let tmp: string;
@@ -70,7 +71,7 @@ test('tasks: /tasks view and buttons', () => {
 test('tasks: task_add tracks a task', async () => {
   const main = taskTools().find(t => t.name === 'task_add')!;
   const ok = await main.handler({ kind: 'todo', title: 'Buy milk' }, {});
-  assert.match(ok.content[0].text, /^Tracked: ✅ #\d+ Buy milk/);
+  assert.match((ok as ToolText).content[0]!.text, /^Tracked: ✅ #\d+ Buy milk/);
 });
 
 test('tasks: invoice card has a ✅ Task button', () => {
@@ -123,4 +124,13 @@ test('parcels: the shop\'s and the carrier\'s mails keep one entry up to date', 
   assert.equal(trackParcel({ shop: 'Unknown', status: 'delivered' }, now), null, 'delivered, never seen before');
   trackParcel({ shop: 'Other', status: 'delivered' }, new Date('2027-01-20T12:00:00'));
   assert.equal(parcels().length, 0, 'a parcel nobody reports on leaves the list after a month');
+});
+
+test('parcels: news about one that was already taken off the list is not lost', () => {
+  const sent = new Date('2026-10-01T10:00:00Z');
+  trackParcel({ shop: 'Slowboat', status: 'shipped', tracking: 'SLOW12345678' }, sent);
+  const late = trackParcel({ shop: 'Slowboat', status: 'pickup', tracking: 'SLOW12345678' }, new Date(sent.getTime() + 35 * 86_400_000));
+  assert.equal(late?.title, 'Parcel from Slowboat (…5678), ready for pickup');
+  assert.equal(late?.status, 'open');
+  assert.equal(listTasks('open').filter(t => t.title.includes('Slowboat')).length, 1);
 });

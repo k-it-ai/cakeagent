@@ -1,4 +1,4 @@
-import { test } from 'node:test';
+import { mock, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { validateNumber, normalizeNumber, buildCallBody, callSystemPrompt, formatOutcome, voiceLanguage, voicemailMessage, VAPI_MODEL } from '../src/calls.js';
 import { CakeSettingsSchema, DEFAULT_SETTINGS } from '../src/types.js';
@@ -107,4 +107,25 @@ test('calls setup: Vapi request bodies for Twilio and SIP imports', async () => 
   assert.equal(tc.assistant.voice.provider, 'azure', 'the test call proves the German voice works');
   assert.match(tc.assistant.firstMessage, /Testanruf/);
   } finally { closeDb(); rmSync(tmp, { recursive: true, force: true }); }
+});
+
+test('calls: a call without a result is reported, not dropped', async () => {
+  const { mkdtempSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { initDb, closeDb, getDb } = await import('../src/store.js');
+  const { initCalls } = await import('../src/calls.js');
+  initDb(mkdtempSync(join(tmpdir(), 'cake-calls-')));
+  getDb().prepare("INSERT INTO calls (id, number, callee, goal, status, created_at) VALUES ('c1', '+49301234567', 'Praxis', 'Book', 'queued', 0)").run();
+  mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  mock.method(globalThis, 'fetch', async () => { throw new Error('offline'); });
+  try {
+    const ended: string[] = [];
+    initCalls(o => { ended.push(`${o.callee}: ${o.goal}: ${o.endedReason}`); });
+    for (let i = 0; i < 300 && !ended.length; i++) {
+      mock.timers.tick(10_000);
+      await new Promise(r => setImmediate(r));
+    }
+    assert.deepEqual(ended, ['Praxis: Book: unknown: Vapi gave no result within 45 minutes']);
+  } finally { mock.timers.reset(); mock.restoreAll(); closeDb(); }
 });

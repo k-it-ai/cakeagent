@@ -10,6 +10,7 @@ import { isValidMcpServerName } from './policy.js';
 import { leaseRelay, type RelayLease } from './keyrelay.js';
 import { detectProvider, providerEnv, providerModelId } from './provider.js';
 import { modelEnv } from './settings.js';
+import { resumable } from './store.js';
 import type { RateLimitInfo } from './usage.js';
 
 const MCP_JSON_PATH = resolve('.mcp.json');
@@ -240,7 +241,7 @@ async function runOnce(
       prompt: `${nowLine()}\n${params.prompt}`,
       options: {
         cwd: workspace,
-        resume: params.sessionId?.startsWith('new:') ? undefined : params.sessionId || undefined,
+        resume: resumable(params.sessionId),
         model: deps.settings.model ? providerModelId(deps.settings.model, provider) : undefined,
         thinking: deps.settings.thinkingLevel === 'off'
           ? { type: 'disabled' as const }

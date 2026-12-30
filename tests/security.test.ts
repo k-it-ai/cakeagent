@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { sanitizeMemory, redactSecrets, INJECTION_PATTERNS, CREDENTIAL_PATTERNS } from '../src/types.js';
 import { findBashDeny, findProtectedPath, findSensitivePath, isUnsafeGlob, normalizeCommand } from '../src/hooks.js';
 import { isAllowedOutboundFile, isDangerousMcpInvocation, isSafeMcpEnvEntry } from '../src/tools.js';
-import { isPublicIpAddress, isSafeOutboundUrl, canonicalPath, readFileNoFollow } from '../src/security.js';
+import { isPublicIpAddress, isSafeOutboundUrl, readFileNoFollow } from '../src/security.js';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync, symlinkSync, existsSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';

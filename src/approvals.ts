@@ -164,7 +164,6 @@ export function rejectAllApprovals(): number {
 
 // --- Agent tool -----------------------------------------------------------------
 
-
 /** ask_owner: the agent asks for a final OK (booking, order, sign-up, sending). */
 export function approvalTools(state: RunState): Array<SdkMcpToolDefinition<any>> { // eslint-disable-line @typescript-eslint/no-explicit-any
   return [

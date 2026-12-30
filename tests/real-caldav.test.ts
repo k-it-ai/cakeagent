@@ -66,6 +66,17 @@ test('caldav: login test, add events, list them, free slots skip busy times, rem
   assert.equal(Date.parse(dentist!.start), busyStart.getTime());
   assert.ok(events.some(e => e.allDay && e.summary === 'Birthday Anna'));
 
+  // The agent's tool: the end of an all-day event is its last day.
+  const { connectorTools } = await import('../src/connectors/tools.js');
+  const { createRunState } = await import('../src/types.js');
+  const add = connectorTools({ state: createRunState(), dataDir: dir, isAllowedOutboundFile: () => ({ ok: false, reason: '' }) }).find(t => t.name === 'calendar_add')!;
+  const addAllDay = async (args: Record<string, unknown>) => ((await add.handler(args, {})) as { content: Array<{ text: string }> }).content[0]!.text;
+  assert.equal(await addAllDay({ title: 'Rome', start: '2027-06-04', end: '2027-06-08' }), 'Added to Personal.');
+  assert.equal(await addAllDay({ title: 'Holiday', start: '2027-06-10', end: '2027-06-10' }), 'Added to Personal.');
+  assert.match(await addAllDay({ title: 'Odd', start: '2027-06-10', end: '2027-06-09' }), /Invalid end/);
+  const june = await cal.listEvents('2027-06-01T00:00:00Z', '2027-06-30T00:00:00Z');
+  assert.deepEqual(june.map(e => [e.summary, e.start, e.end]), [['Rome', '2027-06-04', '2027-06-09'], ['Holiday', '2027-06-10', '2027-06-11']]);
+
   const slots = cal.freeSlots(events, { from: monday, to: monday, minutes: 60, count: 20, now: new Date(monday.getTime() - 86_400_000) });
   assert.ok(slots.length > 0);
   assert.ok(slots.every(s => s.getTime() + 3_600_000 <= busyStart.getTime() || s.getTime() >= busyEnd.getTime()), 'no slot overlaps the dentist');

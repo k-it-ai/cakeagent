@@ -287,6 +287,11 @@ export function newConversation(): void {
   setSession(`new:${randomUUID()}`);
 }
 
+/** The conversation Claude Code can continue, or undefined when a new one starts. */
+export function resumable(session: string | undefined): string | undefined {
+  return session?.startsWith('new:') ? undefined : session || undefined;
+}
+
 /** Save a run's new session only if the chat still uses the one it started from (a /reset meanwhile wins). */
 export function replaceSession(started: string | undefined, next: string | undefined): void {
   if (next && (getSession() ?? undefined) === started) setSession(next);

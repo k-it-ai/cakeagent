@@ -10,7 +10,7 @@
     "build": "tsc",
     "start": "node dist/src/index.js",
     "dev": "tsx src/index.ts",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsc --noEmit && tsc -p tests",
     "test": "tsx --test tests/*.test.ts"
   },
   "dependencies": {

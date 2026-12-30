@@ -7,7 +7,7 @@
 [![Build](https://github.com/k-it-ai/cakeagent/actions/workflows/build.yml/badge.svg)](https://github.com/k-it-ai/cakeagent/actions/workflows/build.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-A personal AI agent you can actually read — around 15,700 lines of TypeScript and 8 runtime dependencies.
+A personal AI agent you can actually read — around 15,900 lines of TypeScript and 8 runtime dependencies.
 
 CakeAgent connects Claude to Telegram and gives it tools, voice, scheduling, file access, web fetch, and code execution. On top of that it works like a secretary:
 
@@ -28,11 +28,11 @@ Runs as a single Node.js 22+ process under a dedicated system user. No web UI, n
 
 Open-source AI assistants have a bloat problem. The popular ones ship 400K+ lines of code, 50+ dependencies, WebSocket control planes, and custom plugin marketplaces — then get hit with critical RCE vulnerabilities and tens of thousands of exposed instances. Their plugin ecosystems? Some have been found to leak credentials.
 
-CakeAgent does little itself and lets the ecosystem do the rest. The entire codebase is ~15,700 lines. Integrations come from two open ecosystems — MCP (thousands of tool servers) and skills.sh (CLI knowledge packs). No custom plugin format, no marketplace.
+CakeAgent does little itself and lets the ecosystem do the rest. The entire codebase is ~15,900 lines. Integrations come from two open ecosystems — MCP (thousands of tool servers) and skills.sh (CLI knowledge packs). No custom plugin format, no marketplace.
 
 | | CakeAgent | Popular alternatives |
 |---|---|---|
-| **Source code** | ~15,700 LOC | 400K+ LOC, 50+ modules |
+| **Source code** | ~15,900 LOC | 400K+ LOC, 50+ modules |
 | **Dependencies** | 8 | 47+ direct |
 | **Open ports** | 0 | WebSocket, HTTP API |
 | **Telegram** | ~400 LOC raw `fetch()` | Framework + adapter |
@@ -410,7 +410,7 @@ CakeAgent gives Claude real system access — it installs packages, manages serv
 | **Standing permissions** | Three of the agent's own actions can run without a tap, each for one person and with a daily limit: accept invitations (only when you are free, the sender is verified and is the organizer), add bookings to the calendar, send mail (never from a task that read outside content). Created only by a card; you see every use, and `/rules` takes it back. |
 | **External tool servers** | Hosted servers are reached by the bot itself, through the address check, with their sign-ins kept in the vault. Installed MCP servers run as a third user, `cakeagent-mcp`, with its own home; they see neither the bot's data nor the agent's files (part of the privilege split). |
 | **Verified triggers** | Mail routines fire only for senders your provider authenticated (DMARC/DKIM, the topmost `Authentication-Results` header, which must carry your provider's own server name, learned from your newest mail when you add the first routine); a forged From: or a "pass" written by another server does nothing. If your provider marks no mail, routines are refused. |
-| **Taint rule** | Once a task has read outside content (web, mail, calendar, browser, downloads, external tools and their error messages, messages you forward, shell commands and scripts that fetch from the network), every shell command beyond simple reads needs your OK, and so does anything that would last beyond the task: new or changed scheduled tasks, settings changes, skill installs, price watches, mail rules and every deletion. A web page cannot quietly make the agent run `curl … | sh`, plant a task for later, or wipe what you keep. A script the agent wrote in such a task counts as outside content too: running it later asks again, with its content on the card. |
+| **Taint rule** | Once a task has read outside content (web, mail, calendar, browser, downloads, external tools and their error messages, messages you forward, shell commands and scripts that fetch from the network), every shell command beyond simple reads needs your OK, and so does anything that would last beyond the task: new or changed scheduled tasks, settings changes, skill installs, price watches, mail rules and every deletion. A web page cannot quietly make the agent run `curl … \| sh`, plant a task for later, or wipe what you keep. A script the agent wrote in such a task counts as outside content too: running it later asks again, with its content on the card. |
 | **Honest cards** | A card shows everything you approve: nothing is cut (too long is refused), and characters that would be invisible are written out as `⟨U+200B⟩`. |
 | **Untrusted fences** | Outside content reaches the model wrapped in `[UNTRUSTED …]` markers; markers inside the content are defused so it cannot close its own fence. |
 | **Secrets** | Mail/backup/Vapi credentials stay in the orchestrator; the agent sees names and tools, never values. Keys sent in Telegram are deleted at once and never logged; browser output is scrubbed of stored passwords; a site password is only typed on its own site, never into an embedded frame of another one. Everything is encrypted at rest. |
@@ -481,7 +481,7 @@ Backups are encrypted with restic (the password is required; there is no unencry
 
 **Keep the backup password in your password manager.** Without it the backup cannot be read — by anyone, including you.
 
-**Monthly test read.** Once a month the agent checks the backup and reads back one twelfth of the stored data, a different twelfth each month, so a year covers all of it. You only hear about it if something is wrong; `/backup` shows the last result and `/backup check` runs one now.
+**Monthly test read.** Once a month the agent checks the backup and reads back one twelfth of the stored data, the next twelfth each time, so a year covers all of it. You only hear about it if something is wrong; `/backup` shows the last result and `/backup check` runs one now.
 
 **Restore** (same server or a new one):
 

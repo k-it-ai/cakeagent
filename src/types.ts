@@ -86,7 +86,6 @@ interface CallbackQuery {
   senderId: string;
 }
 
-
 // === Tasks ===
 
 export interface ScheduledTask {

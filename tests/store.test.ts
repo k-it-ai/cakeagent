@@ -183,17 +183,6 @@ test('store: getDueSchedules returns tasks with nextRun <= now', () => {
   assert.ok(!due.some(t => t.task === 'due-future-task'));
 });
 
-test('store: getDueSchedules returns overdue active tasks', () => {
-  const past = new Date(Date.now() - 120_000).toISOString();
-  store.addSchedule({
-    chatId: 'miss1', task: 'missed-task-xyz',
-    scheduleType: 'once', scheduleValue: '0', contextMode: 'isolated',
-    nextRun: past, status: 'active', recurring: false, system: false,
-  });
-  const missed = store.getDueSchedules(new Date().toISOString());
-  assert.ok(missed.some(t => t.task === 'missed-task-xyz'));
-});
-
 test('store: deleteSchedule removes a task', () => {
   const id = store.addSchedule({
     chatId: 'del1', task: 'delete-me-task',

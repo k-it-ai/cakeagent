@@ -69,6 +69,10 @@ const denied: string[][] = [
   ['iptables', '-vF'],
   ['iptables', '-A', 'INPUT', '-p', 'tcp', '--dport', '22', '-j', 'DROP'],
   ['iptables', '-A', 'INPUT', '-p', 'tcp', '-m', 'multiport', '--dports', '20:30', '-j', 'DROP'],
+  ['iptables', '-A', 'INPUT', '-p', 'tcp', '--dport=22', '-j', 'DROP'],
+  ['iptables', '-A', 'INPUT', '-p', 'tcp', '--dpor', '22', '-j', 'DROP'],
+  ['iptables', '-A', 'INPUT', '-p', 'tcp', '-m', 'multiport', '--ports', '80,22', '-j', 'DROP'],
+  ['iptables', '--flu', 'INPUT'],
   ['iptables', '-vP', 'INPUT', 'ACCEPT'],
   ['iptables', '-P', 'INPUT', 'ACCEPT'],
   // fail2ban: action definitions run as root
@@ -156,6 +160,7 @@ const allowed: string[][] = [
   ['nft', 'add rule inet filter input tcp dport { 80, 443 } ct state new accept'],
   ['nft', 'add rule inet filter input tcp dport 8000-8010 accept'],
   ['iptables', '-A', 'INPUT', '-p', 'tcp', '--dport', '80', '-j', 'ACCEPT'],
+  ['iptables', '-A', 'INPUT', '-p', 'tcp', '--dport=80', '-j', 'ACCEPT'],
   ['ufw', 'allow', '80/tcp'],
   ['ufw', 'deny', '2222/tcp'],
   ['ufw', 'delete', 'allow', '80/tcp'],
@@ -180,6 +185,25 @@ test('helper: every root job runs without a terminal', async () => {
   assert.match(src.slice(0, src.indexOf('exec </dev/tty')), /if \[ -z "\$\{1:-\}" \] && [^\n]*; then\n\s*$/);
   // A failing job must still write its result (no bare RC=$? under set -e).
   assert.match(src, /< \/dev\/null \|\| RC=\$\?/);
+});
+
+test('helper: a root job that is still running is not started again', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'helper-job-'));
+  // systemd calls a oneshot unit "activating" while it runs; is-active fails then.
+  writeFileSync(join(dir, 'systemctl'), '#!/bin/sh\ncase "$1" in show) echo activating ;; is-active) exit 3 ;; *) echo "RAN $*" ;; esac\n', { mode: 0o755 });
+  const r = spawnSync('bash', [SETUP, 'run-job', 'update'], {
+    env: { ...process.env, CAKEAGENT_HELPER_SELFTEST: '1', PATH: `${dir}:${process.env.PATH}` }, encoding: 'utf-8',
+  });
+  assert.equal(r.stdout, 'already running\n');
+});
+
+test('update: packages, sudo rules and users come from the new release', () => {
+  const src = readFileSync(SETUP, 'utf-8');
+  const upd = src.slice(src.indexOf('if [ "${1:-}" = "update" ]'), src.indexOf('# --- Refresh'));
+  assert.ok(upd.indexOf('install_helper "$VERIFIED/setup.sh"') < upd.indexOf('"$BASH_BIN" "$HELPER" refresh'));
+  assert.doesNotMatch(upd, /^\s*(ensure_packages|write_sudoers|ensure_vault|ensure_mcp_user)\b/m, 'not from the old script');
+  // Root and people only: the bot has no rule for it.
+  assert.doesNotMatch(src.slice(src.indexOf('write_sudoers()'), src.indexOf('ensure_vault()')), /refresh/);
 });
 
 test('update: database copy is taken and put back', async () => {

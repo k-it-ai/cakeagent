@@ -294,7 +294,8 @@ export async function downloadAttachment(uid: number, part: string, folder = 'IN
 
 export async function moveMail(uid: number, to: 'archive' | 'junk' | string, folder = 'INBOX', markRead = false): Promise<string> {
   return withImap(async client => {
-    const dest = to === 'archive' ? await specialFolder(client, '\\Archive', ['Archive', 'Archives', '[Gmail]/All Mail'])
+    // Gmail has no archive folder: archived mail is in "All Mail", whatever its name in the owner's language.
+    const dest = to === 'archive' ? await specialFolder(client, '\\Archive', ['Archive', 'Archives', 'Archiv']) ?? await specialFolder(client, '\\All', [])
       : to === 'junk' ? await specialFolder(client, '\\Junk', ['Junk', 'Spam', '[Gmail]/Spam'])
       : to;
     if (!dest) throw new Error(`No ${to} folder found`);

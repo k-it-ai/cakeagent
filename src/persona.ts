@@ -25,7 +25,7 @@ export function checkSvg(svg: string): string | null {
   for (const m of svg.matchAll(/(?:xlink:)?href\s*=\s*["']([^"']*)["']/gi)) {
     if (!m[1]!.startsWith('#') && !m[1]!.startsWith('data:image/')) return 'External references are not allowed.';
   }
-  if (/url\(\s*['"]?(?!#)/i.test(svg)) return 'Only url(#id) references are allowed.';
+  if (/url\((?!\s*['"]?#)/i.test(svg)) return 'Only url(#id) references are allowed.';
   if (/@import/i.test(svg)) return '@import is not allowed.';
   return null;
 }

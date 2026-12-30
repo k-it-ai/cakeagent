@@ -205,6 +205,9 @@ export class MailWatcher {
     client.on('error', err => log.warn({ context: 'watch-mail', err: (err as Error).message }, 'IMAP error'));
     await client.connect();
     await client.mailboxOpen('INBOX');
+    // Stopped while it was still connecting (the owner changed the mailbox):
+    // nobody would ever close this connection, and mail would come twice.
+    if (this.stopped) { client.close(); throw new Error('stopped'); }
     this.client = client;
     const box = client.mailbox && typeof client.mailbox === 'object' ? client.mailbox : null;
     const uidNext = box?.uidNext ?? 1;
@@ -212,6 +215,8 @@ export class MailWatcher {
     // UIDs only count within one mailbox and UIDVALIDITY: anything else would
     // skip new mail or replay old mail as new.
     if (getKv(MAIL_BOX_KEY) !== this.mailboxId || !getKv(MAIL_CURSOR_KEY)) {
+      // The Archive button on an older alert must not hit another mail with the same UID.
+      if (getKv(MAIL_BOX_KEY) !== this.mailboxId) getDb().prepare(`UPDATE watch_items SET ref = '' WHERE source = 'mail'`).run();
       setKv(MAIL_BOX_KEY, this.mailboxId);
       setKv(MAIL_CURSOR_KEY, String(Math.max(0, uidNext - 1)));
       this.batch = [];
@@ -340,6 +345,7 @@ export async function handleFeedback(data: string): Promise<string> {
   if (m[2] === 'u') { if (sender) setRule(sender, 'important'); return 'Got it — I\'ll always tell you about this sender.'; }
   if (m[2] === 'd') { if (sender) setRule(sender, 'ignore'); return 'Got it — I\'ll keep this sender out of your notifications.'; }
   if (item.source === 'mail') {
+    if (!item.ref) return 'That mail is from an earlier mailbox. Please archive it in your mail app.';
     try { await moveMail(Number(item.ref), 'archive'); return 'Archived'; }
     catch (err) { return `Could not archive: ${(err as Error).message.slice(0, 80)}`; }
   }

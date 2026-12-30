@@ -54,6 +54,11 @@ test('watcher: rules, delivery levels, feedback, digest', async () => {
   assert.equal(sent[1]!.silent, true);
   assert.match(sent[0]!.text, /❗/);
 
+  // After a change of the mailbox the number belongs to another mail (connect() clears it).
+  const { getDb } = await import('../src/store.js');
+  getDb().prepare(`UPDATE watch_items SET ref = '' WHERE source = 'mail'`).run();
+  assert.match(await handleFeedback(sent[1]!.data!.find(d => d!.endsWith(':a'))!), /earlier mailbox/);
+
   assert.match(await handleFeedback(sent[1]!.data![1]!), /keep this sender out/);
   assert.equal(ruleFor('anna@x.example'), 'ignore');
   assert.match(await handleFeedback(sent[1]!.data![0]!), /always tell you/);

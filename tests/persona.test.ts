@@ -9,7 +9,11 @@ import { initDb, closeDb } from '../src/store.js';
 
 const ok = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><defs><linearGradient id="g"/></defs><rect width="512" height="512" fill="url(#g)"/><circle cx="256" cy="256" r="120" fill="#fc6"/></svg>';
 
-test('persona: accepts a plain SVG', () => { assert.equal(checkSvg(ok), null); });
+test('persona: accepts a plain SVG', () => {
+  assert.equal(checkSvg(ok), null);
+  for (const ref of ['#a', "'#a'", '"#a"', " '#a' "]) assert.equal(checkSvg(ok.replace('<circle', `<circle style='fill:url(${ref.replaceAll("'", '&apos;')})'`).replaceAll('&apos;', "'")), null, ref);
+  for (const ref of ['//evil.example/x', " 'https://evil.example/x#a'", 'x#a']) assert.ok(checkSvg(ok.replace('<circle', `<circle style="fill:url(${ref})"`)), ref);
+});
 
 test('persona: rejects scripts, handlers, external references and entities', () => {
   assert.ok(checkSvg(ok.replace('<circle', '<script>alert(1)</script><circle')));

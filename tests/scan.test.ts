@@ -10,29 +10,11 @@ import type { ModelTier } from '../src/scan.js';
 import { confirmationLine, listReceipts } from '../src/receipts.js';
 import { documentParts } from '../src/connectors/mail.js';
 import { looksLikeInvoice } from '../src/watchers.js';
+import { makePdf } from './make-pdf.js';
 
 let tmp: string;
 before(() => { tmp = mkdtempSync(join(tmpdir(), 'cakeagent-scan-')); initDb(tmp); });
 after(() => { closeDb(); rmSync(tmp, { recursive: true, force: true }); });
-
-/** A one-page PDF with a real text layer, offsets computed so pdftotext accepts it. */
-function tinyPdf(lines: string[]): Buffer {
-  const content = 'BT /F1 12 Tf 50 750 Td 14 TL ' + lines.map(l => `(${l}) '`).join(' ') + ' ET';
-  const objs = [
-    '<< /Type /Catalog /Pages 2 0 R >>',
-    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
-    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>',
-    `<< /Length ${content.length} >>\nstream\n${content}\nendstream`,
-    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
-  ];
-  let out = '%PDF-1.4\n';
-  const offsets: number[] = [];
-  objs.forEach((o, i) => { offsets.push(out.length); out += `${i + 1} 0 obj\n${o}\nendobj\n`; });
-  const xref = out.length;
-  out += `xref\n0 ${objs.length + 1}\n0000000000 65535 f \n` + offsets.map(o => `${String(o).padStart(10, '0')} 00000 n \n`).join('');
-  out += `trailer\n<< /Size ${objs.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`;
-  return Buffer.from(out, 'latin1');
-}
 
 const GOOD = '{"kind":"receipt","vendor":"REWE","date":"2026-12-12","total":23.45,"currency":"eur","category":"groceries","confidence":0.95}';
 
@@ -107,7 +89,7 @@ test('scan: duplicates are not filed twice; non-documents are left alone', async
 
 test('scan: digital PDFs are read from their text layer, without giving the model the file', async () => {
   const pdf = join(tmp, 'invoice.pdf');
-  writeFileSync(pdf, tinyPdf(['Rechnung Nr. 4711', 'Stadtwerke Musterstadt', 'Datum 01.12.2026', 'Gesamtbetrag 54,20 EUR']));
+  writeFileSync(pdf, makePdf(['Rechnung Nr. 4711', 'Stadtwerke Musterstadt', 'Datum 01.12.2026', 'Gesamtbetrag 54,20 EUR']));
   let haveTool = true;
   try { execFileSync('pdftotext', ['-v'], { stdio: 'ignore' }); } catch { haveTool = false; }
   const calls: Array<{ tier: ModelTier; readPath: string | null; prompt: string }> = [];

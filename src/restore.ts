@@ -15,7 +15,7 @@ import { basename, join } from 'node:path';
 import Database from 'better-sqlite3';
 import { tool, type SdkMcpToolDefinition } from '@anthropic-ai/claude-agent-sdk';
 import { z } from 'zod';
-import { NOT_BACKED_UP, backupConfigured, claimBackupLock, releaseBackupLock, restic, runBackup } from './backup.js';
+import { NOT_BACKED_UP, backupConfigured, claimBackupLock, noRepository, releaseBackupLock, restic, runBackup } from './backup.js';
 import { closeDb, getDb, getKv, logAudit, setKv } from './store.js';
 import { configValue, setConfig } from './secrets.js';
 import { readKeyFile, reencryptVault } from './vault.js';
@@ -273,7 +273,7 @@ export function backupTools(
             return text('There is already a backup in that folder, but this password does not open it. ' +
               'Ask the owner for the password they saved for it (forget_secret "restic_password", then ask_secret again).');
           }
-          if (!/does not exist|Is there a repository/i.test(msg)) return text(`Could not reach the backup folder: ${msg.slice(0, 300)}`);
+          if (!noRepository(err)) return text(`Could not reach the backup folder: ${msg.slice(0, 300)}`);
           // Nothing there yet: start fresh.
           setConfig('BACKUP_REPO', repo);
           logAudit('backup_setup', `new ${repo}`);

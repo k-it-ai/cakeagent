@@ -603,8 +603,10 @@ export function createTools(
             if (mcpConfig.mcpServers?.[args.name]) {
               const notOk = await confirmIfTainted(`Remove integration "${args.name}"`, 'Its tools and settings are removed.');
               if (notOk) return notOk;
-              delete mcpConfig.mcpServers[args.name];
-              writeAtomic(MCP_JSON_PATH, JSON.stringify(mcpConfig, null, 2));
+              // Read again: the owner may have taken minutes to answer.
+              const now = readMcpConfig();
+              delete now.mcpServers?.[args.name];
+              writeAtomic(MCP_JSON_PATH, JSON.stringify(now, null, 2));
               forgetSignIn(args.name);
               dropAllowRules(args.name);
               store.logAudit('tool_removed', args.name);
@@ -739,8 +741,7 @@ export function createTools(
           const limited = throttle('install_skill', 10, 60_000);
           if (limited) return text(limited);
 
-          const index = store.loadSkillIndex();
-          if (index[name]) {
+          if (store.loadSkillIndex()[name]) {
             return text(`Skill "${name}" is already installed. Remove it first with remove_skill.`);
           }
           // A skill's summary is in every later prompt: after outside content,
@@ -792,6 +793,7 @@ export function createTools(
           writeAtomic(join(skillsDir, `${name}.md`), sanitized);
 
           // First non-empty, non-heading line becomes the lazy-load summary.
+          const index = store.loadSkillIndex();
           index[name] = {
             owner, repo, skill,
             installedAt: new Date().toISOString().slice(0, 10),
@@ -891,12 +893,12 @@ export function createTools(
           if (!store.SKILL_NAME_RE.test(args.name)) {
             return text('Invalid skill name.');
           }
-          const index = store.loadSkillIndex();
-          if (!Object.hasOwn(index, args.name)) {
+          if (!Object.hasOwn(store.loadSkillIndex(), args.name)) {
             return text(`Skill "${args.name}" not found.`);
           }
           const notOk = await confirmIfTainted(`Remove skill "${args.name}"`, '');
           if (notOk) return notOk;
+          const index = store.loadSkillIndex();
           delete index[args.name];
           store.saveSkillIndex(index);
           const mdPath = join(dataDir, 'skills', `${args.name}.md`);
