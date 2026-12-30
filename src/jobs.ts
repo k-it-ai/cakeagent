@@ -23,7 +23,7 @@ import type { RunState } from './types.js';
 import { toolText as text } from './types.js';
 import { shownArg } from './security.js';
 
-export const JOBS = ['update', 'browser', 'privsep', 'cloudtools', 'voice'] as const;
+const JOBS = ['update', 'browser', 'privsep', 'cloudtools', 'voice'] as const;
 type JobName = typeof JOBS[number];
 
 const JOB_UNIT = '/etc/systemd/system/cakeagent-job@.service';
@@ -199,7 +199,7 @@ const JOB_CARD: Record<JobName, { title: string; detail: string }> = {
   browser: { title: '🌐 Set up the browser', detail: 'Installs Podman and builds the isolated browser container (a few minutes, ~500 MB).' },
   privsep: { title: '🔒 Turn on the privilege split', detail: 'My shell runs as a second, limited user that cannot read my keys or database. I restart; conversations start fresh, memory is kept.' },
   cloudtools: { title: '☁️ Install cloud tools', detail: 'Installs rclone (official release, checksum-verified) and restic, for your cloud drive and backups.' },
-  voice: { title: '🎙 Set up speech recognition', detail: 'Installs ffmpeg, builds whisper.cpp from a pinned release and downloads the speech model (checksum-verified). Audio stays on your server. A few minutes.' },
+  voice: { title: '🎙 Set up speech recognition', detail: 'Installs ffmpeg and downloads the speech model for English, German and Russian (70 MB, checksum-verified). Audio stays on your server.' },
 };
 
 export function jobTools(state: RunState, chatId: string, send: (chatId: string, text: string) => Promise<void>): Array<SdkMcpToolDefinition<any>> { // eslint-disable-line @typescript-eslint/no-explicit-any
@@ -208,7 +208,7 @@ export function jobTools(state: RunState, chatId: string, send: (chatId: string,
       'server_job',
       'Run an admin job on the server that needs root, when the owner asks: "update" (newest release incl. installer), ' +
       '"browser" (set up the isolated browser), "privsep" (privilege split, more isolation), "cloudtools" (rclone + restic, needed before connect_drive/backup), ' +
-      '"voice" (speech recognition: whisper.cpp + the speech model in voiceSttModel; run it again after changing that setting). ' +
+      '"voice" (speech recognition for English, German and Russian; /settings → Voice In starts it by itself). ' +
       'The owner confirms with a button. ' +
       'The result is reported in the chat automatically, also after a restart.',
       { job: z.enum(JOBS) },

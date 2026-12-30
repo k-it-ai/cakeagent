@@ -34,7 +34,7 @@ export function rcloneEnv(dataDir: string): NodeJS.ProcessEnv {
   return { PATH: process.env.PATH, HOME: process.env.HOME, RCLONE_CONFIG: rcloneConfPath(dataDir) };
 }
 
-export function rclone(dataDir: string, args: string[], timeoutMs = 120_000): Promise<string> {
+function rclone(dataDir: string, args: string[], timeoutMs = 120_000): Promise<string> {
   return new Promise((resolve, reject) => {
     execFile('rclone', args, {
       timeout: timeoutMs,
@@ -47,7 +47,7 @@ export function rclone(dataDir: string, args: string[], timeoutMs = 120_000): Pr
   });
 }
 
-export function remote(path: string): string {
+function remote(path: string): string {
   return `${configValue('RCLONE_REMOTE')}:${path}`;
 }
 

@@ -129,7 +129,6 @@ export const DEFAULT_SETTINGS: CakeSettings = {
   thinkingLevel: 'low',
   voiceReceive: false,
   voiceSend: false,
-  voiceSttModel: 'base',
   voiceTtsVoice: 'en-US-AriaNeural',
   rateLimitMax: 10,
   rateLimitWindow: 60_000,
@@ -189,9 +188,7 @@ export function sanitizeMemory(content: string): string {
 export { redactSecrets } from './logger.js';
 
 export const VALID_THINKING_LEVELS = new Set(['off', 'low', 'medium', 'high']);
-export const VALID_TTS_VOICE_RE = /^[a-z]{2,3}-[A-Z]{2,4}-\w+Neural$/;
-// Speech models the voice job can download (setup.sh pins a sha256 for each).
-export const STT_MODELS = new Set(['tiny', 'base', 'small', 'medium', 'large-v3-turbo', 'large-v3']);
+const VALID_TTS_VOICE_RE = /^[a-z]{2,3}-[A-Z]{2,4}-\w+Neural$/;
 /** Vapi's active voices (docs.vapi.ai/providers/voice/vapi-voices); retired ones fail every call. */
 const CALL_VOICES = ['Clara', 'Dan', 'Elliot', 'Emma', 'Godfrey', 'Gustavo', 'Jess', 'Kai', 'Layla', 'Leah', 'Leo',
   'Mia', 'Naina', 'Neil', 'Nico', 'Rohan', 'Sagar', 'Savannah', 'Sid', 'Tara', 'Zac', 'Zoe'] as const;
@@ -207,7 +204,6 @@ export const CakeSettingsSchema = z.object({
   thinkingLevel: z.string().refine(v => VALID_THINKING_LEVELS.has(v), `valid: ${[...VALID_THINKING_LEVELS].join(', ')}`),
   voiceReceive: z.boolean(),
   voiceSend: z.boolean(),
-  voiceSttModel: z.string().refine(v => STT_MODELS.has(v), `valid: ${[...STT_MODELS].join(', ')}`),
   voiceTtsVoice: z.string().regex(VALID_TTS_VOICE_RE, 'expected xx-XX-NameNeural (e.g. en-US-AriaNeural)'),
   rateLimitMax: z.number().int().min(1).max(10_000),
   rateLimitWindow: z.number().int().min(1_000).max(86_400_000),

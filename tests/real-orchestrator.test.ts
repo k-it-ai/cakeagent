@@ -255,16 +255,17 @@ function existingInstall(dir: string, env: string): void {
   writeFileSync(join(dir, '.env'), `TELEGRAM_BOT_TOKEN=123456:${randomBytes(16).toString('hex')}\nTELEGRAM_CHAT_ID=${OWNER}\nDATA_DIR=./data\n${env}`, { mode: 0o600 });
 }
 
-test('orchestrator: the memory update after an answer holds up nothing, and /stop ends it', { timeout: 90_000 }, async (t) => {
+for (const small of [false, true]) test(`orchestrator: the memory update after an answer never holds up the chat${small ? '; on a small server tasks wait for it' : ''}, and /stop ends it`, { timeout: 90_000 }, async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'cake-e2e-'));
   const tg = fakeTelegram();
   await new Promise<void>(r => tg.server.listen(0, '127.0.0.1', r));
-  // The model answers chats at once and never answers the memory run.
+  // The model answers at once, but never the first memory run.
   const extraction = (body: string) => body.includes('You are a memory extraction agent');
-  const model = await fakeProvider([], extraction);
+  let stopped = false;
+  const model = await fakeProvider([], body => !stopped && extraction(body));
   t.after(() => { for (const s of [tg.server, model.server]) { s.closeAllConnections(); s.close(); } return removeDir(dir); });
 
-  existingInstall(dir, `ANTHROPIC_API_KEY=k\nANTHROPIC_BASE_URL=http://127.0.0.1:${model.port}\n`);
+  existingInstall(dir, `ANTHROPIC_API_KEY=k\nANTHROPIC_BASE_URL=http://127.0.0.1:${model.port}\nSMALL_SERVER=${small ? 1 : 0}\n`);
   const store = await import('../src/store.js');
   store.initDb(join(dir, 'data'));
   store.saveSettings({ ...store.loadSettings(), memoryExtractionInterval: 1 });
@@ -278,15 +279,26 @@ test('orchestrator: the memory update after an answer holds up nothing, and /sto
   tg.message(OWNER, 'hi');
   await wait('first answer', () => sent(/^hello$/) === 1);
   await wait('memory run', () => model.seen.some(s => extraction(s.body)));
+  const now = new Date().toISOString();
+  store.initDb(join(dir, 'data'));
+  store.addSchedule({ chatId: OWNER, task: 'WATER THE PLANTS', scheduleType: 'once', scheduleValue: now, nextRun: now, contextMode: 'isolated', status: 'active', recurring: false, system: false, systemKey: null });
+  store.closeDb();
+  const taskRan = () => model.seen.some(s => s.body.includes('WATER THE PLANTS'));
   tg.message(OWNER, 'and again');
-  await wait('second answer, memory run still open', () => sent(/^hello$/) === 2);
+  await wait('second answer, memory run still open', () => sent(/^hello$/) >= 2);
+  // Due tasks are looked for every 15 seconds.
+  if (small) await new Promise(r => setTimeout(r, 16_000));
+  else await wait('task beside the memory run', taskRan);
+  assert.equal(taskRan(), !small);
   const db = new Database(join(dir, 'data/store.db'), { readonly: true });
   await wait('end of the second chat run', () => (db.prepare("SELECT value FROM kv WHERE key = 'extraction:turns:main'").get() as { value: string }).value === '2');
   db.close();
+  stopped = true;
   tg.message(OWNER, '/stop');
   await wait('/stop', () => sent(/^Stopped \(/) === 1);
   // The second answer queued its own update: it starts once the first has ended.
   await wait('next memory run', () => model.seen.filter(s => extraction(s.body)).length >= 2);
+  await wait('the task', taskRan);
 
   app.child.kill('SIGTERM');
   assert.equal(await new Promise<number | null>(r => app.child.on('exit', r)), 0, app.output().slice(-2000));

@@ -16,7 +16,7 @@ import { configValue } from './secrets.js';
 import { isoDay, realDate } from './tasks.js';
 import { toolText as text } from './types.js';
 
-export interface FlightQuery { from: string; to: string; depart: string; return?: string; adults: number; currency: string }
+interface FlightQuery { from: string; to: string; depart: string; return?: string; adults: number; currency: string }
 type Get = (url: string, headers?: Record<string, string>) => Promise<unknown>;
 
 const getJson: Get = async (url, headers) => {

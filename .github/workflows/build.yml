@@ -37,6 +37,7 @@ jobs:
           "$RUNNER_TEMP/py/bin/pip" install -q --only-binary :all: radicale==3.9.4 aiosmtpd==1.4.6 \
             python-docx==1.2.0 openpyxl==3.1.5 pypdf==7.4.2 reportlab==5.2.0 python-pptx==1.0.2
           for t in RADICALE SMTP DOCS; do echo "${t}_PYTHON_TEST=$RUNNER_TEMP/py/bin/python" >> "$GITHUB_ENV"; done
+          sudo bash setup.sh voice
       - run: npm test
       # dovecot needs root.
       - run: sudo env PATH="$PATH" SMTP_PYTHON_TEST="$SMTP_PYTHON_TEST" npx tsx --test tests/real-mail.test.ts

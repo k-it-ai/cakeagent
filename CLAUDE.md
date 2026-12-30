@@ -11,7 +11,7 @@ Minimal, secure personal AI assistant built on the Claude Agent SDK. Connects to
 - **Telegram**: Raw `fetch()` — no framework, 0 deps
 - **Mail/Calendar/Contacts**: `imapflow` (IMAP IDLE), `nodemailer` (SMTP + MailComposer), `tsdav` (CalDAV, CardDAV)
 - **External CLIs (optional)**: `rclone` (cloud files), `restic` (backup), `podman` + agent-browser (browser), `rsvg-convert` (avatar)
-- **Voice (optional)**: `edge-tts` for TTS (bot's venv, version pinned), local `whisper-cli` for STT — built by the `voice` root job from a pinned whisper.cpp commit into root-owned `/opt/cakeagent-whisper`, model sha256-checked — no API keys
+- **Voice (optional)**: `edge-tts` for TTS (bot's venv, version pinned), local TinyASR for STT (English, German, Russian): the author's WebAssembly build and models from one pinned commit, sha256-checked, downloaded by the `voice` root job into root-owned `/opt/cakeagent-speech` — no API keys, no compiler
 - **Security**: `src/security.ts` (URL/IP validation), `src/scheduler.ts` (schedule advancement)
 
 ## Directory Layout
@@ -23,7 +23,8 @@ src/tools.ts        — In-process MCP server: core tools (schedule/skills/MCP/m
 src/cron.ts         — 5-field cron parser + @nicknames + cronToHuman()
 src/hooks.ts        — Security hooks: 7 PreToolUse matcher groups + PostToolUse/PostToolUseFailure (taint) + SubagentStart + PreCompact
 src/store.ts        — SQLite: every table of every module is created in initDb; CRUD (messages, schedules, KV, audit, skills); monotonic message_seq
-src/voice.ts        — STT (whisper-cli) + TTS (edge-tts); temp files in a private 0700 folder per job
+src/voice.ts        — STT (starts stt.ts) + TTS (edge-tts); temp files in a private 0700 folder per job
+src/stt.ts          — Speech recognition as a process of its own (env: only PATH): ffmpeg → language → TinyASR in WebAssembly
 src/types.ts        — Shared types + validation constants
 src/security.ts     — URL/IP validation, canonicalPath, safeFetch/readLimited, no-follow file reads, writeShared (files the agent may read)
 src/scheduler.ts    — nextRunOf (one place for cron/interval/once), advanceScheduledTask
@@ -78,7 +79,7 @@ npm start            # Production (node dist/)
 npx tsc --noEmit     # Type-check only
 npm test             # Run test suite (tsx)
 ```
-`tests/real-*.test.ts` run against real tools (restic/rclone, Radicale, dovecot + aiosmtpd, whisper.cpp, ffmpeg, pdftotext, the document libraries) and boot the orchestrator against a fake Telegram API; each skips itself when its tool is missing. The browser container test is opt-in (`BROWSER_TEST=1`, built image): it uses the production container name. Point them at a venv/binary with `DOCS_PYTHON_TEST`, `RADICALE_PYTHON_TEST`, `SMTP_PYTHON_TEST`, `WHISPER_CLI_TEST`, `WHISPER_MODEL_TEST`.
+`tests/real-*.test.ts` run against real tools (restic/rclone, Radicale, dovecot + aiosmtpd, TinyASR, ffmpeg, pdftotext, the document libraries) and boot the orchestrator against a fake Telegram API; each skips itself when its tool is missing. The browser container test is opt-in (`BROWSER_TEST=1`, built image): it uses the production container name. Point them at a venv/binary with `DOCS_PYTHON_TEST`, `RADICALE_PYTHON_TEST`, `SMTP_PYTHON_TEST`, `SPEECH_DIR`.
 
 ## Key Conventions
 - ESM only (`"type": "module"`) — use `.js` extensions in imports
@@ -93,7 +94,8 @@ npm test             # Run test suite (tsx)
 - Claude Code loads no settings files (`settingSources: []`): workspace/CLAUDE.md is passed as the system prompt, its built-in tools are listed in `BUILTIN_TOOLS` (agent.ts)
 - Personal agent: only the owner's own chat (TELEGRAM_CHAT_ID) is read; every other chat and button press is ignored. No group chats
 - `workspace/CLAUDE.md` is read-only for the agent — memory goes to `data/memory/<topic>.md`
-- Two lanes: `chat` and `background` (one run each at a time); `/stop` aborts all runs, `/pause` holds background work
+- Two lanes: `chat` and `background` (one run each at a time); `/stop` aborts all runs, `/pause` holds background work. The bot's own small jobs (triage, drafts, memory, mail invoices) take turns through `helperTurn` in index.ts; never await one from inside a run
+- Small servers (below 1.8 GB of memory, or `SMALL_SERVER=1`): tasks and helper jobs start only while nothing else runs; the chat never waits. The installer offers a 2 GB swap file when there is none
 - Settings hot-reloaded from `data/settings.json` per invocation
 - Cron scheduling via `src/cron.ts` — 5-field cron expressions
 - System tasks (morning check-in, evening note, dream) created on first boot via `ensureSystemTasks()` in index.ts; prompts updated on code change

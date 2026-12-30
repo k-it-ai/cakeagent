@@ -255,7 +255,7 @@ async function runOnce(
         allowedTools: deps.allowedTools ?? [...BUILTIN_TOOLS, 'mcp__cakeagent__*'],
         // A constrained run sees only its built-in tools ([] = none) and no worker.
         ...(deps.allowedTools ? { tools: deps.allowedTools.filter(t => !t.startsWith('mcp__')) } : {
-          // ToolSearch: our ~70 tools are looked up when needed, not all sent each time.
+          // ToolSearch: our ~80 tools are looked up when needed, not all sent each time.
           tools: [...BUILTIN_TOOLS, 'ToolSearch'],
           agents: {
             worker: {

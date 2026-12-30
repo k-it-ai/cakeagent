@@ -8,7 +8,7 @@ import { initDb, closeDb, setKv } from '../src/store.js';
 import { initVaultWithKey } from '../src/vault.js';
 import { configValue, setConfig, setSecret } from '../src/secrets.js';
 import { parseJobResult, summarizeLog, isJobName, onJobDone, watchPendingJob } from '../src/jobs.js';
-import { STT_MODELS } from '../src/types.js';
+import { SPEECH_FILES } from '../src/stt.js';
 import { mailPreset, validHost, validDavUrl } from '../src/connectors/setup.js';
 import { parseQuestion, canAutoAnswer, callbackQuery, driveSetupTools, swapSections, versionAtLeast, remoteSection, rcloneError, driveReminder } from '../src/connectors/drivesetup.js';
 import { driveConfigured, driveWritable } from '../src/connectors/drive.js';
@@ -46,7 +46,7 @@ test('jobs: the report is sent, then the bot\'s own follow-up runs', async () =>
   const now = Math.floor(Date.now() / 1000);
   setKv('job:pending', JSON.stringify({ name: 'voice', chatId: '42', requestedAt: now }));
   writeFileSync(join(dir, 'voice.json'), JSON.stringify({ job: 'voice', state: 'done', rc: 0, finished: now + 1 }));
-  writeFileSync(join(dir, 'voice.log'), '✅ Voice: whisper.cpp\n');
+  writeFileSync(join(dir, 'voice.log'), '✅ TinyASR\n');
   const events: string[] = [];
   const done = new Promise<void>(ok => onJobDone('voice', async (good, chatId) => { events.push(`follow-up ${good} ${chatId}`); ok(); }));
   watchPendingJob(async (chatId, text) => { events.push(`sent ${chatId} ${text.split('\n')[0]}`); }, 5, dir);
@@ -54,12 +54,11 @@ test('jobs: the report is sent, then the bot\'s own follow-up runs', async () =>
   assert.deepEqual(events, ['sent 42 ✅ Speech recognition is installed.', 'follow-up true 42']);
 });
 
-test('voice: the models offered are exactly those setup.sh has a checksum for', () => {
+test('voice: setup.sh downloads exactly the files the bot loads, each with a checksum', () => {
   const src = readFileSync(new URL('../setup.sh', import.meta.url), 'utf-8');
-  const body = src.slice(src.indexOf('whisper_model_sha() {'), src.indexOf('*) return 1 ;;', src.indexOf('whisper_model_sha() {')));
-  const pinned = [...body.matchAll(/^\s+([a-z0-9.-]+)\)\s+echo ([0-9a-f]{64}) ;;$/gm)].map(m => m[1]);
-  assert.deepEqual(pinned.sort(), [...STT_MODELS].sort());
-  assert.match(src, /^WHISPER_COMMIT="[0-9a-f]{40}"$/m);
+  const pinned = [...src.matchAll(/^(?:SPEECH_FILES=")?[0-9a-f]{64} (?:web|models)\/([\w.-]+?)(?:\.gz)?"?$/gm)].map(m => m[1]);
+  assert.deepEqual(pinned.sort(), [...SPEECH_FILES].sort());
+  assert.match(src, /^SPEECH_COMMIT="[0-9a-f]{40}"$/m);
 });
 
 test('jobs: log summary drops colors and npm noise', () => {

@@ -285,7 +285,7 @@ export async function overlapping(startMs: number, endMs: number, uid: string): 
 
 // --- Events that arrive by mail (iMIP) ------------------------------------------
 
-export interface MailedEvent {
+interface MailedEvent {
   /** request: an invitation, or a change of one. cancel: called off. publish: just an event, such as a train ticket. */
   method: 'request' | 'cancel' | 'publish';
   uid: string;
