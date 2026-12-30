@@ -17,7 +17,7 @@ import { extname } from 'node:path';
 import { CATEGORIES, DOC_KINDS, fileChecked } from './receipts.js';
 import { realDate } from './tasks.js';
 import type { Receipt } from './receipts.js';
-import { untrustedBlock } from './security.js';
+import { jsonIn, untrustedBlock } from './security.js';
 
 interface Extraction {
   kind: typeof DOC_KINDS[number] | 'none';
@@ -73,10 +73,8 @@ export function extractionPrompt(source: { path: string } | { text: string }): s
 
 /** Parse and clean the model's JSON. Anything invalid is dropped, not trusted. */
 export function parseExtraction(raw: string): Extraction | null {
-  const m = /\{[\s\S]*\}/.exec(raw);
-  if (!m) return null;
   let j: Record<string, unknown>;
-  try { j = JSON.parse(m[0]) as Record<string, unknown>; } catch { return null; }
+  try { j = JSON.parse(jsonIn(raw, '{', '}')) as Record<string, unknown>; } catch { return null; }
   const kind = (DOC_KINDS as readonly string[]).includes(String(j.kind)) ? j.kind as Extraction['kind'] : j.kind === 'none' ? 'none' : null;
   if (!kind) return null;
   const str = (v: unknown, max: number) => typeof v === 'string' && v.trim() ? v.replace(/[\r\n\t]+/g, ' ').trim().slice(0, max) : undefined;

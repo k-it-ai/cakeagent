@@ -54,6 +54,22 @@ test('jobs: the report is sent, then the bot\'s own follow-up runs', async () =>
   assert.deepEqual(events, ['sent 42 ✅ Speech recognition is installed.', 'follow-up true 42']);
 });
 
+test('jobs: one that was running already is followed, not given up at once', async () => {
+  const dir = join(tmp, 'jobs2');
+  mkdirSync(dir);
+  const now = Math.floor(Date.now() / 1000);
+  setKv('job:pending', JSON.stringify({ name: 'update', chatId: '42', requestedAt: 0, since: now }));
+  writeFileSync(join(dir, 'update.json'), JSON.stringify({ job: 'update', state: 'running', started: now - 600 }));
+  const sent: string[] = [];
+  const stop = watchPendingJob(async (_, text) => { sent.push(text); }, 5, dir);
+  await new Promise(r => setTimeout(r, 60));
+  assert.deepEqual(sent, []);
+  writeFileSync(join(dir, 'update.json'), JSON.stringify({ job: 'update', state: 'done', rc: 0, finished: now }));
+  while (!sent.length) await new Promise(r => setTimeout(r, 10));
+  stop();
+  assert.match(sent[0]!, /^✅ Update finished/);
+});
+
 test('voice: setup.sh downloads exactly the files the bot loads, each with a checksum', () => {
   const src = readFileSync(new URL('../setup.sh', import.meta.url), 'utf-8');
   const pinned = [...src.matchAll(/^(?:SPEECH_FILES=")?[0-9a-f]{64} (?:web|models)\/([\w.-]+?)(?:\.gz)?"?$/gm)].map(m => m[1]);

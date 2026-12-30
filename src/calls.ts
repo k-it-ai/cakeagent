@@ -192,6 +192,10 @@ export function initCalls(cb: OnCallEnded): void {
   } catch (err) { log.warn({ context: 'calls', err: (err as Error).message }, 'Could not resume calls'); }
 }
 
+function calleeOf(id: string): { callee: string; goal: string } {
+  return (getDb().prepare('SELECT callee, goal FROM calls WHERE id = ?').get(id) as { callee: string; goal: string } | undefined) ?? { callee: '', goal: '' };
+}
+
 function poll(id: string): void {
   if (polling.has(id)) return;
   polling.add(id);
@@ -201,7 +205,6 @@ function poll(id: string): void {
       const c = await vapi(`/call/${encodeURIComponent(id)}`);
       if (c?.status === 'ended') {
         polling.delete(id);
-        const row = getDb().prepare('SELECT callee, goal FROM calls WHERE id = ?').get(id) as { callee: string; goal: string } | undefined;
         const transcript = String(c.artifact?.transcript ?? c.transcript ?? '').slice(0, 12_000);
         const summary = String(c.analysis?.summary ?? c.summary ?? '').slice(0, 2000);
         const duration = c.startedAt && c.endedAt ? Math.round((Date.parse(c.endedAt) - Date.parse(c.startedAt)) / 1000) : null;
@@ -209,7 +212,7 @@ function poll(id: string): void {
         getDb().prepare('UPDATE calls SET status = ?, ended_reason = ?, summary = ?, cost = ?, ended_at = ? WHERE id = ?')
           .run('ended', String(c.endedReason ?? ''), summary, cost, Date.now(), id);
         logAudit('call_ended', `${id} ${c.endedReason ?? ''} ${duration ?? '?'}s`);
-        onEnded({ id, callee: row?.callee ?? '', goal: row?.goal ?? '', endedReason: String(c.endedReason ?? ''), transcript, summary, cost, durationSec: duration });
+        onEnded({ id, ...calleeOf(id), endedReason: String(c.endedReason ?? ''), transcript, summary, cost, durationSec: duration });
         return;
       }
       if (c?.status) getDb().prepare('UPDATE calls SET status = ? WHERE id = ?').run(String(c.status), id);
@@ -220,6 +223,7 @@ function poll(id: string): void {
     if (Date.now() - started > 45 * 60_000) {
       polling.delete(id);
       getDb().prepare(`UPDATE calls SET status = 'failed', ended_reason = 'status unknown' WHERE id = ?`).run(id);
+      onEnded({ id, ...calleeOf(id), endedReason: 'unknown: Vapi gave no result within 45 minutes', transcript: '', summary: '', cost: null, durationSec: null });
       return;
     }
     setTimeout(tick, 10_000);

@@ -39,21 +39,7 @@ before(async () => {
       state, cards: () => cards,
     };
   };
-  installTool = async (approve) => {
-    initApprovals(approve === null ? null : {
-      send: async (_t, rows) => {
-        const data = rows[0]![approve ? 0 : 1]!.data;
-        setImmediate(() => resolveApproval(data));
-        return 1;
-      },
-      edit: async () => {},
-    });
-    const state = createRunState();
-    const server = createTools(state, dir, join(dir, 'workspace'));
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const t = (server.instance as any)._registeredTools.install_tool;
-    return async (args) => ((await t.handler(args, {})) as { content: Array<{ text: string }> }).content[0]!.text;
-  };
+  installTool = async (approve) => (await toolIn('install_tool', approve)).call;
 });
 
 const args = { name: 'notes', command: 'npx', args: ['-y', '@example/notes-mcp'], env: { NOTES_TOKEN: 'abc' } };

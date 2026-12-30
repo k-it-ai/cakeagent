@@ -7,6 +7,7 @@ import { resolve } from 'node:path';
 import { userInfo } from 'node:os';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import type { McpSdkServerConfigWithInstance } from '@anthropic-ai/claude-agent-sdk';
 import { closeRelays, mcpSudoArgs, mcpUser, parseConf, relayServers } from '../src/mcpproxy.js';
 
 test('mcp user name is validated', () => {
@@ -43,10 +44,11 @@ test('relay: tools of a stdio server reach the agent, the server sees only its o
   const saved = process.env.TELEGRAM_BOT_TOKEN;
   process.env.TELEGRAM_BOT_TOKEN = 'orchestrator-secret';
   try {
+    type Relay = Record<string, McpSdkServerConfigWithInstance>;
     const servers = relayServers({
       echo: { command: 'node', args: [fixture], env: { ECHO_TOKEN: 't0k' } },
       broken: { command: 42 },
-    }, user);
+    }, user) as Relay;
     assert.deepEqual(Object.keys(servers), ['echo']);
     assert.equal(servers.echo.type, 'sdk');
 
@@ -69,14 +71,14 @@ test('relay: tools of a stdio server reach the agent, the server sees only its o
     await c.close();
 
     // A second run gets a fresh relay on the same server process.
-    const again = relayServers({ echo: { command: 'node', args: [fixture], env: { ECHO_TOKEN: 't0k' } } }, user);
+    const again = relayServers({ echo: { command: 'node', args: [fixture], env: { ECHO_TOKEN: 't0k' } } }, user) as Relay;
     const c2 = await connectRun(again.echo.instance);
     const who2 = JSON.parse((await c2.callTool({ name: 'whoami', arguments: {} }) as { content: Array<{ text: string }> }).content[0].text);
     assert.equal(who2.token, 't0k');
     await c2.close();
 
     // A changed entry starts a new process with the new variables.
-    const changed = relayServers({ echo: { command: 'node', args: [fixture], env: { ECHO_TOKEN: 'new' } } }, user);
+    const changed = relayServers({ echo: { command: 'node', args: [fixture], env: { ECHO_TOKEN: 'new' } } }, user) as Relay;
     const c3 = await connectRun(changed.echo.instance);
     const who3 = JSON.parse((await c3.callTool({ name: 'whoami', arguments: {} }) as { content: Array<{ text: string }> }).content[0].text);
     assert.equal(who3.token, 'new');

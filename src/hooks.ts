@@ -5,6 +5,7 @@ import { isSafeOutboundUrl, canonicalPath, isPathInside, readFileNoFollow, split
 import { requestApproval, DEFAULT_APPROVAL_TIMEOUT_MS, MAX_CARD_DETAIL } from './approvals.js';
 import { bashApproval, fetchesFromNetwork, isSimpleReadCommand, mcpApproval, QUOTED, taintSource } from './policy.js';
 import { neverAllow, ruleFor, setRule } from './rules.js';
+import { log } from './logger.js';
 import { homedir } from 'node:os';
 import { agentUser } from './privsep.js';
 import { basename, join, resolve, isAbsolute } from 'node:path';
@@ -43,7 +44,60 @@ function agentHome(): string {
   return agentUser() ? join(PROJECT_ROOT, 'agent-home') : homedir();
 }
 
-/** Split a normalized command into path-like tokens (redirections included). */
+class GlobTooBroad extends Error {}
+const MAX_PATH_LOOKUPS = 20_000;
+
+/**
+ * The path lookups for one command. Each path and wildcard is looked up once,
+ * and there is an end to it: these checks run in the bot's own process, so a
+ * command with hundreds of `cd` or wildcards would hold up everything else.
+ */
+class PathLookup {
+  private left = MAX_PATH_LOOKUPS;
+  private readonly real = new Map<string, string>();
+  private readonly globs = new Map<string, string[]>();
+
+  private spend(n: number): void {
+    this.left -= n;
+    if (this.left < 0) throw new GlobTooBroad();
+  }
+
+  canonical(path: string): string {
+    let real = this.real.get(path);
+    if (real === undefined) {
+      this.spend(1);
+      this.real.set(path, real = canonicalPath(path));
+    }
+    return real;
+  }
+
+  /** The existing paths an absolute glob pattern can name; throws GlobTooBroad. */
+  glob(pattern: string): string[] {
+    const known = this.globs.get(pattern);
+    if (known) return known;
+    let current = ['/'];
+    for (const segment of pattern.split('/').filter(Boolean)) {
+      const next: string[] = [];
+      if (!SEGMENT_GLOB_CHAR.test(segment)) {
+        for (const dir of current) next.push(join(dir, segment));
+      } else {
+        const re = segmentRegExp(segment);
+        for (const dir of current) {
+          this.spend(1);
+          let names: string[];
+          try { names = readdirSync(dir); } catch { continue; }
+          this.spend(names.length);
+          for (const name of names) if (re.test(name)) next.push(join(dir, name));
+        }
+      }
+      current = next;
+    }
+    this.globs.set(pattern, current);
+    return current;
+  }
+}
+
+/** Split a normalized command into path-like tokens (redirections included), each once. */
 function bashTokens(cmd: string): string[] {
   const tokens: string[] = [];
   const re = /(?:^|[\s=<>|;&])([^\s;|&<>]+)/g;
@@ -57,11 +111,11 @@ function bashTokens(cmd: string): string[] {
     if (token) tokens.push(token);
   }
   // A bare `cd` goes home.
-  if (/(?:^|[;&|]\s*)\s*cd\s*(?:$|[;&|])/.test(cmd)) tokens.push('~');
-  return tokens;
+  if (/(?:^|[;&|])\s*cd\s*(?:$|[;&|])/.test(cmd)) tokens.push('~');
+  return [...new Set(tokens)];
 }
 
-function tokenCandidates(token: string, baseDir: string, extraDirs: string[] = []): string[] {
+function tokenCandidates(token: string, baseDir: string, look: PathLookup, extraDirs: string[] = []): string[] {
   if (!token || token.startsWith('/dev/')) return [];
   // Support options with an attached path (`-o/etc/passwd`, `-I/usr`), which
   // otherwise look like flags and bypass the path check.
@@ -80,7 +134,7 @@ function tokenCandidates(token: string, baseDir: string, extraDirs: string[] = [
 
   const candidates: string[] = [];
   const add = (absolute: string) => {
-    candidates.push(absolute, canonicalPath(absolute));
+    candidates.push(absolute, look.canonical(absolute));
   };
 
   if (isAbsolute(token)) add(resolve(token));
@@ -97,25 +151,23 @@ function tokenCandidates(token: string, baseDir: string, extraDirs: string[] = [
   return candidates;
 }
 
-function bashCdTargets(cmd: string, baseDir: string): string[] {
-  const targets: string[] = [];
-  const re = /(?:^|[;&|]\s*)\s*(?:cd|pushd)\s+([^\s;|&]+)/g;
+function bashCdTargets(cmd: string, baseDir: string, look: PathLookup): string[] {
+  const targets = new Set<string>();
+  const re = /(?:^|[;&|])\s*(?:cd|pushd)\s+([^\s;|&]+)/g;
   let match: RegExpExecArray | null;
   while ((match = re.exec(cmd)) !== null) {
     const token = match[1]!;
-    const candidates = tokenCandidates(token, baseDir);
-    if (candidates[0]) targets.push(candidates[0]);
+    const candidates = tokenCandidates(token, baseDir, look);
+    if (candidates[0]) targets.add(candidates[0]);
   }
-  return targets;
+  return [...targets];
 }
 
 // Shell globs and braces: bash expands `/op?/cakeagent/.en{a..z}` to a path
 // the literal checks never see, so the existing paths a pattern can reach are
 // listed (a superset of bash: dotfiles always match) and checked too.
-class GlobTooBroad extends Error {}
 const GLOB_CHAR = /[*?[{]/;
 const SEGMENT_GLOB_CHAR = /[*?[]/;   // braces are expanded before segments are matched
-const MAX_GLOB_ENTRIES = 20_000;
 const MAX_BRACE_WORDS = 256;
 
 function expandBraces(word: string, out: string[]): void {
@@ -181,76 +233,77 @@ function expandQuotedBraces(raw: string): string {
     .replace(/[\uE000-\uE00B]/g, c => (c < '\uE004' ? ' ' : special[c.charCodeAt(0) - 0xE000]!));
 }
 
-function segmentRegExp(segment: string): RegExp {
-  let re = '';
-  for (let i = 0; i < segment.length; i++) {
-    const ch = segment[i]!;
-    if (ch === '*') re += '.*';
-    else if (ch === '?') re += '.';
-    else if (ch === '[') {
-      const close = segment.indexOf(']', i + 2);
-      if (close < 0) { re += '\\['; continue; }
-      let cls = segment.slice(i + 1, close);
-      const negate = cls[0] === '!' || cls[0] === '^';
-      if (negate) cls = cls.slice(1);
-      re += `[${negate ? '^' : ''}${cls.replace(/[\\\]^]/g, '\\$&')}]`;
-      i = close;
-    } else re += escapeRegExp(ch);
+/** Where a [...] at `open` ends, as bash reads it: a `]` right at the start and [:alpha:] belong to it. -1: not closed. */
+function bracketEnd(segment: string, open: number): number {
+  let i = open + 1;
+  if (segment[i] === '!' || segment[i] === '^') i++;
+  if (segment[i] === ']') i++;
+  while (i < segment.length && segment[i] !== ']') {
+    const named = /^\[([:.=])/.exec(segment.slice(i, i + 2))?.[1];
+    const close = named ? segment.indexOf(`${named}]`, i + 2) : -1;
+    i = close < 0 ? i + 1 : close + 2;
   }
-  return new RegExp(`^${re}$`, 's');
+  return i < segment.length ? i : -1;
 }
 
-/** The existing paths an absolute glob pattern can name; throws GlobTooBroad. */
-function expandGlob(pattern: string, budget: { left: number }): string[] {
-  let current = ['/'];
-  for (const segment of pattern.split('/').filter(Boolean)) {
-    const next: string[] = [];
-    if (!SEGMENT_GLOB_CHAR.test(segment)) {
-      for (const dir of current) next.push(join(dir, segment));
-    } else {
-      const re = segmentRegExp(segment);
-      for (const dir of current) {
-        let names: string[];
-        try { names = readdirSync(dir); } catch { continue; }
-        budget.left -= names.length;
-        if (budget.left < 0) throw new GlobTooBroad();
-        for (const name of names) if (re.test(name)) next.push(join(dir, name));
+function segmentRegExp(segment: string): RegExp {
+  if (segment.length > 1000) throw new GlobTooBroad();   // a file name has 255 characters at most
+  // The text between the stars, as patterns.
+  const pieces = [''];
+  for (let i = 0; i < segment.length; i++) {
+    const ch = segment[i]!;
+    let one = escapeRegExp(ch);
+    if (ch === '*') { pieces.push(''); continue; }
+    if (ch === '?') one = '.';
+    else if (ch === '[') {
+      const close = bracketEnd(segment, i);
+      if (close > 0) {
+        // Only plain sets are taken at their word; anything else ([:alpha:],
+        // [z-a]) counts as any character, which finds too much, never too little.
+        const set = /^([!^]?)((?:[\w.]-[\w.]|[\w.])+)$/.exec(segment.slice(i + 1, close));
+        one = set ? `[${set[1] ? '^' : ''}${set[2]}]` : '.';
+        try { new RegExp(one); } catch { one = '.'; }
+        i = close;
       }
     }
-    current = next;
+    pieces[pieces.length - 1] += one;
   }
-  return current;
+  // Each star stops at the first place its text fits and stays there (a
+  // lookahead is not tried again): a row of stars is as quick as one.
+  const [first, ...rest] = pieces;
+  const last = rest.pop();
+  const middle = rest.filter(Boolean).map((piece, n) => `(?=(?<s${n}>.*?${piece}))\\k<s${n}>`).join('');
+  return new RegExp(`^${first}${middle}${last === undefined ? '' : `.*${last}`}$`, 's');
 }
 
 /** Path candidates of a token, its glob and brace expansions included. */
-function pathCandidates(token: string, baseDir: string, extraDirs: string[] = []): string[] {
-  const literal = tokenCandidates(token, baseDir, extraDirs);
+function pathCandidates(token: string, baseDir: string, look: PathLookup, extraDirs: string[] = []): string[] {
+  const literal = tokenCandidates(token, baseDir, look, extraDirs);
   if (!GLOB_CHAR.test(token)) return literal;
   const candidates = [...literal];
-  const budget = { left: MAX_GLOB_ENTRIES };
   // tokenCandidates lists [absolute, canonical] pairs: expand each absolute form.
   for (let i = 0; i < literal.length; i += 2) {
     const words: string[] = [];
     expandBraces(literal[i]!, words);
     for (const word of words) {
-      for (const match of expandGlob(word, budget)) candidates.push(match, canonicalPath(match));
+      for (const match of look.glob(word)) candidates.push(match, look.canonical(match));
     }
   }
   return candidates;
 }
 
 /** Find a path under this installation's protected source tree in a Bash command. */
-function findBashSelfWrite(cmd: string, baseDir = join(PROJECT_ROOT, 'workspace')): RegExp | null {
+function findBashSelfWrite(cmd: string, baseDir: string, look: PathLookup): RegExp | null {
   const normalized = normalizeCommand(cmd);
-  const cdTargets = bashCdTargets(normalized, baseDir);
+  const cdTargets = bashCdTargets(normalized, baseDir, look);
   for (const token of bashTokens(normalized)) {
     // A shell glob can expand into protected children even though the literal
     // path (`/opt/cakeagent/*`) is not itself in the deny list; one that matches
     // nothing yet (a new file) is caught by its literal prefix.
     const globAt = token.search(GLOB_CHAR);
-    const candidates = globAt < 0 ? tokenCandidates(token, baseDir, cdTargets) : [
-      ...tokenCandidates(token.slice(0, globAt), baseDir, cdTargets),
-      ...pathCandidates(token, baseDir, cdTargets),
+    const candidates = globAt < 0 ? tokenCandidates(token, baseDir, look, cdTargets) : [
+      ...tokenCandidates(token.slice(0, globAt), baseDir, look, cdTargets),
+      ...pathCandidates(token, baseDir, look, cdTargets),
     ];
     const hit = SELF_PROTECTED_PATHS.find(p => candidates.some(c => p.test(c)));
     if (hit) return hit;
@@ -276,15 +329,15 @@ function searchRootAllowed(searchPath: string, baseDir: string, dataDir: string)
 // sensitive paths; commands that can write are checked against protected paths
 // too. This catches relative traversal, `~` expansion, symlinked parents, and
 // simple `cd` chains.
-function findBashPathAccess(cmd: string, baseDir: string, dataDir: string): RegExp | null {
+function findBashPathAccess(cmd: string, baseDir: string, dataDir: string, look: PathLookup): RegExp | null {
   const writes = commandWrites(cmd);
   const patterns = writes ? protectedPaths(dataDir) : sensitivePaths(dataDir);
   // Recursive readers must not start at the installation root (it holds .env
   // and data/) or at any folder above it or above the data folder.
   const tops = writes ? [] : [PROJECT_ROOT, canonicalPath(resolve(dataDir))];
-  const cdTargets = bashCdTargets(cmd, baseDir);
+  const cdTargets = bashCdTargets(cmd, baseDir, look);
   for (const token of bashTokens(cmd)) {
-    const candidates = pathCandidates(token, baseDir, cdTargets);
+    const candidates = pathCandidates(token, baseDir, look, cdTargets);
     const hit = patterns.find(p => candidates.some(c => p.test(c)));
     if (hit) return hit;
     if (tops.some(top => candidates.some(c => isPathInside(c, top)))) return /above-the-install/;
@@ -303,14 +356,15 @@ export function findBashDeny(
 ): RegExp | null {
   if (cmd.length > MAX_BASH_COMMAND) return /too-long/;
   const normalized = normalizeCommand(cmd);
+  const look = new PathLookup();
   try {
     // As written, and as bash reads it once braces are expanded: a list such
     // as {sudo,-n,…} or {/some/path,} is several words. Quotes count in one
     // form and not in the other, for "$(cat {a,b})".
     for (const c of new Set([normalized, expandAllBraces(normalized), expandQuotedBraces(cmd)])) {
       const hit = [SUDO, ...BASH_DENY].find(p => p.test(c)) ??
-        findBashSelfWrite(c, baseDir) ??
-        findBashPathAccess(c, baseDir, dataDir);
+        findBashSelfWrite(c, baseDir, look) ??
+        findBashPathAccess(c, baseDir, dataDir, look);
       if (hit) return hit;
     }
     return null;
@@ -460,7 +514,8 @@ const BASH_DENY = [
   /\bIFS\s*=/,
   /<\(/,
   />\(/,
-  /\{[^}]*[;&|][^}]*\}/,
+  // A `{` with ; & or | before the next `}`. Starts at the previous `}`: one scan per stretch.
+  /(?:^|\})[^{}]*\{[^};&|]*[;&|][^}]*\}/,
   /\/proc\/(self|\d+)\/environ/,
   // Another process's environment (Claude Code's own holds the model key):
   // any mention, a pid from a variable or glob, or `ps e`.
@@ -608,8 +663,9 @@ const isTaintedFile = (path: string, known = taintedFiles()): boolean => known.s
 /** The paths a command names, as far as they can be read off it. */
 function namedPaths(command: string, baseDir: string): string[] {
   const cmd = expandAllBraces(normalizeCommand(command));
-  const cdTargets = bashCdTargets(cmd, baseDir);
-  return [...new Set(bashTokens(cmd).flatMap(t => pathCandidates(t, baseDir, cdTargets)))];
+  const look = new PathLookup();
+  const cdTargets = bashCdTargets(cmd, baseDir, look);
+  return [...new Set(bashTokens(cmd).flatMap(t => pathCandidates(t, baseDir, look, cdTargets)))];
 }
 
 /** The files a command names that were written after reading outside content. */
@@ -693,9 +749,10 @@ export function readsOutsideFile(
   }
   if (toolName === 'Bash') {
     const cmd = normalizeCommand(input.command ?? '');
-    const cdTargets = bashCdTargets(cmd, baseDir);
+    const look = new PathLookup();
     try {
-      return bashTokens(cmd).some(t => pathCandidates(t, baseDir, cdTargets).some(outside));
+      const cdTargets = bashCdTargets(cmd, baseDir, look);
+      return bashTokens(cmd).some(t => pathCandidates(t, baseDir, look, cdTargets).some(outside));
     } catch {
       return true;  // a glob too broad to list: assume it reached them
     }
@@ -736,7 +793,12 @@ export function createHooks(state: RunState, workspaceDir = './workspace', dataD
         if (state.tainted || replaced) noteWrittenFiles([path], !!state.tainted);
         return {};
       }
-      if (!state.tainted) findSource(toolName, ti, input);   // first source wins
+      if (!state.tainted) {   // first source wins
+        try { findSource(toolName, ti, input); } catch (err) {
+          state.tainted = 'something I could not check';
+          logAudit('run_tainted', `${toolName} (check failed: ${(err as Error).message.slice(0, 200)})`);
+        }
+      }
       if (toolName === 'Bash' && bashRunning > 0) {
         // Also after the command that brought the outside content in (curl -o).
         // The slack covers file systems with coarse timestamps.
@@ -749,164 +811,174 @@ export function createHooks(state: RunState, workspaceDir = './workspace', dataD
     }],
   }];
 
-  return {
-    PreToolUse: [
-      {
-        // Constrained background runs (memory extraction) get a hard tool
-        // allowlist. This is independent of the SDK's own permission handling.
-        matcher: '.*',
-        hooks: [async (input: HookInput) => {
-          const toolName = 'tool_name' in input ? String(input.tool_name) : '';
-          if (state.allowedTools) {
-            if (!state.allowedTools.includes(toolName)) {
-              logAudit('tool_denied', `${toolName || 'unknown'} (not allowed in this run)`);
-              return deny('Tool not permitted in this maintenance run');
-            }
-            return allow();
+  // Claude Code goes ahead with the tool when a hook fails, so a check that
+  // breaks has to answer itself: no before a tool, "outside content" after one.
+  const closed = (check: (input: HookInput) => Promise<object>) => async (input: HookInput) => {
+    try { return await check(input); } catch (err) {
+      log.error({ context: 'hooks', err: (err as Error).message }, 'Check failed; tool refused');
+      return deny('This could not be checked, so it is not allowed. Try it another way.');
+    }
+  };
+  const preToolUse = [
+    {
+      // Constrained background runs (memory extraction) get a hard tool
+      // allowlist. This is independent of the SDK's own permission handling.
+      matcher: '.*',
+      hooks: [async (input: HookInput) => {
+        const toolName = 'tool_name' in input ? String(input.tool_name) : '';
+        if (state.allowedTools) {
+          if (!state.allowedTools.includes(toolName)) {
+            logAudit('tool_denied', `${toolName || 'unknown'} (not allowed in this run)`);
+            return deny('Tool not permitted in this maintenance run');
           }
-          // Do not emit an explicit allow for normal runs: that would bypass
-          // the SDK permission layer. The specific hooks below still deny
-          // unsafe operations and otherwise leave the decision untouched.
-          return {};
-        }],
-      },
-      {
-        matcher: '^Bash$',
-        // Room for the owner to answer an approval card.
-        timeout: APPROVAL_HOOK_TIMEOUT_S,
-        hooks: [async (input: HookInput) => {
-          const ti = 'tool_input' in input ? input.tool_input as { command?: string } : null;
-          const command: string = ti?.command ?? '';
-          if (command.length > MAX_BASH_COMMAND) {
-            logAudit('bash_denied', `too long (${command.length}): ${command.slice(0, 200)}`);
-            return deny('Command too long: write the script to a file with Write, then run that file');
-          }
-          const denied = findBashDeny(command, baseDir, dataDir);
-          if (denied) {
-            logAudit('bash_denied', command.slice(0, 500));
-            return deny(denied === SUDO ? 'No sudo in Bash: use the admin_command tool (the owner confirms on a card)'
-              : denied.source === 'glob-too-broad'
-                ? 'A wildcard in this command matches too many files: name the folder or files more narrowly'
-                : 'Command matches a blocked pattern');
-          }
-          // A script written after reading outside content is outside content.
-          const scripts = isSimpleReadCommand(command) ? [] : taintedFilesIn(command, baseDir);
-          if (scripts.length && !state.tainted) {
-            state.tainted = 'a file I wrote after reading outside content';
-            logAudit('run_tainted', `Bash (${scripts.join(', ').slice(0, 200)})`);
-          }
-          const ask = bashApproval(command, state);
-          if (ask && command.length > MAX_CARD_DETAIL) {
-            return deny('Too long to show on an approval card: write it to a script file with Write, then run that file');
-          }
-          if (ask) {
-            const room = MAX_CARD_DETAIL - command.length - 300;
-            const files = shownFiles(scripts, room);
-            const decision = await requestApproval({ ...ask, detail: command + files }, state);
-            if (decision !== 'approved') {
-              return deny(decision === 'timeout'
-                ? 'The owner did not answer the approval request in time. Do not retry; tell them what you wanted to do.'
-                : 'The owner rejected this command. Do not retry it or work around it.');
-            }
-            if (shownFiles(scripts, room) !== files) return deny('The script changed while the owner was deciding. Ask again.');
-          }
-          if (bashRunning++ === 0) bashSince = Date.now();
-          logAudit('bash_allowed', command.slice(0, 200));
           return allow();
-        }],
-      },
-      {
-        // External integrations: reads are free, changes need approval.
-        matcher: '^mcp__',
-        timeout: APPROVAL_HOOK_TIMEOUT_S,
-        hooks: [async (input: HookInput) => {
-          const toolName = 'tool_name' in input ? String(input.tool_name) : '';
-          // The owner's rules (rules.ts): block wins, then ask, then allow.
-          const { server, tool: tname } = splitMcpName(toolName);
-          const rule = ruleFor(server, tname);
-          if (rule === 'block') {
-            logAudit('rule_blocked', toolName);
-            return deny('The owner blocked this tool. Do not retry it or work around it; tell them if it matters.');
-          }
-          if (rule === 'allow') {
-            logAudit('rule_allowed', toolName);
-            return allow();
-          }
-          const ask = mcpApproval(toolName, 'tool_input' in input ? input.tool_input : undefined, rule === 'ask');
-          if (!ask) return {};
-          const target = `${server}:${tname}`;
-          const decision = await requestApproval(ask, state, DEFAULT_APPROVAL_TIMEOUT_MS, {
-            always: neverAllow(tname) ? undefined : () => setRule(target, 'allow'),
-            never: () => setRule(target, 'block'),
-          });
+        }
+        // Do not emit an explicit allow for normal runs: that would bypass
+        // the SDK permission layer. The specific hooks below still deny
+        // unsafe operations and otherwise leave the decision untouched.
+        return {};
+      }],
+    },
+    {
+      matcher: '^Bash$',
+      // Room for the owner to answer an approval card.
+      timeout: APPROVAL_HOOK_TIMEOUT_S,
+      hooks: [async (input: HookInput) => {
+        const ti = 'tool_input' in input ? input.tool_input as { command?: string } : null;
+        const command: string = ti?.command ?? '';
+        if (command.length > MAX_BASH_COMMAND) {
+          logAudit('bash_denied', `too long (${command.length}): ${command.slice(0, 200)}`);
+          return deny('Command too long: write the script to a file with Write, then run that file');
+        }
+        const denied = findBashDeny(command, baseDir, dataDir);
+        if (denied) {
+          logAudit('bash_denied', command.slice(0, 500));
+          return deny(denied === SUDO ? 'No sudo in Bash: use the admin_command tool (the owner confirms on a card)'
+            : denied.source === 'glob-too-broad'
+              ? 'This command names too many files or folders to check (wildcards, many cd): split it up or name them more narrowly'
+              : 'Command matches a blocked pattern');
+        }
+        // A script written after reading outside content is outside content.
+        const scripts = isSimpleReadCommand(command) ? [] : taintedFilesIn(command, baseDir);
+        if (scripts.length && !state.tainted) {
+          state.tainted = 'a file I wrote after reading outside content';
+          logAudit('run_tainted', `Bash (${scripts.join(', ').slice(0, 200)})`);
+        }
+        const ask = bashApproval(command, state);
+        if (ask && command.length > MAX_CARD_DETAIL) {
+          return deny('Too long to show on an approval card: write it to a script file with Write, then run that file');
+        }
+        if (ask) {
+          const room = MAX_CARD_DETAIL - command.length - 300;
+          const files = shownFiles(scripts, room);
+          const decision = await requestApproval({ ...ask, detail: command + files }, state);
           if (decision !== 'approved') {
             return deny(decision === 'timeout'
-              ? 'The owner did not answer the approval request in time.'
-              : 'The owner rejected this action. Do not retry it.');
+              ? 'The owner did not answer the approval request in time. Do not retry; tell them what you wanted to do.'
+              : 'The owner rejected this command. Do not retry it or work around it.');
           }
+          if (shownFiles(scripts, room) !== files) return deny('The script changed while the owner was deciding. Ask again.');
+        }
+        if (bashRunning++ === 0) bashSince = Date.now();
+        logAudit('bash_allowed', command.slice(0, 200));
+        return allow();
+      }],
+    },
+    {
+      // External integrations: reads are free, changes need approval.
+      matcher: '^mcp__',
+      timeout: APPROVAL_HOOK_TIMEOUT_S,
+      hooks: [async (input: HookInput) => {
+        const toolName = 'tool_name' in input ? String(input.tool_name) : '';
+        // The owner's rules (rules.ts): block wins, then ask, then allow.
+        const { server, tool: tname } = splitMcpName(toolName);
+        const rule = ruleFor(server, tname);
+        if (rule === 'block') {
+          logAudit('rule_blocked', toolName);
+          return deny('The owner blocked this tool. Do not retry it or work around it; tell them if it matters.');
+        }
+        if (rule === 'allow') {
+          logAudit('rule_allowed', toolName);
           return allow();
-        }],
-      },
-      {
-        matcher: '^Read$',
-        hooks: [async (input: HookInput) => {
-          const filePath: string = ('tool_input' in input ? (input.tool_input as { file_path?: string })?.file_path : '') ?? '';
-          if (resolvedPathBlocked(filePath, sensitive, baseDir)) {
-            logAudit('read_denied', filePath);
-            return deny('Sensitive file — access blocked');
-          }
-          if (state.readOnlyPath && canonicalPath(resolve(baseDir, filePath)) !== canonicalPath(state.readOnlyPath)) {
-            logAudit('read_denied', `${filePath} (not the document of this scan)`);
-            return deny('Only the document itself can be read in this run');
-          }
-          return allow();
-        }],
-      },
-      {
-        matcher: '^(Grep|Glob)$',
-        hooks: [async (input: HookInput) => {
-          const ti = 'tool_input' in input ? input.tool_input as { path?: string; pattern?: string; glob?: string } : null;
-          const searchPath = ti?.path ?? '';
-          // Grep's pattern is text to look for (`total$`), not a file name.
-          const grep = 'tool_name' in input && input.tool_name === 'Grep';
-          const glob = (grep ? ti?.glob : ti?.pattern) ?? '';
-          if (resolvedPathBlocked(searchPath, sensitive, baseDir) ||
-              !searchRootAllowed(searchPath, baseDir, dataDir) ||
-              isSensitiveGlob(glob) || isUnsafeGlob(glob)) {
-            logAudit(grep ? 'grep_denied' : 'glob_denied', `${searchPath} ${glob}`.trim());
-            return deny('Search root is restricted to the workspace and the download/tmp folders');
-          }
-          return allow();
-        }],
-      },
-      {
-        matcher: '^WebFetch$',
-        hooks: [async (input: HookInput) => {
-          const ti = 'tool_input' in input ? input.tool_input as { url?: string } : null;
-          const url = ti?.url ?? '';
-          const safe = isSafeOutboundUrl(url);
-          if (!safe.ok) {
-            logAudit('webfetch_denied', `${url.slice(0, 300)} (${safe.reason})`);
-            return deny(`URL denied: ${safe.reason}`);
-          }
-          return allow();
-        }],
-      },
-      {
-        matcher: '^(Write|Edit|MultiEdit|NotebookEdit)$',
-        hooks: [async (input: HookInput) => {
-          const ti = 'tool_input' in input
-            ? input.tool_input as { file_path?: string; notebook_path?: string }
-            : null;
-          const filePath: string = ti?.file_path ?? ti?.notebook_path ?? '';
-          if (resolvedPathBlocked(filePath, protectedFiles, baseDir)) {
-            logAudit('file_denied', filePath);
-            return deny('Protected file — access blocked');
-          }
-          return allow();
-        }],
-      },
-    ],
+        }
+        const ask = mcpApproval(toolName, 'tool_input' in input ? input.tool_input : undefined, rule === 'ask');
+        if (!ask) return {};
+        const target = `${server}:${tname}`;
+        const decision = await requestApproval(ask, state, DEFAULT_APPROVAL_TIMEOUT_MS, {
+          always: neverAllow(tname) ? undefined : () => setRule(target, 'allow'),
+          never: () => setRule(target, 'block'),
+        });
+        if (decision !== 'approved') {
+          return deny(decision === 'timeout'
+            ? 'The owner did not answer the approval request in time.'
+            : 'The owner rejected this action. Do not retry it.');
+        }
+        return allow();
+      }],
+    },
+    {
+      matcher: '^Read$',
+      hooks: [async (input: HookInput) => {
+        const filePath: string = ('tool_input' in input ? (input.tool_input as { file_path?: string })?.file_path : '') ?? '';
+        if (resolvedPathBlocked(filePath, sensitive, baseDir)) {
+          logAudit('read_denied', filePath);
+          return deny('Sensitive file — access blocked');
+        }
+        if (state.readOnlyPath && canonicalPath(resolve(baseDir, filePath)) !== canonicalPath(state.readOnlyPath)) {
+          logAudit('read_denied', `${filePath} (not the document of this scan)`);
+          return deny('Only the document itself can be read in this run');
+        }
+        return allow();
+      }],
+    },
+    {
+      matcher: '^(Grep|Glob)$',
+      hooks: [async (input: HookInput) => {
+        const ti = 'tool_input' in input ? input.tool_input as { path?: string; pattern?: string; glob?: string } : null;
+        const searchPath = ti?.path ?? '';
+        // Grep's pattern is text to look for (`total$`), not a file name.
+        const grep = 'tool_name' in input && input.tool_name === 'Grep';
+        const glob = (grep ? ti?.glob : ti?.pattern) ?? '';
+        if (resolvedPathBlocked(searchPath, sensitive, baseDir) ||
+            !searchRootAllowed(searchPath, baseDir, dataDir) ||
+            isSensitiveGlob(glob) || isUnsafeGlob(glob)) {
+          logAudit(grep ? 'grep_denied' : 'glob_denied', `${searchPath} ${glob}`.trim());
+          return deny('Search root is restricted to the workspace and the download/tmp folders');
+        }
+        return allow();
+      }],
+    },
+    {
+      matcher: '^WebFetch$',
+      hooks: [async (input: HookInput) => {
+        const ti = 'tool_input' in input ? input.tool_input as { url?: string } : null;
+        const url = ti?.url ?? '';
+        const safe = isSafeOutboundUrl(url);
+        if (!safe.ok) {
+          logAudit('webfetch_denied', `${url.slice(0, 300)} (${safe.reason})`);
+          return deny(`URL denied: ${safe.reason}`);
+        }
+        return allow();
+      }],
+    },
+    {
+      matcher: '^(Write|Edit|MultiEdit|NotebookEdit)$',
+      hooks: [async (input: HookInput) => {
+        const ti = 'tool_input' in input
+          ? input.tool_input as { file_path?: string; notebook_path?: string }
+          : null;
+        const filePath: string = ti?.file_path ?? ti?.notebook_path ?? '';
+        if (resolvedPathBlocked(filePath, protectedFiles, baseDir)) {
+          logAudit('file_denied', filePath);
+          return deny('Protected file — access blocked');
+        }
+        return allow();
+      }],
+    },
+  ];
+
+  return {
+    PreToolUse: preToolUse.map(m => ({ ...m, hooks: m.hooks.map(closed) })),
     PostToolUse: noteTaint,
     // A failed call (an MCP error, a command with exit code 1) shows the model its text too.
     PostToolUseFailure: noteTaint,

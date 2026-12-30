@@ -168,6 +168,8 @@ ensure_packages() {
   local missing=()
   command -v rsvg-convert &>/dev/null || missing+=(librsvg2-bin)
   command -v pdftotext &>/dev/null || missing+=(poppler-utils)
+  # Not on every minimal image; the bot and this script need them.
+  local p; for p in sudo curl git; do command -v "$p" &>/dev/null || missing+=("$p"); done
   if [ ${#missing[@]} -gt 0 ]; then
     apt_install "${missing[@]}" || echo "   ⚠️  Could not install: ${missing[*]}"
   fi
@@ -406,11 +408,12 @@ if [ "${1:-}" = "remove-config" ]; then
   if ! validate_config_path "$TARGET"; then
     exit 1
   fi
-  if [ ! -e "$TARGET" ]; then
+  # A link counts too, also one whose file is gone (nginx: sites-enabled).
+  if [ ! -e "$TARGET" ] && [ ! -L "$TARGET" ]; then
     echo "Not found: $TARGET" >&2
     exit 1
   fi
-  if [ ! -f "$TARGET" ]; then
+  if [ ! -f "$TARGET" ] && [ ! -L "$TARGET" ]; then
     deny "only regular files may be removed: $TARGET"
   fi
   validate_resolved_target "$TARGET"
@@ -538,7 +541,10 @@ if [ "${1:-}" = "run-job" ]; then
   JOB="${2:-}"
   if [ $# -ne 2 ] || ! valid_job "$JOB"; then deny "unknown job"; fi
   # Runs inside the bot's sandbox (read-only /run): only start the unit.
-  if systemctl is-active --quiet "cakeagent-job@$JOB.service"; then echo "already running"; exit 0; fi
+  # A oneshot unit is "activating" for as long as it runs, never "active".
+  case "$(systemctl show -p ActiveState --value "cakeagent-job@$JOB.service" 2>/dev/null)" in
+    activating|active|reloading) echo "already running"; exit 0 ;;
+  esac
   systemctl start --no-block "cakeagent-job@$JOB.service"
   echo "started"
   exit 0
@@ -570,7 +576,7 @@ fi
 # official release is installed, checked against rclone's SHA256SUMS.
 if [ "${1:-}" = "cloudtools" ]; then
   echo "🍰 Installing cloud tools..."
-  apt_install restic curl
+  apt_install restic curl || { echo "❌ Could not install restic" >&2; exit 1; }
   # `|| true`: with pipefail a missing rclone (127) would end the job here.
   CUR=$(rclone version 2>/dev/null | sed -n 's/^rclone v\([0-9]*\.[0-9]*\).*/\1/p' | head -1 || true)
   if [ -z "$CUR" ] || [ "$(printf '%s\n1.69\n' "$CUR" | sort -V | head -1)" != "1.69" ]; then
@@ -609,7 +615,7 @@ fi
 # --- Browser (human/root only: installs Podman and builds the container) ---
 if [ "${1:-}" = "browser" ]; then
   echo "🍰 Setting up the isolated browser..."
-  apt_install podman uidmap slirp4netns
+  apt_install podman uidmap slirp4netns || { echo "❌ Could not install Podman" >&2; exit 1; }
   if ! grep -q "^${SERVICE_USER}:" /etc/subuid 2>/dev/null; then
     usermod --add-subuids 200000-265535 --add-subgids 200000-265535 "$SERVICE_USER"
   fi
@@ -617,7 +623,7 @@ if [ "${1:-}" = "browser" ]; then
   RUNTIME_DIR="/run/$SERVICE_NAME"
   install -d -m 0700 -o "$SERVICE_USER" -g "$SERVICE_USER" "$RUNTIME_DIR"
   sudo -u "$SERVICE_USER" env XDG_RUNTIME_DIR="$RUNTIME_DIR" HOME="$INSTALL_DIR" \
-    podman build -t cakeagent-browser -f "$INSTALL_DIR/container/browser.Containerfile" "$INSTALL_DIR/container"
+    sh -c 'podman build -t cakeagent-browser -f "$1/browser.Containerfile" "$1" && { podman image prune -f >/dev/null || true; }' sh "$INSTALL_DIR/container"
   # The service looks for the image at start.
   systemctl restart "$SERVICE_NAME" 2>/dev/null || true
   echo "✅ Browser ready."
@@ -678,7 +684,8 @@ ensure_mcp_user() {
   fi
   # Its tokens live in .mcp.json: closed to the agent user (same group).
   local cfg="$INSTALL_DIR/.mcp.json" env_file="$INSTALL_DIR/.env"
-  if [ -f "$cfg" ] && [ ! -L "$cfg" ]; then chmod 600 "$cfg"; fi
+  # As the owner: the file sits in a folder the service user can write.
+  if [ -f "$cfg" ] && [ ! -L "$cfg" ]; then as_svc chmod 600 "$cfg" || true; fi
   if [ -f "$env_file" ] && [ ! -L "$env_file" ] && ! grep -q '^CAKEAGENT_MCP_USER=' "$env_file"; then
     set_env_var CAKEAGENT_MCP_USER "$MCP_USER" || return 1
   fi
@@ -879,17 +886,13 @@ if [ "${1:-}" = "update" ]; then
       exit 1
     fi
     install_helper "$VERIFIED/setup.sh"
-    ensure_packages
+    "$BASH_BIN" "$HELPER" refresh || { rm -rf "$VERIFIED"; exit 1; }
     # Kept for a rollback: the old code may not run under the new unit.
     if [ "$CHANGED" = 1 ] && [ -f "$UNIT_FILE" ]; then
       PREV_UNIT=$(mktemp); cp -p "$UNIT_FILE" "$PREV_UNIT"
     fi
     render_unit "$VERIFIED/cakeagent.service" "$NODE_BIN" "$NODE_DIR" > "$UNIT_FILE"
     rm -rf "$VERIFIED"
-    if id "$AGENT_USER" &>/dev/null; then close_code; fi
-    ensure_mcp_user || echo "   ⚠️ Could not set up the MCP user — external MCP servers keep running as $AGENT_USER." >&2
-    write_sudoers || exit 1
-    ensure_vault
     systemctl daemon-reload
   fi
   if [ "$CHANGED" = 1 ]; then
@@ -935,6 +938,19 @@ if [ "${1:-}" = "update" ]; then
   else
     echo "✅ No changes."
   fi
+  exit 0
+fi
+
+# --- Refresh: what the release needs besides its code -------------------------
+# `update` calls this in the helper it has just installed, so that new packages,
+# sudo rules and users come with the release that needs them, not one update
+# later (`update` itself is still the old script).
+if [ "${1:-}" = "refresh" ]; then
+  ensure_packages
+  if id "$AGENT_USER" &>/dev/null; then close_code; fi
+  ensure_mcp_user || echo "   ⚠️ Could not set up the MCP user — external MCP servers keep running as $AGENT_USER." >&2
+  write_sudoers || exit 1
+  ensure_vault
   exit 0
 fi
 
@@ -1172,7 +1188,7 @@ if [ "${1:-}" = "iptables" ] || [ "${1:-}" = "ip6tables" ]; then
     arg="${ARGS[$i]}"
     case "$arg" in
       # Joined short options count too: -vF is a flush.
-      -[FXZ]*|-[!-]*[FXZ]*|--flush|--delete-chain|--zero)
+      -[FXZ]*|-[!-]*[FXZ]*|--fl*|--delete-c*|--ze*)
         deny "$CMD $arg (flush/delete/zero not allowed)"
         ;;
       # Also abbreviated (--modp=X) and joined (-M/x, -nM/x).
@@ -1184,8 +1200,10 @@ if [ "${1:-}" = "iptables" ] || [ "${1:-}" = "ip6tables" ]; then
           deny "$CMD -P ... ACCEPT (default accept policy not allowed)"
         fi
         ;;
-      --dport|--sport|--dports|--sports|--destination-port|--source-port|--destination-ports|--source-ports)
-        if covers_ssh "${ARGS[$((i + 1))]:-}"; then
+      # The parser also takes --dport=22 and abbreviations (--dpor 22).
+      --dp*|--sp*|--por*|--destination-p*|--source-p*)
+        if [[ "$arg" == *=* ]]; then val="${arg#*=}"; else val="${ARGS[$((i + 1))]:-}"; fi
+        if covers_ssh "$val"; then
           deny "$CMD rule touching port 22"
         fi
         ;;
@@ -1560,10 +1578,8 @@ ENV_FILE="$INSTALL_DIR/.env"
   for line in "${AUTH_LINES[@]}" "${EXTRA_LINES[@]}"; do
     printf '%s="%s"\n' "${line%%=*}" "${line#*=}"
   done
-} | sudo tee "$ENV_FILE" > /dev/null
-
-sudo chown root:root "$ENV_FILE"
-sudo chmod 600 "$ENV_FILE"
+  # Private from the first byte, and never through a link left in this folder.
+} | ( umask 077; rm -f "$ENV_FILE"; set -C; cat > "$ENV_FILE" )
 echo ""
 echo "   ✅ Configuration saved"
 

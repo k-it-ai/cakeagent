@@ -67,6 +67,21 @@ export function restic(dataDir: string, cwd: string, args: string[], timeoutMs =
   });
 }
 
+/** restic found no repository in the folder (as opposed to: could not look, or could not open it). */
+export function noRepository(err: unknown): boolean {
+  return /does not exist|Is there a repository/i.test((err as Error).message);
+}
+
+/**
+ * A run that was killed (restart, power cut) leaves its lock behind, and one
+ * left by the weekly prune or the test read would refuse every later backup.
+ * `unlock` removes only locks whose process is gone or that are over 30 minutes old.
+ */
+async function dropStaleLocks(rootDir: string, dataDir: string): Promise<void> {
+  await restic(dataDir, rootDir, ['unlock'], 120_000)
+    .catch(err => log.warn({ context: 'backup', err: (err as Error).message }, 'Could not remove old backup locks'));
+}
+
 function vaultKeyPath(dataDir: string): string | null {
   const dir = process.env.CREDENTIALS_DIRECTORY;
   if (dir && existsSync(join(dir, 'cakeagent-vault'))) return join(dir, 'cakeagent-vault');
@@ -99,7 +114,11 @@ export async function runBackup(rootDir: string, dataDir: string): Promise<Backu
 
     try {
       await restic(dataDir, rootDir, ['cat', 'config'], 120_000);
-    } catch {
+      await dropStaleLocks(rootDir, dataDir);
+    } catch (err) {
+      // Only a missing repository is created; anything else (no network, wrong
+      // password) is the message the owner needs.
+      if (!noRepository(err)) throw err;
       await restic(dataDir, rootDir, ['init'], 300_000);
       log.info({ context: 'backup' }, 'Initialized backup repository');
     }
@@ -137,18 +156,19 @@ export async function runBackup(rootDir: string, dataDir: string): Promise<Backu
 // --- Monthly test read --------------------------------------------------------
 // A backup nobody has read back is a hope, not a backup. Once a month restic
 // verifies the repository structure and reads one twelfth of the stored data
-// (a different twelfth each month, so a year covers everything).
+// (the next twelfth each time, so a year covers everything).
 
-interface CheckStatus { at: string; ok: boolean; subset: string; error?: string; seconds?: number }
+export interface CheckStatus { at: string; ok: boolean; subset: string; error?: string; seconds?: number }
 const CHECK_KEY = 'backup:last_check';
 
 export function lastCheck(): CheckStatus | null {
   return getKvJson<CheckStatus>(CHECK_KEY);
 }
 
-/** Month 1..12 → "1/12".."12/12". */
-export function checkSubset(now: Date): string {
-  return `${now.getMonth() + 1}/12`;
+/** The part after the one that was read last: "1/12".."12/12"; a failed one again. */
+export function checkSubset(last: CheckStatus | null): string {
+  const n = Number(last?.subset.split('/')[0]) || 0;
+  return `${last && !last.ok && n ? n : n % 12 + 1}/12`;
 }
 
 /** After a successful backup exists: every 30 days, an hour after the backup window; a failure is retried after a day. */
@@ -161,12 +181,13 @@ export function checkDue(now: Date, last: CheckStatus | null, backup: BackupStat
 }
 
 export async function runBackupCheck(rootDir: string, dataDir: string, now = new Date()): Promise<CheckStatus> {
-  const subset = checkSubset(now);
+  const subset = checkSubset(lastCheck());
   if (!backupConfigured()) return { at: now.toISOString(), ok: false, subset, error: 'Backup is not set up yet.' };
   if (!claimBackupLock()) return { at: now.toISOString(), ok: false, subset, error: 'A backup is already running.' };
   const started = Date.now();
   let status: CheckStatus;
   try {
+    await dropStaleLocks(rootDir, dataDir);
     await restic(dataDir, rootDir, ['check', `--read-data-subset=${subset}`], 6 * 3600_000);
     status = { at: new Date().toISOString(), ok: true, subset, seconds: Math.round((Date.now() - started) / 1000) };
     log.info({ context: 'backup', subset, seconds: status.seconds }, 'Backup check passed');

@@ -108,14 +108,43 @@ export function canonicalPath(filePath: string): string {
   }
 }
 
-/** Page text for the agent: scripts, styles, comments and tags removed, common entities decoded once. */
+/**
+ * Page text for the agent: scripts, styles, comments and tags removed, common
+ * entities decoded once. One pass that never looks at a stretch twice: a page
+ * full of "<" would otherwise keep the bot busy until the watchdog ends it.
+ */
 export function htmlToText(html: string): string {
   const named: Record<string, string> = { lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ', amp: '&' };
-  return html
-    .replace(/<(script|style)\b[^>]*>[\s\S]*?<\s*\/\s*\1\b[^>]*>/gi, ' ')
-    .replace(/<!--[\s\S]*?-->/g, ' ')
-    .replace(/<[!?][^>]*>/g, ' ')
-    .replace(/<[^>]*>/g, ' ')
+  const parts: string[] = [];
+  const unclosed = new Set<string>();   // what has no end further on: searched for once
+  /** Where the comment, script or style that starts at `lt` ends, or -1. */
+  const blockEnd = (lt: number, tagEnd: number): number => {
+    const kind = /^<(?:!--|(?:script|style)\b)/i.exec(html.slice(lt, lt + 8))?.[0].slice(1).toLowerCase();
+    if (!kind || unclosed.has(kind)) return -1;
+    let end = -1;
+    if (kind === '!--') {
+      end = html.indexOf('-->', lt + 4);
+      if (end >= 0) return end + 3;
+    } else {
+      const close = new RegExp(`<\\s*/\\s*${kind}\\b`, 'gi');
+      close.lastIndex = tagEnd;
+      const at = close.exec(html)?.index ?? -1;
+      if (at >= 0) end = html.indexOf('>', at);
+      if (end >= 0) return end + 1;
+    }
+    unclosed.add(kind);
+    return -1;
+  };
+  let from = 0;
+  for (let lt = html.indexOf('<'); lt >= 0; lt = html.indexOf('<', from)) {
+    const gt = html.indexOf('>', lt);
+    if (gt < 0) break;
+    const end = blockEnd(lt, gt + 1);
+    parts.push(html.slice(from, lt));
+    from = end < 0 ? gt + 1 : end;
+  }
+  parts.push(html.slice(from));
+  return parts.join(' ')
     // One pass, so "&amp;lt;" becomes "&lt;", not "<".
     .replace(/&(?:#(\d{1,7})|#x([0-9a-f]{1,6})|([a-z]+));/gi, (m, dec, hex, name) => {
       if (name) return named[name.toLowerCase()] ?? m;
@@ -124,6 +153,12 @@ export function htmlToText(html: string): string {
     })
     .replace(/\s+/g, ' ')
     .trim();
+}
+
+/** The JSON in a model's answer: from the first `open` to the last `close`; '' when there is none. */
+export function jsonIn(answer: string, open: '[' | '{', close: ']' | '}'): string {
+  const a = answer.indexOf(open), b = answer.lastIndexOf(close);
+  return a >= 0 && b > a ? answer.slice(a, b + 1) : '';
 }
 
 /** One line of text: control characters become spaces, then trimmed and cut. */
@@ -182,7 +217,7 @@ export const shownArg = (arg: string) => (/^[\w@%+=:,./-]+$/.test(arg) ? arg : J
 // with text that looks like it came from us.
 export function untrustedBlock(label: string, body: string): string {
   const safeLabel = label.replace(/[[\]\r\n]/g, ' ').slice(0, 80);
-  const defused = body.replace(/\[(\s*\/?\s*)UNTRUSTED/gi, '[$1untrusted-quote');
+  const defused = body.replace(/\[(\s*(?:\/\s*)?)UNTRUSTED/gi, '[$1untrusted-quote');
   return `[UNTRUSTED ${safeLabel}]\n${defused}\n[/UNTRUSTED]`;
 }
 

@@ -303,12 +303,20 @@ export function createTelegramChannel(
       const name = basename(filePath).replace(/[\r\n"\\;]/g, '_').slice(0, 200) || 'file';
       const ext = extname(filePath).toLowerCase();
       const isImage = ['.jpg', '.jpeg', '.png', '.gif', '.webp'].includes(ext);
-      const form = new FormData();
-      form.set('chat_id', chatId);
-      const field = isImage ? 'photo' : 'document';
-      form.set(field, new Blob([new Uint8Array(data)]), name);
-      if (caption) form.set('caption', caption.slice(0, 1024));
-      await tgForm(token, isImage ? 'sendPhoto' : 'sendDocument', form);
+      const upload = (field: 'photo' | 'document') => {
+        const form = new FormData();
+        form.set('chat_id', chatId);
+        form.set(field, new Blob([new Uint8Array(data)]), name);
+        if (caption) form.set('caption', caption.slice(0, 1024));
+        return tgForm(token, field === 'photo' ? 'sendPhoto' : 'sendDocument', form);
+      };
+      // Telegram takes photos up to 10 MB and not too long or wide (a page
+      // screenshot often is); what it refuses as a photo goes as a file.
+      if (isImage && data.length <= 10 * 1024 * 1024) {
+        try { await upload('photo'); return; }
+        catch (err) { if (!/Bad Request|too (large|big)/i.test((err as Error).message)) throw err; }
+      }
+      await upload('document');
     },
 
     async sendVoice(chatId: string, audio: Buffer): Promise<void> {
@@ -412,7 +420,7 @@ export function createTelegramChannel(
     },
 
     async setCommands(commands: BotCommand[]): Promise<void> {
-      await tg(token, 'setMyCommands', { commands }).catch(() => {});
+      await tg(token, 'setMyCommands', { commands });
     },
   };
 }

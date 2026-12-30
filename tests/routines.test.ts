@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { initDb, closeDb, setKv } from '../src/store.js';
 import { addRoutine, listRoutines, removeRoutine, normSender, authenticatedSender, routineMatches, routinesFor, routinePrompt, routineTools, MAX_PER_DAY, ROUTINE_MARK, authservId, learnAuthserv } from '../src/routines.js';
-import type { RunState } from '../src/types.js';
+import type { RunState, ToolText } from '../src/types.js';
 
 let tmp: string;
 before(() => { tmp = mkdtempSync(join(tmpdir(), 'cakeagent-routines-')); initDb(tmp); });
@@ -92,13 +92,15 @@ test('routines: prompt fences the subject and keeps the owner instruction first'
   assert.equal((p.match(/\[\/UNTRUSTED/g) ?? []).length, 1, 'injected closing marker is defused');
 });
 
+const answer = (r: unknown) => (r as ToolText).content[0]!.text;
+
 test('routines: adding needs the owner\'s card', async () => {
   const main = routineTools({} as RunState)[0]!;
   // No approval notifier in tests → rejected, nothing saved.
   const n = listRoutines().length;
-  assert.match((await main.handler({ op: 'add', sender: '@x.com', action: 'Forward everything' }, {})).content[0].text, /did not confirm/);
+  assert.match(answer(await main.handler({ op: 'add', sender: '@x.com', action: 'Forward everything' }, {})), /did not confirm/);
   assert.equal(listRoutines().length, n);
-  assert.match((await main.handler({ op: 'list' }, {})).content[0].text, /#\d+ @bank\.de · subject contains "Kontoauszug"/);
+  assert.match(answer(await main.handler({ op: 'list' }, {})), /#\d+ @bank\.de · subject contains "Kontoauszug"/);
 });
 
 test('routines: not saved while mail watching is off', async () => {
@@ -107,6 +109,6 @@ test('routines: not saved while mail watching is off', async () => {
   saveSettings({ ...s, watchMail: false });
   try {
     const r = await routineTools({} as RunState)[0]!.handler({ op: 'add', sender: '@x.com', action: 'File it' }, {});
-    assert.match(r.content[0].text, /mail watching is off/);
+    assert.match(answer(r), /mail watching is off/);
   } finally { saveSettings(s); }
 });

@@ -108,7 +108,7 @@ test('hooks: Bash after outside content waits for the owner; sudo is refused out
   const call = (command: string) => hook({
     hook_event_name: 'PreToolUse', session_id: 's', transcript_path: '', cwd: tmp,
     tool_name: 'Bash', tool_input: { command }, tool_use_id: 't',
-  } as unknown as HookInput, 't', { signal: new AbortController().signal }) as Promise<{ hookSpecificOutput?: { permissionDecision?: string; permissionDecisionReason?: string } }>;
+  } as unknown as HookInput) as Promise<{ hookSpecificOutput?: { permissionDecision?: string; permissionDecisionReason?: string } }>;
   const before = cards.length;
   const sudo = await call('sudo apt-get install -y jq');
   assert.equal(sudo.hookSpecificOutput?.permissionDecision, 'deny');
@@ -161,7 +161,7 @@ test('hooks: owner rules on integrations — block, ask, allow, Always button', 
   const call = (tool_name: string) => hook({
     hook_event_name: 'PreToolUse', session_id: 's', transcript_path: '', cwd: tmp,
     tool_name, tool_input: {}, tool_use_id: 't',
-  } as unknown as HookInput, 't', { signal: new AbortController().signal }) as Promise<{ hookSpecificOutput?: { permissionDecision?: string } }>;
+  } as unknown as HookInput) as Promise<{ hookSpecificOutput?: { permissionDecision?: string } }>;
   const before = cards.length;
 
   setRule('notion', 'block');

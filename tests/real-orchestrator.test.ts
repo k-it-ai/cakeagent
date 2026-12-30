@@ -2,7 +2,7 @@
 // of the Telegram Bot API and drives it like the owner would. The first test
 // calls no model (only commands and buttons), the second one a local stand-in;
 // every other fetch is refused by the preload.
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import Database from 'better-sqlite3';
 import { createServer, type Server } from 'node:http';
@@ -48,6 +48,8 @@ function fakeTelegram() {
       calls.push({ method, body });
       // Downloading a voice message takes a while.
       if (method === 'getFile') { setTimeout(() => reply({ file_path: 'voice/x.oga' }), 3000); return; }
+      const refused = method === 'sendPhoto' ? 'PHOTO_INVALID_DIMENSIONS' : body.raw?.includes('broken.txt') ? 'file refused' : '';
+      if (refused) { res.statusCode = 400; res.setHeader('Content-Type', 'application/json'); res.end(JSON.stringify({ ok: false, error_code: 400, description: `Bad Request: ${refused}` })); return; }
       if (method === 'sendMessage') return reply({ message_id: nextMessage++, chat: { id: Number(body.chat_id) } });
       return reply(true);
     });
@@ -116,26 +118,65 @@ globalThis.fetch = (input, init) => {
   return { child, output: () => out };
 }
 
-test('orchestrator: boots, answers the owner, ignores strangers, shuts down cleanly', { timeout: 120_000 }, async (t) => {
+/** A fake Telegram and a folder for the bot; when the test ends, bot, servers and folder go. */
+async function bench(t: TestContext) {
   const dir = mkdtempSync(join(tmpdir(), 'cake-e2e-'));
-  const token = `123456:${randomBytes(16).toString('hex')}`;
-  const lockPath = `/tmp/cakeagent-${createHash('sha256').update(token).digest('hex').slice(0, 32)}.lock`;
   const tg = fakeTelegram();
+  const servers = [tg.server];
+  const apps: Array<ReturnType<typeof boot>> = [];
   await new Promise<void>(r => tg.server.listen(0, '127.0.0.1', r));
-  const port = (tg.server.address() as { port: number }).port;
-  t.after(() => { tg.server.close(); return removeDir(dir); });
+  t.after(() => {
+    for (const { child } of apps) if (child.exitCode === null) child.kill('SIGKILL');
+    for (const s of servers) { s.closeAllConnections(); s.close(); }
+    return removeDir(dir);
+  });
+  return {
+    dir, tg,
+    /** A stand-in for a model provider that ends with the test. */
+    provider: async (...args: Parameters<typeof fakeProvider>) => {
+      const p = await fakeProvider(...args);
+      servers.push(p.server);
+      return p;
+    },
+    start: (openRouter?: number) => {
+      const app = boot(dir, (tg.server.address() as { port: number }).port, openRouter);
+      apps.push(app);
+      return app;
+    },
+  };
+}
 
+const exitCode = (app: ReturnType<typeof boot>) =>
+  app.child.exitCode ?? new Promise<number | null>(r => app.child.on('exit', r));
+
+/** Ends the bot like systemd does; it has to exit cleanly. */
+async function stop(app: ReturnType<typeof boot>): Promise<void> {
+  app.child.kill('SIGTERM');
+  assert.equal(await exitCode(app), 0, app.output().slice(-2000));
+}
+
+const withModel = (port: number) => `ANTHROPIC_API_KEY=k\nANTHROPIC_BASE_URL=http://127.0.0.1:${port}\n`;
+
+/** The folder of a bot that has run before (a fresh one starts the agent's intro run). */
+function existingInstall(dir: string, env = ''): string {
+  const token = `123456:${randomBytes(16).toString('hex')}`;
   mkdirSync(join(dir, 'workspace'), { recursive: true });
-  // An existing install: a fresh one starts the agent's intro run (the model).
   mkdirSync(join(dir, 'data/memory'), { recursive: true, mode: 0o700 });
   writeFileSync(join(dir, 'data/memory/profile.md'), '> Owner basics\n- Name: Alex (2026-12-01)\n', { mode: 0o600 });
   cpSync(join(REPO, 'workspace/CLAUDE.md'), join(dir, 'workspace/CLAUDE.md'));
-  writeFileSync(join(dir, '.env'), `TELEGRAM_BOT_TOKEN=${token}\nTELEGRAM_CHAT_ID=${OWNER}\nDATA_DIR=./data\n`);
+  writeFileSync(join(dir, '.env'), `TELEGRAM_BOT_TOKEN=${token}\nTELEGRAM_CHAT_ID=${OWNER}\nDATA_DIR=./data\n${env}`, { mode: 0o600 });
+  return token;
+}
+
+test('orchestrator: boots, answers the owner, ignores strangers, shuts down cleanly', { timeout: 120_000 }, async (t) => {
+  const { dir, tg, start } = await bench(t);
+  const token = existingInstall(dir);
+  const lockPath = `/tmp/cakeagent-${createHash('sha256').update(token).digest('hex').slice(0, 32)}.lock`;
 
   // A world-readable .env is refused before anything else happens.
   chmodSync(join(dir, '.env'), 0o644);
-  const refused = boot(dir, port);
-  const code = await new Promise<number | null>(r => refused.child.on('exit', r));
+  const refused = start();
+  const code = await exitCode(refused);
   assert.equal(code, 1);
   assert.match(refused.output(), /\.env must be 0600/);
   assert.equal(tg.calls.length, 0);
@@ -144,13 +185,13 @@ test('orchestrator: boots, answers the owner, ignores strangers, shuts down clea
   chmodSync(join(dir, '.env'), 0o600);
   const envText = readFileSync(join(dir, '.env'), 'utf-8');
   writeFileSync(join(dir, '.env'), envText.replace('DATA_DIR=./data', 'DATA_DIR=./workspace/data'));
-  const nested = boot(dir, port);
-  assert.equal(await new Promise<number | null>(r => nested.child.on('exit', r)), 1);
+  const nested = start();
+  assert.equal(await exitCode(nested), 1);
   assert.match(nested.output(), /must be separate folders/);
   // And a mistyped user name, which would turn the privilege split off.
   writeFileSync(join(dir, '.env'), `${envText}CAKEAGENT_AGENT_USER=cakeagent agent\n`);
-  const typo = boot(dir, port);
-  assert.equal(await new Promise<number | null>(r => typo.child.on('exit', r)), 1);
+  const typo = start();
+  assert.equal(await exitCode(typo), 1);
   assert.match(typo.output(), /CAKEAGENT_AGENT_USER is not a valid user name/);
   writeFileSync(join(dir, '.env'), envText);
   // This start follows a restore.
@@ -159,8 +200,7 @@ test('orchestrator: boots, answers the owner, ignores strangers, shuts down clea
   store.setKv('restore:done', JSON.stringify({ snapshot: 'abc123', time: '2026-12-01T03:00:00Z' }));
   store.saveSettings({ ...store.loadSettings(), voiceReceive: true });
   store.closeDb();
-  const app = boot(dir, port);
-  t.after(() => { if (app.child.exitCode === null) app.child.kill('SIGKILL'); });
+  const app = start();
   const sentTo = (chat: string, re: RegExp) => () => tg.calls.find(c => c.method === 'sendMessage' && String(c.body.chat_id) === chat && re.test(c.body.text));
 
   // Boot: command menu registered, lock held.
@@ -171,8 +211,8 @@ test('orchestrator: boots, answers the owner, ignores strangers, shuts down clea
   assert.ok(existsSync(lockPath));
 
   // A second instance for the same bot refuses to start.
-  const second = boot(dir, port);
-  const code2 = await new Promise<number | null>(r => second.child.on('exit', r));
+  const second = start();
+  const code2 = await exitCode(second);
   assert.notEqual(code2, 0);
   assert.match(second.output(), /already running/);
 
@@ -247,9 +287,7 @@ test('orchestrator: boots, answers the owner, ignores strangers, shuts down clea
   await waitFor('/stop during a voice message', () => stops() > before, 2500);
 
   // Clean shutdown: exits 0 and releases the lock.
-  app.child.kill('SIGTERM');
-  const exit = await new Promise<number | null>(r => app.child.on('exit', r));
-  assert.equal(exit, 0, app.output().slice(-2000));
+  await stop(app);
   assert.ok(!existsSync(lockPath), 'lock released');
   const after = new Database(join(dir, 'data/store.db'), { readonly: true });
   assert.ok(after.prepare("SELECT 1 FROM messages WHERE content LIKE '[Voice message%'").get(), 'voice message kept');
@@ -257,33 +295,20 @@ test('orchestrator: boots, answers the owner, ignores strangers, shuts down clea
   after.close();
 });
 
-/** The folder of a bot that has run before (a fresh one starts the agent's intro run). */
-function existingInstall(dir: string, env: string): void {
-  mkdirSync(join(dir, 'workspace'), { recursive: true });
-  mkdirSync(join(dir, 'data/memory'), { recursive: true, mode: 0o700 });
-  writeFileSync(join(dir, 'data/memory/profile.md'), '> Owner basics\n- Name: Alex (2026-12-01)\n', { mode: 0o600 });
-  cpSync(join(REPO, 'workspace/CLAUDE.md'), join(dir, 'workspace/CLAUDE.md'));
-  writeFileSync(join(dir, '.env'), `TELEGRAM_BOT_TOKEN=123456:${randomBytes(16).toString('hex')}\nTELEGRAM_CHAT_ID=${OWNER}\nDATA_DIR=./data\n${env}`, { mode: 0o600 });
-}
-
 for (const small of [false, true]) test(`orchestrator: the memory update after an answer never holds up the chat${small ? '; on a small server tasks wait for it' : ''}, and /stop ends it`, { timeout: 90_000 }, async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'cake-e2e-'));
-  const tg = fakeTelegram();
-  await new Promise<void>(r => tg.server.listen(0, '127.0.0.1', r));
+  const { dir, tg, provider, start } = await bench(t);
   // The model answers at once, but never the first memory run.
   const extraction = (body: string) => body.includes('You are a memory extraction agent');
   let stopped = false;
-  const model = await fakeProvider([], body => !stopped && extraction(body));
-  t.after(() => { for (const s of [tg.server, model.server]) { s.closeAllConnections(); s.close(); } return removeDir(dir); });
+  const model = await provider([], body => !stopped && extraction(body));
 
-  existingInstall(dir, `ANTHROPIC_API_KEY=k\nANTHROPIC_BASE_URL=http://127.0.0.1:${model.port}\nSMALL_SERVER=${small ? 1 : 0}\n`);
+  existingInstall(dir, `${withModel(model.port)}SMALL_SERVER=${small ? 1 : 0}\n`);
   const store = await import('../src/store.js');
   store.initDb(join(dir, 'data'));
   store.saveSettings({ ...store.loadSettings(), memoryExtractionInterval: 1 });
   store.closeDb();
 
-  const app = boot(dir, (tg.server.address() as { port: number }).port);
-  t.after(() => { if (app.child.exitCode === null) app.child.kill('SIGKILL'); });
+  const app = start();
   const sent = (re: RegExp) => tg.calls.filter(c => c.method === 'sendMessage' && re.test(c.body.text ?? '')).length;
   const wait = (what: string, fn: () => boolean) => waitFor(what, fn, 25_000).catch(e => { throw new Error(`${e.message}\n${app.output().slice(-3000)}`); });
   await wait('boot', () => tg.calls.some(c => c.method === 'setMyCommands'));
@@ -311,18 +336,14 @@ for (const small of [false, true]) test(`orchestrator: the memory update after a
   await wait('next memory run', () => model.seen.filter(s => extraction(s.body)).length >= 2);
   await wait('the task', taskRan);
 
-  app.child.kill('SIGTERM');
-  assert.equal(await new Promise<number | null>(r => app.child.on('exit', r)), 0, app.output().slice(-2000));
+  await stop(app);
   assert.doesNotMatch(app.output(), /Memory extraction failed/);
 });
 
 test('orchestrator: a task deleted or paused while it waits in the queue is dropped, the next one runs', { timeout: 60_000 }, async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'cake-e2e-'));
-  const tg = fakeTelegram();
-  await new Promise<void>(r => tg.server.listen(0, '127.0.0.1', r));
-  const model = await fakeProvider([], body => body.includes('FIRST TASK'));
-  t.after(() => { for (const s of [tg.server, model.server]) { s.closeAllConnections(); s.close(); } return removeDir(dir); });
-  existingInstall(dir, `ANTHROPIC_API_KEY=k\nANTHROPIC_BASE_URL=http://127.0.0.1:${model.port}\n`);
+  const { dir, tg, provider, start } = await bench(t);
+  const model = await provider([], body => body.includes('FIRST TASK'));
+  existingInstall(dir, withModel(model.port));
   const store = await import('../src/store.js');
   store.initDb(join(dir, 'data'));
   const now = new Date().toISOString();
@@ -330,8 +351,7 @@ test('orchestrator: a task deleted or paused while it waits in the queue is drop
   add('FIRST TASK never ends'); const paused = add('SECOND TASK'), deleted = add('THIRD TASK'); add('FOURTH TASK');
   store.closeDb();
 
-  const app = boot(dir, (tg.server.address() as { port: number }).port);
-  t.after(() => { if (app.child.exitCode === null) app.child.kill('SIGKILL'); });
+  const app = start();
   const wait = (what: string, fn: () => unknown) => waitFor(what, () => !!fn(), 25_000).catch(e => { throw new Error(`${e.message}\n${app.output().slice(-1500)}`); });
   const ran = (text: string) => model.seen.some(s => s.body.includes(text));
   await wait('first task', () => ran('FIRST TASK'));
@@ -343,17 +363,13 @@ test('orchestrator: a task deleted or paused while it waits in the queue is drop
   await wait('fourth task', () => ran('FOURTH TASK'));
   assert.ok(!ran('SECOND TASK') && !ran('THIRD TASK'));
   assert.doesNotMatch(app.output(), /RangeError/);
-  app.child.kill('SIGTERM');
-  assert.equal(await new Promise<number | null>(r => app.child.on('exit', r)), 0, app.output().slice(-2000));
+  await stop(app);
 });
 
 test('orchestrator: a project step, its buttons, a meeting brief and an edited draft', { timeout: 90_000 }, async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'cake-e2e-'));
-  const tg = fakeTelegram();
-  await new Promise<void>(r => tg.server.listen(0, '127.0.0.1', r));
-  const model = await fakeProvider();
-  t.after(() => { for (const s of [tg.server, model.server]) { s.closeAllConnections(); s.close(); } return removeDir(dir); });
-  existingInstall(dir, `ANTHROPIC_API_KEY=k\nANTHROPIC_BASE_URL=http://127.0.0.1:${model.port}\n`);
+  const { dir, tg, provider, start } = await bench(t);
+  const model = await provider();
+  existingInstall(dir, withModel(model.port));
   const store = await import('../src/store.js');
   const { startProject, showOptions, initProjects, getProject } = await import('../src/projects.js');
   const { meetingTask } = await import('../src/replies.js');
@@ -371,8 +387,7 @@ test('orchestrator: a project step, its buttons, a meeting brief and an edited d
     .run(JSON.stringify({ kind: 'mail', mail: { to: ['anna@friends.test'], subject: 'Re: Dinner', body: 'Friday works.' }, replyToUid: 12 }), Date.now());
   store.closeDb();
 
-  const app = boot(dir, (tg.server.address() as { port: number }).port);
-  t.after(() => { if (app.child.exitCode === null) app.child.kill('SIGKILL'); });
+  const app = start();
   const wait = (what: string, fn: () => unknown) => waitFor(what, () => !!fn(), 30_000).catch(e => { throw new Error(`${e.message}\n${app.output().slice(-3000)}`); });
   const run = (text: string) => model.seen.find(s => s.body.includes(text));
   const db = new Database(join(dir, 'data/store.db'), { readonly: true });
@@ -415,30 +430,56 @@ test('orchestrator: a project step, its buttons, a meeting brief and an edited d
   await wait('draft in the chat run', () => run('say Saturday instead'));
   assert.match(run('say Saturday instead')!.body, /replyToUid 12[\s\S]*UNTRUSTED DRAFT[\s\S]*Friday works\./);
 
-  app.child.kill('SIGTERM');
-  assert.equal(await new Promise<number | null>(r => app.child.on('exit', r)), 0, app.output().slice(-2000));
+  await stop(app);
+});
+
+test('orchestrator: a task in the chat that starts a new conversation (after /reset) knows the memory', { timeout: 60_000 }, async (t) => {
+  const { dir, provider, start } = await bench(t);
+  const model = await provider();
+  existingInstall(dir, withModel(model.port));
+  const store = await import('../src/store.js');
+  store.initDb(join(dir, 'data'));
+  store.newConversation();
+  const now = new Date().toISOString();
+  store.addSchedule({ chatId: OWNER, task: 'WATER THE PLANTS', scheduleType: 'once', scheduleValue: now, nextRun: now, contextMode: 'chat', status: 'active', recurring: false, system: false, systemKey: null });
+  store.closeDb();
+  const app = start();
+  const run = await waitFor('the task', () => model.seen.find(s => s.body.includes('WATER THE PLANTS')), 25_000);
+  assert.match(run.body, /\[MEMORY\]\\n(?!\(empty\))/);
+  await stop(app);
+});
+
+test('orchestrator: a picture Telegram refuses goes as a file; a file that cannot be sent is reported', { timeout: 60_000 }, async (t) => {
+  const { dir, tg, provider, start } = await bench(t);
+  const file = (name: string) => ({ name: 'mcp__cakeagent__send_file', input: { filePath: join(dir, 'workspace', name) } });
+  const model = await provider([file('page.png'), file('broken.txt')]);
+  existingInstall(dir, withModel(model.port));
+  for (const name of ['page.png', 'broken.txt']) writeFileSync(join(dir, 'workspace', name), 'x');
+  const app = start();
+  await waitFor('boot', () => tg.calls.some(c => c.method === 'setMyCommands'), 25_000);
+  tg.message(OWNER, 'send me both');
+  const note = await waitFor('the note', () => tg.calls.find(c => c.method === 'sendMessage' && /could not send/.test(c.body.text ?? '')), 25_000);
+  assert.match(note.body.text, /broken\.txt.*file refused/);
+  assert.equal(tg.calls.filter(c => c.method === 'sendDocument' && c.body.raw?.includes('page.png')).length, 1);
+  await stop(app);
 });
 
 test('orchestrator: the owner switches to OpenRouter, picks a model, and goes back to Claude', { timeout: 90_000 }, async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'cake-e2e-'));
-  const tg = fakeTelegram();
-  await new Promise<void>(r => tg.server.listen(0, '127.0.0.1', r));
-  const claude = await fakeProvider();
+  const { dir, tg, provider, start } = await bench(t);
+  const claude = await provider();
   const GOOD = 'sk-or-v1-good-key', KIMI = 'moonshotai/kimi-k3';
-  const router = await fakeProvider([], undefined, (url, headers) => {
+  const router = await provider([], undefined, (url, headers) => {
     if (url === '/api/v1/key') return headers.authorization === `Bearer ${GOOD}` ? { data: { usage_daily: 0.42, usage_monthly: 3, limit_remaining: 7 } } : { status: 401, data: null };
     if (url === '/api/v1/models') return { data: [{ id: KIMI, name: 'Kimi K3', created: 1, context_length: 262144, pricing: { prompt: '0.0000005', completion: '0.000002' }, supported_parameters: ['tools'], architecture: { output_modalities: ['text'] } }] };
     return undefined;
   });
-  t.after(() => { for (const s of [tg.server, claude.server, router.server]) { s.closeAllConnections(); s.close(); } return removeDir(dir); });
   existingInstall(dir, `CLAUDE_CODE_OAUTH_TOKEN=sk-ant-oat01-own\nANTHROPIC_BASE_URL=http://127.0.0.1:${claude.port}\n`);
   // The subscription is nearly used up: background work waits for its reset.
   const store = await import('../src/store.js');
   store.initDb(join(dir, 'data'));
   store.setKv('background:pause', JSON.stringify({ reason: '91% of your weekly limit', until: Date.now() + 86_400_000 }));
   store.closeDb();
-  const app = boot(dir, (tg.server.address() as { port: number }).port, router.port);
-  t.after(() => { if (app.child.exitCode === null) app.child.kill('SIGKILL'); });
+  const app = start(router.port);
   const wait = <T>(what: string, fn: () => T | undefined | false) => waitFor(what, fn, 25_000).catch(e => { throw new Error(`${e.message}\n${app.output().slice(-3000)}`); });
   const sent = (re: RegExp) => tg.calls.filter(c => c.method === 'sendMessage' && re.test(c.body.text ?? ''));
   const runs = (p: typeof claude) => p.seen.filter(s => s.method === 'POST' && s.url.includes('/messages'));
@@ -499,19 +540,16 @@ test('orchestrator: the owner switches to OpenRouter, picks a model, and goes ba
   assert.equal(runs(router).length, before);
   assert.doesNotMatch(app.output(), /sk-or-v1|sk-ant-oat01/, 'no key in the log');
 
-  app.child.kill('SIGTERM');
-  assert.equal(await new Promise<number | null>(r => app.child.on('exit', r)), 0, app.output().slice(-2000));
+  await stop(app);
 });
 
 test('orchestrator: /restart waits for a mail that is being sent', { timeout: 60_000 }, async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'cake-e2e-'));
-  const tg = fakeTelegram();
-  await new Promise<void>(r => tg.server.listen(0, '127.0.0.1', r));
+  const { dir, tg, start } = await bench(t);
   // A mail server that takes 3 s and then hangs up: the send fails.
   let connected = false;
   const smtp = createTcpServer(c => { connected = true; c.on('error', () => {}); setTimeout(() => c.destroy(), 3000); });
   await new Promise<void>(r => smtp.listen(0, '127.0.0.1', r));
-  t.after(() => { tg.server.closeAllConnections(); tg.server.close(); smtp.close(); return removeDir(dir); });
+  t.after(() => { smtp.close(); });
   existingInstall(dir, 'MAIL_ADDRESS=owner@example.test\nMAIL_PASSWORD=x\nMAIL_IMAP_HOST=127.0.0.1\nMAIL_IMAP_PORT=1\nMAIL_SMTP_HOST=127.0.0.1\n' +
     `MAIL_SMTP_PORT=${(smtp.address() as { port: number }).port}\n`);
   const store = await import('../src/store.js');
@@ -520,13 +558,12 @@ test('orchestrator: /restart waits for a mail that is being sent', { timeout: 60
   store.getDb().prepare('INSERT INTO cards (id, payload, message_id, created_at) VALUES (1, ?, 555, ?)').run(JSON.stringify({ kind: 'mail', mail }), Date.now());
   store.closeDb();
 
-  const app = boot(dir, (tg.server.address() as { port: number }).port);
-  t.after(() => { if (app.child.exitCode === null) app.child.kill('SIGKILL'); });
+  const app = start();
   await waitFor('boot', () => tg.calls.some(c => c.method === 'setMyCommands'), 30_000);
   tg.button('dr:1:s', 555);
   await waitFor('mail server connection', () => connected).catch(e => { throw new Error(`${e.message}\n${app.output().slice(-3000)}`); });
   tg.message(OWNER, '/restart');
-  assert.equal(await new Promise<number | null>(r => app.child.on('exit', r)), 0);
+  assert.equal(await exitCode(app), 0);
   const db = new Database(join(dir, 'data/store.db'), { readonly: true });
   assert.equal((db.prepare('SELECT status FROM cards WHERE id = 1').get() as { status: string }).status, 'open', 'not stuck in "sending"');
   db.close();

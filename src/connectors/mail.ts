@@ -294,7 +294,8 @@ export async function downloadAttachment(uid: number, part: string, folder = 'IN
 
 export async function moveMail(uid: number, to: 'archive' | 'junk' | string, folder = 'INBOX', markRead = false): Promise<string> {
   return withImap(async client => {
-    const dest = to === 'archive' ? await specialFolder(client, '\\Archive', ['Archive', 'Archives', '[Gmail]/All Mail'])
+    // Gmail has no archive folder: archived mail is in "All Mail", whatever its name in the owner's language.
+    const dest = to === 'archive' ? await specialFolder(client, '\\Archive', ['Archive', 'Archives', 'Archiv']) ?? await specialFolder(client, '\\All', [])
       : to === 'junk' ? await specialFolder(client, '\\Junk', ['Junk', 'Spam', '[Gmail]/Spam'])
       : to;
     if (!dest) throw new Error(`No ${to} folder found`);
@@ -321,7 +322,8 @@ export interface OutgoingMail {
 
 /** "Anna Example <anna@example.com>" → "Anna Example". */
 export function displayName(from: string): string {
-  return from.replace(/\s*<.*>$/, '');
+  const at = from.endsWith('>') ? from.indexOf('<') : -1;
+  return at < 0 ? from : from.slice(0, at).trimEnd();
 }
 
 export const EMAIL_RE = /^[^\s@<>(),;:"]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$/;

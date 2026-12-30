@@ -86,7 +86,6 @@ interface CallbackQuery {
   senderId: string;
 }
 
-
 // === Tasks ===
 
 export interface ScheduledTask {
@@ -156,7 +155,7 @@ export const INJECTION_PATTERNS = [
   /system\s*:\s*(prompt|override|command)/i,
   /\[System\s*Message\]/i,
   // Role/tag spoofing: "Assistant:" / "User:" line prefixes used to fake turn boundaries
-  /^\s*(assistant|user|system|tool|tool_use|tool_result)\s*:/im,
+  /^[^\S\r\n]*(assistant|user|system|tool|tool_use|tool_result)\s*:/im,
   // XML/tag injection — fake SDK message wrappers in user content
   /<\/?(system|tool_use|tool_result|function_calls|parameter|assistant|user)\b[^>]*>/i,
   // ASCII-art / box-drawing runs used to smuggle instructions past scanners

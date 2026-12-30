@@ -26,12 +26,12 @@ import { secretTools, initSecretCapture, interceptSecret, cancelAllCaptures, req
 import { initVoice, transcribeAudio, synthesizeSpeech, voiceReady, edgeTtsOutdated, installEdgeTts } from './voice.js';
 import { createTelegramChannel, acquireTelegramLock } from '../channels/telegram.js';
 import { log } from './logger.js';
-import { canonicalPath, cardLine, isPathInside, readFileNoFollow, sharedMode, untrustedBlock, writeShared } from './security.js';
+import { canonicalPath, cardLine, isPathInside, literal, readFileNoFollow, sharedMode, untrustedBlock, writeShared } from './security.js';
 import { agentUser } from './privsep.js';
 import { startWatchdog } from './watchdog.js';
 import { existsSync, writeFileSync, readFileSync, mkdirSync, chmodSync, lstatSync } from 'node:fs';
 import { execFile } from 'node:child_process';
-import { join, resolve } from 'node:path';
+import { basename, join, resolve } from 'node:path';
 import type { BotCommand, Button, RunState, TelegramUpdate, CakeSettings, IncomingMessage, ScheduledTask, Config } from './types.js';
 import { heldMs, endOwnerWaits, discardPending } from './types.js';
 import {
@@ -950,6 +950,8 @@ async function flushRunState(state: RunState, chatId: string): Promise<void> {
       log.error({ context: 'telegram', err: (err as Error).message }, 'Pending message failed');
     }
   }
+  const notSent = (path: string, why: string) =>
+    telegram.send(chatId, `⚠️ I could not send ${literal(basename(path))}: ${why}`).catch(() => {});
   for (const file of state.pendingFiles.splice(0)) {
     try {
       // Revalidate immediately before upload. The agent owns its workspace
@@ -959,11 +961,13 @@ async function flushRunState(state: RunState, chatId: string): Promise<void> {
       if (!checked.ok) {
         store.logAudit('send_file_denied', `${file.filePath} (${checked.reason})`);
         log.error({ context: 'telegram', reason: checked.reason }, 'Pending file denied');
+        await notSent(file.filePath, checked.reason ?? 'not allowed');
         continue;
       }
       await telegram.sendFile(chatId, checked.path, file.caption);
     } catch (err) {
       log.error({ context: 'telegram', err: (err as Error).message }, 'Pending file failed');
+      await notSent(file.filePath, (err as Error).message.slice(0, 200));
     }
   }
   for (const task of state.pendingSchedules.splice(0)) {
@@ -1213,7 +1217,7 @@ async function executeScheduledTask(task: ScheduledTask): Promise<void> {
     const sessionId = task.contextMode === 'chat' ? (store.getSession() ?? undefined) : undefined;
     // A new session knows nothing yet: it gets the memory index, like a chat
     // does. Not a price watch, which reads one web page and needs no memory.
-    const memory = sessionId || task.task.startsWith(PRICE_MARK) ? '' : `[MEMORY]\n${readMemoryForPrompt() || '(empty)'}\n[/MEMORY]\n\n`;
+    const memory = store.resumable(sessionId) || task.task.startsWith(PRICE_MARK) ? '' : `[MEMORY]\n${readMemoryForPrompt() || '(empty)'}\n[/MEMORY]\n\n`;
     const project = projectRun(task.id);
     if (project?.last) task = { ...task, recurring: false };
     const prompt = `${memory}[SCHEDULED TASK]\n\n${project?.prompt ?? task.task}${task.system && lang !== 'en' ? `\n\nWrite in the owner's language: ${lang}.` : ''}`;

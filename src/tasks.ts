@@ -146,8 +146,12 @@ const PARCEL_DAYS = 30;
 
 /** Add the parcel, or update the one this mail is about. */
 export function trackParcel(p: Parcel, now = new Date()): Task | null {
-  const open = listTasks('open', MAX_OPEN).filter(t => t.source?.startsWith('parcel:'));
-  for (const t of open) if (now.getTime() - t.createdAt > PARCEL_DAYS * 86400_000) completeTask(t.id);
+  const open = listTasks('open', MAX_OPEN).filter(t => {
+    if (!t.source?.startsWith('parcel:')) return false;
+    if (now.getTime() - t.createdAt <= PARCEL_DAYS * 86400_000) return true;
+    completeTask(t.id);   // news about it after all gets a new task
+    return false;
+  });
   const name = `Parcel from ${clean(p.shop, 60) ?? 'unknown'}`;
   const bare = (title: string) => title.replace(/( \(…\S+\))?(, (arrives today|ready for pickup))?$/, '');
   const source = `parcel:${p.tracking ?? ''}`;

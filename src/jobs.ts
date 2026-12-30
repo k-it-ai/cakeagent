@@ -32,7 +32,8 @@ const JOB_DIR = '/run/cakeagent-jobs';
 const PENDING_KEY = 'job:pending';
 const GIVE_UP_MS = 45 * 60_000;
 
-interface PendingJob { name: JobName; chatId: string; requestedAt: number }
+/** requestedAt 0: it was running already, so whatever it reports counts. since: when we began to follow it. */
+interface PendingJob { name: JobName; chatId: string; requestedAt: number; since?: number }
 interface JobResult { state: 'running' | 'done'; rc?: number; started?: number; finished?: number }
 
 export function jobsAvailable(): boolean { return existsSync(JOB_UNIT); }
@@ -69,8 +70,9 @@ export function startJob(name: JobName, chatId: string, send: (chatId: string, t
     execFile('sudo', ['-n', 'bash', HELPER, 'run-job', name], { timeout: 30_000 }, (err, stdout, stderr) => {
       if (err) { reject(new Error((stderr || err.message).trim().slice(0, 300))); return; }
       // Already running (started before we followed it): its own start time counts.
-      const requestedAt = /already running/.test(stdout) ? 0 : Math.floor(Date.now() / 1000);
-      setKv(PENDING_KEY, JSON.stringify({ name, chatId, requestedAt } satisfies PendingJob));
+      const since = Math.floor(Date.now() / 1000);
+      const requestedAt = /already running/.test(stdout) ? 0 : since;
+      setKv(PENDING_KEY, JSON.stringify({ name, chatId, requestedAt, since } satisfies PendingJob));
       logAudit('server_job', name);
       watchPendingJob(send);
       resolve(stdout.trim());
@@ -118,7 +120,7 @@ export function watchPendingJob(send: (chatId: string, text: string) => Promise<
       await followUps.get(p.name)?.(r.rc === 0, p.chatId).catch(err => log.warn({ context: 'jobs', err: (err as Error).message }, 'Job follow-up failed'));
       return;
     }
-    if (Date.now() / 1000 - p.requestedAt > GIVE_UP_MS / 1000) {
+    if (Date.now() / 1000 - (p.since ?? p.requestedAt) > GIVE_UP_MS / 1000) {
       setKv(PENDING_KEY, '');
       stop();
       await send(p.chatId, `⌛ The ${p.name} job has not reported back. Check on the server: journalctl -u cakeagent-job@${p.name} -n 50`).catch(() => {});

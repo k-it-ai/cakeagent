@@ -182,7 +182,8 @@ async function startOauth(dataDir: string, provider: Provider): Promise<string> 
   child.stdout.on('data', d => { stdout += d; });
   const output = new Promise<{ stdout: string; stderr: string }>(resolve => child.on('close', () => resolve({ stdout, stderr })));
   const state = await new Promise<string>((resolve, reject) => {
-    const t = setTimeout(() => reject(new Error('rclone did not start its login helper')), 20_000);
+    // Ended, not left behind: it would keep the port the next try needs.
+    const t = setTimeout(() => { child.kill(); reject(new Error('rclone did not start its login helper')); }, 20_000);
     child.stderr.on('data', d => {
       stderr += d;
       const m = /127\.0\.0\.1:53682\/auth\?state=([A-Za-z0-9_-]+)/.exec(stderr);
