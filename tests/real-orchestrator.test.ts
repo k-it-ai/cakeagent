@@ -451,12 +451,14 @@ test('orchestrator: the owner switches to OpenRouter, picks a model, and goes ba
   await wait('answer from Claude', () => sent(/^hello$/).length === 1);
   assert.equal(runs(router).length, 0);
 
-  // A wrong key changes nothing.
+  // A tap on the provider in use changes nothing, a wrong key neither.
+  tg.button('provider:own', 699);
   tg.button('provider:openrouter', 700);
   await wait('question for the key', () => sent(/Send me your OpenRouter key/).length === 1);
   tg.message(OWNER, 'sk-or-v1-wrong-key');
   await wait('refusal', () => sent(/refused that key\. Nothing changed/).length === 1);
   assert.ok(!kv('model:provider'));
+  assert.match(kv('background:pause') ?? '', /weekly limit/);
   tg.button('provider:openrouter', 700);
   await wait('question again', () => sent(/Send me your OpenRouter key/).length === 2);
   tg.message(OWNER, GOOD);

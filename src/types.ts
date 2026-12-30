@@ -1,7 +1,6 @@
 import * as z from 'zod';
 import { DEFAULT_MODEL, VALID_MODELS, currentModel, isValidModel } from './provider.js';
 
-
 // === Messages ===
 
 export interface IncomingMessage {

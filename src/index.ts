@@ -509,9 +509,9 @@ async function switchProvider(chatId: string, to: 'own' | 'openrouter'): Promise
     }
   }
   useProvider(to);
+  if (activeProvider() === before) return false;
   // A pause until the subscription's limit resets says nothing about the other provider.
   if (getPause()?.until) { clearPause(); drain(); }
-  if (activeProvider() === before) return false;
   await telegram.send(chatId, to === 'openrouter'
     ? '✅ I now answer through OpenRouter. *Every message and background task costs money there*, see /usage. Choose the model with /model. A new conversation starts; my memory stays.'
     : '✅ Back to your own Claude access. A new conversation starts; my memory stays.');

@@ -64,7 +64,8 @@ export function useProvider(to: 'own' | 'openrouter'): void {
 /** What OpenRouter itself counted for this key, for /usage. */
 export async function openRouterSpend(): Promise<string> {
   const { data } = await openRouter('key', modelEnv().ANTHROPIC_AUTH_TOKEN);
-  const d = (data ?? {}) as { usage_daily?: unknown; usage_monthly?: unknown; limit_remaining?: unknown };
+  if (!data) return '';
+  const d = data as { usage_daily?: unknown; usage_monthly?: unknown; limit_remaining?: unknown };
   const usd = (v: unknown) => (typeof v === 'number' ? `$${v.toFixed(2)}` : '?');
   return `OpenRouter counted for this key: ${usd(d.usage_daily)} today, ${usd(d.usage_monthly)} this month` +
     (typeof d.limit_remaining === 'number' ? `, ${usd(d.limit_remaining)} left of its limit` : '');
