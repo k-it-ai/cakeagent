@@ -86,7 +86,7 @@ function seal(k: Buffer, name: string, kind: VaultKind, plain: string | Buffer):
 }
 
 function open(k: Buffer, row: { name: string; kind: VaultKind; iv: Buffer; tag: Buffer; data: Buffer }): Buffer {
-  const d = createDecipheriv('aes-256-gcm', k, row.iv).setAAD(aad(row.name, row.kind)).setAuthTag(row.tag);
+  const d = createDecipheriv('aes-256-gcm', k, row.iv, { authTagLength: 16 }).setAAD(aad(row.name, row.kind)).setAuthTag(row.tag);
   return Buffer.concat([d.update(row.data), d.final()]);
 }
 

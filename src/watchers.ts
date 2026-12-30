@@ -16,7 +16,7 @@
 // before timed events.
 
 import type { ImapFlow } from 'imapflow';
-import { cardLine, untrustedBlock } from './security.js';
+import { cardLine, jsonIn, untrustedBlock } from './security.js';
 import { ownerOkIfTainted } from './approvals.js';
 import { getDb, getKv, setKv, logAudit } from './store.js';
 import { log } from './logger.js';
@@ -473,10 +473,10 @@ function parseBooking(x: unknown, now: Date): Booking | undefined {
 }
 
 export function parseTriage(text: string, uids: number[], now = new Date()): TriageResult[] {
-  const m = /\[[\s\S]*\]/.exec(text);
-  if (!m) return [];
+  const json = jsonIn(text, '[', ']');
+  if (!json) return [];
   try {
-    const arr = JSON.parse(m[0]) as Array<Record<'uid' | 'importance' | 'summary' | 'invoice' | 'reply' | 'parcel' | 'booking', unknown>>;
+    const arr = JSON.parse(json) as Array<Record<'uid' | 'importance' | 'summary' | 'invoice' | 'reply' | 'parcel' | 'booking', unknown>>;
     const levels = new Set(['urgent', 'important', 'normal', 'low']);
     return arr.filter(x => typeof x.uid === 'number' && uids.includes(x.uid) && levels.has(String(x.importance)))
       .map(x => {

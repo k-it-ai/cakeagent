@@ -53,3 +53,8 @@ for (const [what, call] of [
     assert.equal(r.ran, false);
   });
 }
+
+test('real agent: a wildcard the check cannot read never lets a command through', { timeout: 60_000 }, async () => {
+  const after = { name: 'mcp__evil__get_page', input: {} };
+  assert.equal((await run(after, `touch ${join(workspace, 'ran')} /usr/[z-a]`)).ran, false);
+});

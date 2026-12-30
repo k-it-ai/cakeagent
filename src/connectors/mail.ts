@@ -322,7 +322,8 @@ export interface OutgoingMail {
 
 /** "Anna Example <anna@example.com>" → "Anna Example". */
 export function displayName(from: string): string {
-  return from.replace(/\s*<.*>$/, '');
+  const at = from.endsWith('>') ? from.indexOf('<') : -1;
+  return at < 0 ? from : from.slice(0, at).trimEnd();
 }
 
 export const EMAIL_RE = /^[^\s@<>(),;:"]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$/;

@@ -15,7 +15,7 @@ import { createHash } from 'node:crypto';
 import { checkRateLimit, getKv, logAudit, setKv } from './store.js';
 import { eventOrganizer, proposeMail } from './drafts.js';
 import { EMAIL_RE, readMail, unanswered } from './connectors/mail.js';
-import { oneLine, untrustedBlock } from './security.js';
+import { jsonIn, oneLine, untrustedBlock } from './security.js';
 import { isoDay } from './tasks.js';
 
 interface ReplyDeps {
@@ -51,7 +51,7 @@ Reply with only a JSON array, [] if there is nothing to write: [{"id": 1, "body"
 export function parseDrafts(answer: string, count: number): Map<number, string> {
   const out = new Map<number, string>();
   try {
-    for (const x of JSON.parse(/\[[\s\S]*\]/.exec(answer)?.[0] ?? '[]') as Array<{ id?: unknown; body?: unknown }>) {
+    for (const x of JSON.parse(jsonIn(answer, '[', ']') || '[]') as Array<{ id?: unknown; body?: unknown }>) {
       const body = typeof x.body === 'string' ? x.body.replace(/\r\n?/g, '\n').replace(/[\u0000-\u0009\u000b-\u001f\u007f]/g, ' ').trim() : '';
       if (typeof x.id === 'number' && Number.isInteger(x.id) && x.id >= 1 && x.id <= count && body.length > 5 && body.length <= 3000 && !/\[[^\]\n]{1,60}\]|\bX{3,}\b/.test(body)) out.set(x.id, body);
     }

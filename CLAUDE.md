@@ -122,6 +122,8 @@ npm test             # Run test suite (tsx)
 - `setup.sh harden-sshd` — installs fixed known-safe `/etc/ssh/sshd_config.d/99-cakeagent-hardening.conf` (no user input — prevents foot-gun directives), validates via `sshd -t`, reverts on failure, reloads sshd. Arbitrary sshd_config writes never allowed. **Checks for existing `authorized_keys` before disabling password auth to prevent lockout.**
 - Podman (rootless) is the container runtime, not Docker — the agent never joins the `docker` group (root-equivalent) and never runs a privileged daemon.
 - `systemctl reload ssh` allowed — ssh.service ExecReload runs `sshd -t` before HUP. `stop`/`restart`/`disable`/`enable`/`mask` on ssh/sshd/networking blocked. `systemctl * ssh.socket` also blocked.
+- **Checks fail closed**: Claude Code runs the tool when a hook throws, so every PreToolUse hook is wrapped (`closed` in hooks.ts) and answers deny; a failed taint check counts as outside content
+- **Checks stay quick**: they run in the bot's process, which the watchdog ends after 60 s. Outside text only goes through patterns whose time grows with its length (`tests/slow-input.test.ts`); one command gets 20,000 path lookups (`PathLookup`)
 - 7 PreToolUse matcher groups + PostToolUse and PostToolUseFailure (taint) + SubagentStart + PreCompact:
   - Global allowlist for constrained runs (memory extraction, system tasks)
   - Bash: ~85 deny patterns covering `sudo`, shell injection, sensitive reads, destructive writes, `/proc`/`/dev` secrets, Unicode/control-char bypasses. Commands normalized (quotes/backslashes removed, newlines folded).
