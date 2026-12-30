@@ -149,11 +149,14 @@ test('update_settings: model takes a known model or, with OpenRouter, its id', a
   const t = await toolIn('update_settings', true);
   const { loadSettings } = await import('../src/store.js');
   const base = process.env.ANTHROPIC_BASE_URL;
-  ctx.after(() => { if (base === undefined) delete process.env.ANTHROPIC_BASE_URL; else process.env.ANTHROPIC_BASE_URL = base; });
+  const realFetch = globalThis.fetch;
+  ctx.after(() => { globalThis.fetch = realFetch; if (base === undefined) delete process.env.ANTHROPIC_BASE_URL; else process.env.ANTHROPIC_BASE_URL = base; });
+  globalThis.fetch = async () => Response.json({ data: [{ id: 'deepseek/deepseek-v4', name: 'DeepSeek', context_length: 1e6, pricing: { prompt: '0', completion: '0' }, supported_parameters: ['tools'], architecture: { output_modalities: ['text'] } }] });
   delete process.env.ANTHROPIC_BASE_URL;
-  assert.match(await t.call({ key: 'model', value: 'deepseek/deepseek-v4' }), /Invalid/, 'another backend would silently use the default');
+  assert.match(await t.call({ key: 'model', value: 'deepseek/deepseek-v4' }), /needs OpenRouter/, 'another backend would silently use the default');
   process.env.ANTHROPIC_BASE_URL = 'https://openrouter.ai/api';
-  assert.doesNotMatch(await t.call({ key: 'model', value: 'deepseek/deepseek-v4' }), /Invalid/);
+  assert.match(await t.call({ key: 'model', value: 'deepseek/made-up' }), /has no model/);
+  await t.call({ key: 'model', value: 'deepseek/deepseek-v4' });
   assert.equal(loadSettings().model, 'deepseek/deepseek-v4');
   assert.match(await t.call({ key: 'model', value: 'gpt; rm -rf /' }), /Invalid/);
   assert.equal(loadSettings().model, 'deepseek/deepseek-v4');

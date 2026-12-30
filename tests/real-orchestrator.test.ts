@@ -81,15 +81,26 @@ async function removeDir(dir: string): Promise<void> {
   }
 }
 
-function boot(dir: string, port: number): { child: ChildProcess; output: () => string } {
+/** `openRouter`: the port of a stand-in for openrouter.ai. */
+function boot(dir: string, port: number, openRouter?: number): { child: ChildProcess; output: () => string } {
   const preload = join(dir, 'preload.mjs');
   writeFileSync(preload, `
+import http from 'node:http';
+import https from 'node:https';
+import { syncBuiltinESMExports } from 'node:module';
+const openRouter = ${openRouter ?? 0};
+if (openRouter) {
+  const realRequest = https.request;
+  https.request = (o, cb) => (o.host === 'openrouter.ai' ? http.request({ ...o, host: '127.0.0.1', port: openRouter }, cb) : realRequest(o, cb));
+  syncBuiltinESMExports();
+}
 const base = 'http://127.0.0.1:${port}';
 const real = globalThis.fetch;
 globalThis.fetch = (input, init) => {
   const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
   if (url.startsWith('http://127.0.0.1:')) return real(input, init);
   if (url.startsWith('https://api.telegram.org/')) return real(base + url.slice('https://api.telegram.org'.length), init);
+  if (openRouter && url.startsWith('https://openrouter.ai/')) return real('http://127.0.0.1:' + openRouter + url.slice('https://openrouter.ai'.length), init);
   return Promise.reject(new Error('blocked in test: ' + url));
 };
 `);
@@ -403,6 +414,88 @@ test('orchestrator: a project step, its buttons, a meeting brief and an edited d
   tg.message(OWNER, 'say Saturday instead');
   await wait('draft in the chat run', () => run('say Saturday instead'));
   assert.match(run('say Saturday instead')!.body, /replyToUid 12[\s\S]*UNTRUSTED DRAFT[\s\S]*Friday works\./);
+
+  app.child.kill('SIGTERM');
+  assert.equal(await new Promise<number | null>(r => app.child.on('exit', r)), 0, app.output().slice(-2000));
+});
+
+test('orchestrator: the owner switches to OpenRouter, picks a model, and goes back to Claude', { timeout: 90_000 }, async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'cake-e2e-'));
+  const tg = fakeTelegram();
+  await new Promise<void>(r => tg.server.listen(0, '127.0.0.1', r));
+  const claude = await fakeProvider();
+  const GOOD = 'sk-or-v1-good-key', KIMI = 'moonshotai/kimi-k3';
+  const router = await fakeProvider([], undefined, (url, headers) => {
+    if (url === '/api/v1/key') return headers.authorization === `Bearer ${GOOD}` ? { data: { usage_daily: 0.42, usage_monthly: 3, limit_remaining: 7 } } : { status: 401, data: null };
+    if (url === '/api/v1/models') return { data: [{ id: KIMI, name: 'Kimi K3', created: 1, context_length: 262144, pricing: { prompt: '0.0000005', completion: '0.000002' }, supported_parameters: ['tools'], architecture: { output_modalities: ['text'] } }] };
+    return undefined;
+  });
+  t.after(() => { for (const s of [tg.server, claude.server, router.server]) { s.closeAllConnections(); s.close(); } return removeDir(dir); });
+  existingInstall(dir, `CLAUDE_CODE_OAUTH_TOKEN=sk-ant-oat01-own\nANTHROPIC_BASE_URL=http://127.0.0.1:${claude.port}\n`);
+  // The subscription is nearly used up: background work waits for its reset.
+  const store = await import('../src/store.js');
+  store.initDb(join(dir, 'data'));
+  store.setKv('background:pause', JSON.stringify({ reason: '91% of your weekly limit', until: Date.now() + 86_400_000 }));
+  store.closeDb();
+  const app = boot(dir, (tg.server.address() as { port: number }).port, router.port);
+  t.after(() => { if (app.child.exitCode === null) app.child.kill('SIGKILL'); });
+  const wait = <T>(what: string, fn: () => T | undefined | false) => waitFor(what, fn, 25_000).catch(e => { throw new Error(`${e.message}\n${app.output().slice(-3000)}`); });
+  const sent = (re: RegExp) => tg.calls.filter(c => c.method === 'sendMessage' && re.test(c.body.text ?? ''));
+  const runs = (p: typeof claude) => p.seen.filter(s => s.method === 'POST' && s.url.includes('/messages'));
+  const db = new Database(join(dir, 'data/store.db'), { readonly: true });
+  t.after(() => { db.close(); });
+  const kv = (key: string) => (db.prepare('SELECT value FROM kv WHERE key = ?').get(key) as { value: string } | undefined)?.value;
+
+  await wait('boot', () => tg.calls.some(c => c.method === 'setMyCommands'));
+  tg.message(OWNER, 'first question');
+  await wait('answer from Claude', () => sent(/^hello$/).length === 1);
+  assert.equal(runs(router).length, 0);
+
+  // A wrong key changes nothing.
+  tg.button('provider:openrouter', 700);
+  await wait('question for the key', () => sent(/Send me your OpenRouter key/).length === 1);
+  tg.message(OWNER, 'sk-or-v1-wrong-key');
+  await wait('refusal', () => sent(/refused that key\. Nothing changed/).length === 1);
+  assert.ok(!kv('model:provider'));
+  tg.button('provider:openrouter', 700);
+  await wait('question again', () => sent(/Send me your OpenRouter key/).length === 2);
+  tg.message(OWNER, GOOD);
+  await wait('switched', () => sent(/I now answer through OpenRouter/).length === 1);
+  await wait('menu', () => tg.calls.find(c => c.method === 'editMessageText' && c.body.message_id === 700 && /Through: OpenRouter/.test(c.body.text)));
+  assert.equal(tg.calls.filter(c => c.method === 'deleteMessage').length, 2, 'both keys deleted from the chat');
+  assert.equal(kv('background:pause'), '', 'the pause was about the subscription');
+  assert.ok(!JSON.stringify(db.prepare('SELECT * FROM messages').all()).includes('sk-or-v1'));
+
+  tg.message(OWNER, '/model kimi');
+  const list = await wait('models', () => sent(/Prices per million/)[0]);
+  assert.equal(list.body.reply_markup.inline_keyboard[0][0].callback_data, `mdl:${KIMI}`);
+  tg.button(`mdl:${KIMI}`, 701);
+  await wait('model chosen', () => tg.calls.find(c => c.method === 'editMessageText' && c.body.message_id === 701 && c.body.text.includes(KIMI)));
+
+  tg.message(OWNER, 'second question');
+  await wait('answer through OpenRouter', () => sent(/^hello$/).length === 2);
+  const call = runs(router).find(s => s.body.includes('second question'))!;
+  assert.equal(call.url.split('?')[0], '/api/v1/messages');
+  assert.equal(call.headers.authorization, `Bearer ${GOOD}`);
+  assert.ok(!JSON.stringify(call.headers).includes('sk-ant-oat01'), 'the subscription stays here');
+  assert.ok(!call.body.includes('first question'), 'a new conversation');
+  const req = JSON.parse(call.body) as { model: string; tools: Array<{ name: string; defer_loading?: boolean }> };
+  assert.equal(req.model, KIMI);
+  assert.ok(req.tools.some(x => x.name === 'mcp__cakeagent__task_add') && !req.tools.some(x => x.defer_loading || x.name === 'ToolSearch'), 'every tool is described');
+  t.diagnostic(`request with every tool: ${Math.round(call.body.length / 1000)} KB, ${req.tools.length} tools`);
+
+  tg.message(OWNER, '/usage');
+  await wait('real figures', () => sent(/\$0\.42 today, \$3\.00 this month, \$7\.00 left/).length === 1);
+  tg.button('provider:own', 700);
+  await wait('back', () => sent(/Back to your own Claude access/).length === 1);
+  const before = runs(router).length;
+  tg.message(OWNER, 'third question');
+  await wait('answer from Claude again', () => sent(/^hello$/).length === 3);
+  const last = runs(claude).find(s => s.body.includes('third question'))!;
+  assert.equal((JSON.parse(last.body) as { model: string }).model, 'claude-sonnet-5-6');
+  assert.equal(last.headers.authorization, 'Bearer sk-ant-oat01-own');
+  assert.equal(runs(router).length, before);
+  assert.doesNotMatch(app.output(), /sk-or-v1|sk-ant-oat01/, 'no key in the log');
 
   app.child.kill('SIGTERM');
   assert.equal(await new Promise<number | null>(r => app.child.on('exit', r)), 0, app.output().slice(-2000));

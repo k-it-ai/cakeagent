@@ -1,6 +1,6 @@
 import Database from 'better-sqlite3';
 import { writeFileSync, existsSync, mkdirSync, renameSync, unlinkSync } from 'node:fs';
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import type { IncomingMessage, ScheduledTask, CakeSettings } from './types.js';
 import {
@@ -273,13 +273,18 @@ export function searchMessages(
 
 // --- Sessions ---
 
-/** The chat's Claude Code session id ('' after /reset). */
+/** The chat's Claude Code session id; after newConversation() a "new:" mark. */
 export function getSession(): string | null {
   return getKv('session');
 }
 
 export function setSession(sessionId: string): void {
   setKv('session', sessionId);
+}
+
+/** The next message starts a new conversation (/reset, another provider). Its own mark, so a run already under way cannot bring the old one back. */
+export function newConversation(): void {
+  setSession(`new:${randomUUID()}`);
 }
 
 /** Save a run's new session only if the chat still uses the one it started from (a /reset meanwhile wins). */

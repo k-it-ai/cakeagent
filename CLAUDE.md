@@ -28,8 +28,9 @@ src/stt.ts          — Speech recognition as a process of its own (env: only PA
 src/types.ts        — Shared types + validation constants
 src/security.ts     — URL/IP validation, canonicalPath, safeFetch/readLimited, no-follow file reads, writeShared (files the agent may read)
 src/scheduler.ts    — nextRunOf (one place for cron/interval/once), advanceScheduledTask
-src/provider.ts     — Auth provider detection (subscription / API key / OpenRouter), model ids, child env
-src/keyrelay.ts     — Loopback model-key relay: per-run token for Claude Code, real key added in the orchestrator
+src/provider.ts     — Auth provider detection (subscription / API key / OpenRouter), model ids, child env (pure; no storage)
+src/settings.ts     — /settings menu, provider switch (`modelEnv()`: .env or OpenRouter with the key from the vault), /model: OpenRouter's model list, search, prices
+src/keyrelay.ts     — Loopback model-key relay: per-run token for Claude Code (each run keeps the provider it started with), real key added in the orchestrator
 src/usage.ts        — Usage log, rate-limit windows, 80% warn / 90% pause, /usage report, lanes type
 src/approvals.ts    — Telegram approval cards (ap:<id>:y|n), 10-min timeout, ask_owner tool
 src/policy.ts       — Taint sources, Bash/MCP approval rules
@@ -97,6 +98,9 @@ npm test             # Run test suite (tsx)
 - Two lanes: `chat` and `background` (one run each at a time); `/stop` aborts all runs, `/pause` holds background work. The bot's own small jobs (triage, drafts, memory, mail invoices) take turns through `helperTurn` in index.ts; never await one from inside a run
 - Small servers (below 1.8 GB of memory, or `SMALL_SERVER=1`): tasks and helper jobs start only while nothing else runs; the chat never waits. The installer offers a 2 GB swap file when there is none
 - Settings hot-reloaded from `data/settings.json` per invocation
+- Who answers: always ask `activeProvider()` / `modelEnv()` (settings.ts), never `process.env`; .env holds the installation's provider, KV `model:provider` = `openrouter` the owner's switch
+- Models other than Claude cannot read `tool_reference`: `providerEnv()` sets `ENABLE_TOOL_SEARCH=false` for them, so every tool is described in each request (~95 KB)
+- Another provider or vendor means `newConversation()` (thinking blocks belong to one account and model)
 - Cron scheduling via `src/cron.ts` — 5-field cron expressions
 - System tasks (morning check-in, evening note, dream) created on first boot via `ensureSystemTasks()` in index.ts; prompts updated on code change
 - Auto memory extraction runs every N conversations — a silent background run (memory tools only), queued after the answer, never awaited by the chat; `/stop` ends it
@@ -166,6 +170,7 @@ npm test             # Run test suite (tsx)
 - **Mail triage** is a tool-less run on the fast model; output clamped to known uids/labels; parcel and booking fields checked one by one (`parseParcel`, `parseBooking`)
 - **Document scan**: constrained run, `Read` only, and only of that file (or no tools for PDF text), fast model then strong; output parsed and sanitised field by field (`parseExtraction`); document text fenced as data
 - **Model key relay**: Claude Code gets `ANTHROPIC_BASE_URL=http://127.0.0.1:<port>` and a random per-run token in the provider's credential variable; `src/keyrelay.ts` checks the token, passes on model paths only, swaps in the real key and streams the provider's answer. Tokens die with the run; only `HEAD /api/hello` is answered without one. Without privsep the same uid could still read the orchestrator's environ (hook rules block the obvious reads)
+- **Provider switch**: only the owner's tap in `/settings` (never a tool, never on a reached limit, since OpenRouter costs money); the key is captured like a secret and checked at `/api/v1/key` before the switch; without it .env's provider answers; the subscription token never goes to OpenRouter; a restore keeps this server's choice; with a `:free` model the helper jobs use it too (`helperModel`)
 - **Vault**: AES-256-GCM, key from `$CREDENTIALS_DIRECTORY/cakeagent-vault` (systemd-creds encrypted when available); addresses, API keys (`secret.<name>`) and website logins (`login.<site>`)
 - **Secret capture**: `ask_secret` arms a per-chat capture; the next main-chat message is intercepted in `handleUpdate` before storage/agent, deleted from Telegram, validated, stored in the vault. Any `/command` ends capture (`/cancel` swallowed, others still run). `setup.sh secret <name>` is the SSH alternative (.env, root 600)
 - **Logins**: `fill_secret` only types `login:<site>` when the page URL is https on that site and the field belongs to the page itself, not to a frame from another site (`ownField`; hand-off answers too); `capture_secret` needs an approval card; all browser output is scrubbed of stored secret values; no model screenshots of a page where a password or hand-off answer was typed

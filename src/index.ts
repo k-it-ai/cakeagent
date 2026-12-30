@@ -5,7 +5,7 @@ import { createTools, isAllowedOutboundFile } from './tools.js';
 import { createHooks } from './hooks.js';
 import { runAgent, StoppedError } from './agent.js';
 import type { RunUsage } from './agent.js';
-import { detectProvider } from './provider.js';
+import { activeProvider, modelCommand, openRouterKey, openRouterSpend, settingsView, useProvider } from './settings.js';
 import {
   recordRun, recordRateLimit, checkBudget, alertText, resetMs, usageReport,
   getPause, setPause, clearPause,
@@ -22,7 +22,7 @@ import { browserTools, maybeRefreshBrowser, stopBrowser } from './browser.js';
 import { closeRelays, mcpUser } from './mcpproxy.js';
 import { ruleEntries, ruleTools, rulesText, useStanding } from './rules.js';
 import { personaTools, pickAvatar } from './persona.js';
-import { secretTools, initSecretCapture, interceptSecret, cancelAllCaptures } from './secrets.js';
+import { secretTools, initSecretCapture, interceptSecret, cancelAllCaptures, requestSecret } from './secrets.js';
 import { initVoice, transcribeAudio, synthesizeSpeech, voiceReady, edgeTtsOutdated, installEdgeTts } from './voice.js';
 import { createTelegramChannel, acquireTelegramLock } from '../channels/telegram.js';
 import { log } from './logger.js';
@@ -35,7 +35,7 @@ import { join, resolve } from 'node:path';
 import type { BotCommand, Button, RunState, TelegramUpdate, CakeSettings, IncomingMessage, ScheduledTask, Config } from './types.js';
 import { heldMs, endOwnerWaits, discardPending } from './types.js';
 import {
-  DEFAULT_SETTINGS, VALID_MODELS, VALID_THINKING_LEVELS, INJECTION_PATTERNS,
+  DEFAULT_SETTINGS, VALID_THINKING_LEVELS, INJECTION_PATTERNS,
   createRunState, redactSecrets,
 } from './types.js';
 import { advanceScheduledTask, nextRunOf } from './scheduler.js';
@@ -58,7 +58,7 @@ import type { CalendarEvent } from './connectors/calendar.js';
 import { handleUnsubscribe, initUnsubscribe, newslettersView, unsubscribeTools } from './unsubscribe.js';
 import { startWatchers, watchTools, handleFeedback, triagePrompt, parseTriage } from './watchers.js';
 import type { MailCandidate } from './watchers.js';
-import { FAST_MODEL, DEFAULT_MODEL } from './provider.js';
+import { FAST_MODEL, DEFAULT_MODEL, MODELS, helperModel, providerModelId } from './provider.js';
 import { scanDocument, pdfTextLayer } from './scan.js';
 import { confirmationLine, handleReceiptButton, initReceiptCards, receiptReminders } from './receipts.js';
 import type { ModelTier } from './scan.js';
@@ -262,6 +262,7 @@ const COMMANDS: BotCommand[] = [
   { command: 'resume', description: 'Resume background tasks' },
   { command: 'backup', description: 'Backup status; "/backup now" runs one, "/backup check" test-reads it' },
   { command: 'settings', description: 'Settings menu' },
+  { command: 'model', description: 'The model that answers; "/model opus" changes it' },
   { command: 'skills', description: 'Installed skills' },
   { command: 'reset', description: 'Start a new conversation (memory is kept)' },
   { command: 'update', description: 'See what is new, then update' },
@@ -456,9 +457,7 @@ async function handleSettingsCallback(data: string, settings: CakeSettings, chat
   const [key, val] = data.split(':');
   let systemTasksChanged = false;
 
-  if (key === 'model' && VALID_MODELS.has(val)) {
-    settings.model = val;
-  } else if (key === 'thinking' && VALID_THINKING_LEVELS.has(val)) {
+  if (key === 'thinking' && VALID_THINKING_LEVELS.has(val)) {
     settings.thinkingLevel = val;
   } else if (key === 'morningCheckin') {
     settings.morningCheckinCron = settings.morningCheckinCron ? '' : DEFAULT_SETTINGS.morningCheckinCron;
@@ -483,6 +482,40 @@ async function handleSettingsCallback(data: string, settings: CakeSettings, chat
     await telegram.send(chatId, `Settings update failed: ${(err as Error).message.slice(0, 200)}`).catch(() => {});
   }
   return settings;
+}
+
+/** The owner's tap in /settings. True once the provider changed. */
+async function switchProvider(chatId: string, to: 'own' | 'openrouter'): Promise<boolean> {
+  const before = activeProvider();
+  if (to === 'openrouter') {
+    let key: Awaited<ReturnType<typeof openRouterKey>>;
+    try {
+      key = await openRouterKey();
+      if (key !== 'ok') {
+        if (key === 'refused') await telegram.send(chatId, 'OpenRouter refuses the key I have.');
+        const got = await requestSecret(chatId, 'openrouter_api_key', 'OpenRouter key', 'Create it at openrouter.ai/keys. You can give it a spending limit there.');
+        if (got !== 'saved') return false;
+        key = await openRouterKey();
+      }
+    } catch (err) {
+      await telegram.send(chatId, `I could not check the key: ${redactSecrets((err as Error).message).slice(0, 150)}. Nothing changed; try again in a minute.`);
+      return false;
+    }
+    if (key !== 'ok') {
+      await telegram.send(chatId, 'OpenRouter refused that key. Nothing changed. ' + (process.env.OPENROUTER_API_KEY
+        ? 'The key set on the server comes first; renew it there: `sudo bash /usr/local/lib/cakeagent/setup.sh secret openrouter_api_key`'
+        : 'Tap OpenRouter again to send another one.'));
+      return false;
+    }
+  }
+  useProvider(to);
+  // A pause until the subscription's limit resets says nothing about the other provider.
+  if (getPause()?.until) { clearPause(); drain(); }
+  if (activeProvider() === before) return false;
+  await telegram.send(chatId, to === 'openrouter'
+    ? '✅ I now answer through OpenRouter. *Every message and background task costs money there*, see /usage. Choose the model with /model. A new conversation starts; my memory stays.'
+    : '✅ Back to your own Claude access. A new conversation starts; my memory stays.');
+  return true;
 }
 
 function runCmd(cmd: string, args: string[], opts?: { env?: NodeJS.ProcessEnv; timeout?: number }): Promise<string> {
@@ -581,7 +614,7 @@ async function handleChatCommand(cmd: string, chatId: string): Promise<boolean> 
       const uptime = Math.floor((Date.now() - startTime) / 60_000);
       const s = store.loadSettings();
       await telegram.send(chatId,
-        `*cakeagent*\nModel: \`${s.model}\`\nThinking: \`${s.thinkingLevel}\`\n` +
+        `*cakeagent*\nModel: \`${providerModelId(s.model, activeProvider())}\`\nThinking: \`${s.thinkingLevel}\`\n` +
         `Active tasks: ${store.countActiveSchedules()}\n` +
         `Skills: ${Object.keys(store.loadSkillIndex()).length}\n` +
         `Voice in: ${s.voiceReceive ? 'on' : 'off'} | out: ${s.voiceSend ? 'on' : 'off'}\n` +
@@ -590,7 +623,11 @@ async function handleChatCommand(cmd: string, chatId: string): Promise<boolean> 
       return true;
     }
     case 'usage': {
-      await telegram.send(chatId, usageReport(detectProvider(), store.loadSettings()));
+      const provider = activeProvider();
+      const report = usageReport(provider, store.loadSettings());
+      // Not awaited: OpenRouter's own numbers can take a moment.
+      if (provider === 'openrouter') aside(openRouterSpend().catch(() => '').then(spend => telegram.send(chatId, spend ? `${report}\n${spend}` : report)), 'Usage');
+      else await telegram.send(chatId, report);
       return true;
     }
     case 'rules': {
@@ -642,12 +679,15 @@ async function handleChatCommand(cmd: string, chatId: string): Promise<boolean> 
       return true;
     }
     case 'settings': {
-      const s = store.loadSettings();
-      await telegram.sendSettingsKeyboard(chatId, s);
+      await sendView(chatId, settingsView(store.loadSettings()));
+      return true;
+    }
+    case 'model': {
+      aside(modelCommand(cmd.replace(/^\S+/, '')).then(v => sendView(chatId, v)), 'Model choice');
       return true;
     }
     case 'reset': {
-      store.setSession('');
+      store.newConversation();
       await telegram.send(chatId, 'Session reset.');
       return true;
     }
@@ -1343,7 +1383,7 @@ function maybeFollowUp(): void {
 async function triageMail(items: MailCandidate[], s: CakeSettings) {
   try {
     const result = await helperTurn(() => internalRun('mail triage', [], triagePrompt(items, ownerProfile()),
-      { ...s, model: FAST_MODEL, thinkingLevel: 'off', agentTimeoutMs: 120_000 }));
+      { ...s, model: helperModel(FAST_MODEL, s.model), thinkingLevel: 'off', agentTimeoutMs: 120_000 }));
     return parseTriage(result, items.map(i => i.uid));
   } catch (err) {
     log.warn({ context: 'watch-mail', err: (err as Error).message }, 'Triage run failed');
@@ -1355,8 +1395,9 @@ async function triageMail(items: MailCandidate[], s: CakeSettings) {
 // A constrained run: fast model first, strong model only when fields are
 // missing. Read is the only tool, and only for the one file.
 function extractDocument(tier: ModelTier, prompt: string, readPath: string | null): Promise<string> {
+  const s = store.loadSettings();
   return internalRun('document scan', readPath ? ['Read'] : [], prompt,
-    { ...store.loadSettings(), model: tier === 'fast' ? FAST_MODEL : DEFAULT_MODEL, thinkingLevel: 'off', agentTimeoutMs: 180_000 }, readPath ?? undefined);
+    { ...s, model: helperModel(tier === 'fast' ? FAST_MODEL : DEFAULT_MODEL, s.model), thinkingLevel: 'off', agentTimeoutMs: 180_000 }, readPath ?? undefined);
 }
 
 const downloadsDir = join(config.dataDir, 'downloads');
@@ -1660,9 +1701,30 @@ async function handleUpdate(update: TelegramUpdate) {
       return;
     }
     await telegram.answerCallback(cq.id);
-    if (!/^(model|thinking|voiceReceive|voiceSend|morningCheckin|eveningNote):/.test(cq.data)) return;
-    const updated = await handleSettingsCallback(cq.data, store.loadSettings(), cq.chatId);
-    await telegram.updateSettingsKeyboard(cq.chatId, cq.messageId, updated);
+    const showSettings = async (s = store.loadSettings()) => {
+      const v = settingsView(s);
+      await telegram.editMessage(cq.chatId, cq.messageId, v.text, v.buttons);
+    };
+    if (cq.data === 'provider:own' || cq.data === 'provider:openrouter') {
+      aside(switchProvider(cq.chatId, cq.data === 'provider:own' ? 'own' : 'openrouter').then(changed => (changed ? showSettings() : undefined)), 'Provider switch');
+      return;
+    }
+    if (cq.data === 'model:other') {
+      aside(modelCommand('').then(v => sendView(cq.chatId, v)), 'Model choice');
+      return;
+    }
+    if (/^mdl:/.test(cq.data)) {
+      aside(modelCommand(cq.data.slice(4)).then(v => telegram.editMessage(cq.chatId, cq.messageId, v.text, v.buttons)), 'Model choice');
+      return;
+    }
+    const claude = (Object.keys(MODELS) as Array<keyof typeof MODELS>).find(name => cq.data === `model:${MODELS[name]}`);
+    if (claude) {
+      await modelCommand(claude);
+      await showSettings();
+      return;
+    }
+    if (!/^(thinking|voiceReceive|voiceSend|morningCheckin|eveningNote):/.test(cq.data)) return;
+    await showSettings(await handleSettingsCallback(cq.data, store.loadSettings(), cq.chatId));
     return;
   }
 

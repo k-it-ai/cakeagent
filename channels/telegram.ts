@@ -1,10 +1,9 @@
-import type { Channel, TelegramUpdate, BotCommand, CakeSettings, Button, SendOptions } from '../src/types.js';
+import type { Channel, TelegramUpdate, BotCommand, Button, SendOptions } from '../src/types.js';
 import { MAIL_ALERT_ICON, MAX_CARD_TEXT } from '../src/types.js';
 import { linkSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import { basename, extname } from 'node:path';
 import { log } from '../src/logger.js';
-import { MODELS } from '../src/provider.js';
 import { readBytesNoFollow, readLimited } from '../src/security.js';
 
 /** Acquire a single-instance lock for the given bot token.
@@ -181,40 +180,6 @@ function buildButtons(rows: Button[][]): any {
   };
 }
 
-const settingsText = (s: CakeSettings) =>
-  `⚙️ <b>Settings</b>\nModel: <code>${s.model}</code>\nThinking: <code>${s.thinkingLevel}</code>`;
-
-function buildSettingsKeyboard(settings: CakeSettings): any {
-  const btn = (label: string, data: string) => ({ text: label, callback_data: data });
-  const mark = (active: boolean, label: string) => active ? `${label} ✓` : label;
-  const isModel = (m: string) => settings.model.includes(m);
-  const isThink = (t: string) => settings.thinkingLevel === t;
-
-  return {
-    inline_keyboard: [
-      [
-        btn(mark(isModel('haiku'), 'Haiku'), `model:${MODELS.haiku}`),
-        btn(mark(isModel('sonnet'), 'Sonnet'), `model:${MODELS.sonnet}`),
-        btn(mark(isModel('opus'), 'Opus'), `model:${MODELS.opus}`),
-      ],
-      [
-        btn(mark(isThink('off'), 'Think: Off'), 'thinking:off'),
-        btn(mark(isThink('low'), 'Low'), 'thinking:low'),
-        btn(mark(isThink('medium'), 'Med'), 'thinking:medium'),
-        btn(mark(isThink('high'), 'High'), 'thinking:high'),
-      ],
-      [
-        btn(mark(settings.voiceReceive, 'Voice In'), 'voiceReceive:toggle'),
-        btn(mark(settings.voiceSend, 'Voice Out'), 'voiceSend:toggle'),
-      ],
-      [
-        btn(mark(!!settings.morningCheckinCron, 'Morning Brief'), 'morningCheckin:toggle'),
-        btn(mark(!!settings.eveningNoteCron, 'Evening Note'), 'eveningNote:toggle'),
-      ],
-    ],
-  };
-}
-
 /** One update from the owner's private chat; null for anything else. */
 function toUpdate(u: any, ownerChatId: string): TelegramUpdate | null { // eslint-disable-line @typescript-eslint/no-explicit-any
   const cq = u.callback_query;
@@ -377,25 +342,6 @@ export function createTelegramChannel(
       if (!res.ok) throw new Error(`File download failed: HTTP ${res.status}`);
       if (!res.body) throw new Error('Telegram file response had no body');
       return readLimited(res, MAX_FILE_SIZE);
-    },
-
-    async sendSettingsKeyboard(chatId: string, settings: CakeSettings): Promise<void> {
-      await tg(token, 'sendMessage', {
-        chat_id: chatId,
-        text: settingsText(settings),
-        parse_mode: 'HTML',
-        reply_markup: buildSettingsKeyboard(settings),
-      });
-    },
-
-    async updateSettingsKeyboard(chatId: string, messageId: number, settings: CakeSettings): Promise<void> {
-      await tg(token, 'editMessageText', {
-        chat_id: chatId,
-        message_id: messageId,
-        text: settingsText(settings),
-        parse_mode: 'HTML',
-        reply_markup: buildSettingsKeyboard(settings),
-      }).catch(err => log.error({ context: 'telegram', err: err.message }, 'Settings keyboard update failed'));
     },
 
     async answerCallback(callbackId: string, text?: string): Promise<void> {

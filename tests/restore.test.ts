@@ -119,6 +119,7 @@ test('restore: full round trip onto a new server', { skip: !hasRestic && 'restic
     assert.ok(initVault(data1));
     vaultSet('address.home', 'address', 'Main St 1');
     setKv('config:RCLONE_REMOTE', 'old-remote');
+    setKv('model:provider', 'openrouter');
     const b = await runBackup(root1, data1);
     assert.ok(b.ok, b.error);
     closeDb();
@@ -153,6 +154,7 @@ test('restore: full round trip onto a new server', { skip: !hasRestic && 'restic
     assert.ok(initVault(data2));
     assert.equal(vaultGet('address.home')?.value, 'Main St 1', 'vault readable with the new key');
     assert.equal(getKv('config:RCLONE_REMOTE'), 'cloud');
+    assert.equal(getKv('model:provider'), '', 'a backup does not switch to a provider that costs money');
     assert.equal(getKv('tg_offset'), '4242');
     assert.match(takeRestoreNote() ?? '', /Restored the backup/);
     assert.equal(takeRestoreNote(), null, 'note sent once');

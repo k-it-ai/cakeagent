@@ -19,6 +19,7 @@ import { NOT_BACKED_UP, backupConfigured, claimBackupLock, releaseBackupLock, re
 import { closeDb, getDb, getKv, logAudit, setKv } from './store.js';
 import { configValue, setConfig } from './secrets.js';
 import { readKeyFile, reencryptVault } from './vault.js';
+import { PROVIDER_KEY } from './settings.js';
 import { requestApproval } from './approvals.js';
 import { log } from './logger.js';
 import type { RunState } from './types.js';
@@ -30,8 +31,8 @@ const PRE_DAYS = 7;
 /** Top-level entries of data/ a restore leaves alone. */
 const KEEP_DATA = new Set([...NOT_BACKED_UP, 'backup', 'rclone', 'downloads', 'vault.key']);
 /** Settings carried over from the running server into the restored database. */
-const KEEP_KV = ['tg_offset', 'config:RCLONE_REMOTE', 'config:RCLONE_PROVIDER', 'config:RCLONE_READONLY', 'drive:connected_at', 'drive:reminded_at', 'config:BACKUP_REPO'];
-const KEEP_VAULT = ['secret.restic_password'];
+const KEEP_KV = ['tg_offset', 'config:RCLONE_REMOTE', 'config:RCLONE_PROVIDER', 'config:RCLONE_READONLY', 'drive:connected_at', 'drive:reminded_at', 'config:BACKUP_REPO', PROVIDER_KEY];
+const KEEP_VAULT = ['secret.restic_password', 'secret.openrouter_api_key'];
 
 export interface Snapshot { id: string; time: string; host: string; paths: string[] }
 
@@ -93,7 +94,11 @@ function prepareDatabase(dbPath: string, oldKey: Buffer | null, done: { snapshot
     const hasKv = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'kv'").get();
     if (!hasKv) throw new Error('The backup has no CakeAgent database.');
     const setKvIn = db.prepare('INSERT INTO kv (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value');
-    for (const k of KEEP_KV) { const v = getKv(k); if (v !== null) setKvIn.run(k, v); }
+    for (const k of KEEP_KV) {
+      // Never set here: a backup must not switch this server to a paid provider.
+      const v = getKv(k) ?? (k === PROVIDER_KEY ? '' : null);
+      if (v !== null) setKvIn.run(k, v);
+    }
     const hasVault = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'vault'").get();
     if (hasVault) {
       // Rows are already encrypted with this server's key: copy them as they are.
