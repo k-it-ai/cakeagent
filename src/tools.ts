@@ -7,9 +7,10 @@ import * as store from './store.js';
 import * as memory from './memory.js';
 import { writeAtomic } from './store.js';
 import type { RunState, CakeSettings } from './types.js';
-import { OPENROUTER_SLUG_RE, detectProvider } from './provider.js';
+import { OPENROUTER_SLUG_RE } from './provider.js';
+import { modelChanged, modelProblem } from './settings.js';
 import {
-  CakeSettingsSchema, DEFAULT_SETTINGS, VALID_MODELS, MAX_SKILL_BYTES, sanitizeMemory,
+  CakeSettingsSchema, DEFAULT_SETTINGS, MAX_SKILL_BYTES, sanitizeMemory,
 } from './types.js';
 import { parseCronExpression, cronToHuman } from './cron.js';
 import { isoTimestamp, nextRunOf } from './scheduler.js';
@@ -690,14 +691,16 @@ export function createTools(
             return text(`Invalid value for ${args.key}: ${message}`);
           }
 
-          if (k === 'model' && OPENROUTER_SLUG_RE.test(parsed as string) && detectProvider() !== 'openrouter') {
-            return text(`Invalid model. An id like vendor/model needs OpenRouter. Valid: ${[...VALID_MODELS].join(', ')}`);
+          if (k === 'model' && OPENROUTER_SLUG_RE.test(parsed as string)) {
+            const problem = await modelProblem(parsed as string).catch((err: Error) => `Could not check the model: ${err.message.slice(0, 100)}`);
+            if (problem) return text(problem);
           }
           if ((k === 'usageWarnPercent' || k === 'usagePausePercent') && validation.data.usageWarnPercent >= validation.data.usagePausePercent) {
             return text(`usageWarnPercent (${validation.data.usageWarnPercent}) must stay below usagePausePercent (${validation.data.usagePausePercent}), or the warning never comes.`);
           }
 
           store.saveSettings(validation.data);
+          if (k === 'model') modelChanged(settings.model, validation.data.model);
           try {
             deps.onSettingsChanged?.();
           } catch (err) {

@@ -13,6 +13,8 @@ import { SPEECH_FILES } from '../src/stt.js';
 import { synthesizeSpeech, transcribeAudio, voiceReady } from '../src/voice.js';
 
 const dir = mkdtempSync(join(tmpdir(), 'cake-real-voice-'));
+// Its own temp folder: other test files record voice at the same time.
+process.env.TMPDIR = dir;
 const noFfmpeg = spawnSync('ffmpeg', ['-version']).error ? 'ffmpeg not installed' : false;
 const voiceDirs = () => readdirSync(tmpdir()).filter(n => n.startsWith('cakeagent-voice-'));
 

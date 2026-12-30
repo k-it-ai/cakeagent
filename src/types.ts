@@ -1,8 +1,6 @@
 import * as z from 'zod';
 import { DEFAULT_MODEL, VALID_MODELS, currentModel, isValidModel } from './provider.js';
 
-export { VALID_MODELS };
-
 // === Messages ===
 
 export interface IncomingMessage {
@@ -52,8 +50,6 @@ export interface Channel {
   startTyping(chatId: string): void;
   stopTyping(): void;
   downloadFile(fileId: string): Promise<Buffer>;
-  sendSettingsKeyboard(chatId: string, settings: CakeSettings): Promise<void>;
-  updateSettingsKeyboard(chatId: string, messageId: number, settings: CakeSettings): Promise<void>;
   answerCallback(callbackId: string, text?: string): Promise<void>;
   setCommands(commands: BotCommand[]): Promise<void>;
 }

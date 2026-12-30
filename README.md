@@ -7,7 +7,7 @@
 [![Build](https://github.com/k-it-ai/cakeagent/actions/workflows/build.yml/badge.svg)](https://github.com/k-it-ai/cakeagent/actions/workflows/build.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-A personal AI agent you can actually read — around 15,500 lines of TypeScript and 8 runtime dependencies.
+A personal AI agent you can actually read — around 15,700 lines of TypeScript and 8 runtime dependencies.
 
 CakeAgent connects Claude to Telegram and gives it tools, voice, scheduling, file access, web fetch, and code execution. On top of that it works like a secretary:
 
@@ -28,14 +28,14 @@ Runs as a single Node.js 22+ process under a dedicated system user. No web UI, n
 
 Open-source AI assistants have a bloat problem. The popular ones ship 400K+ lines of code, 50+ dependencies, WebSocket control planes, and custom plugin marketplaces — then get hit with critical RCE vulnerabilities and tens of thousands of exposed instances. Their plugin ecosystems? Some have been found to leak credentials.
 
-CakeAgent does little itself and lets the ecosystem do the rest. The entire codebase is ~15,500 lines. Integrations come from two open ecosystems — MCP (thousands of tool servers) and skills.sh (CLI knowledge packs). No custom plugin format, no marketplace.
+CakeAgent does little itself and lets the ecosystem do the rest. The entire codebase is ~15,700 lines. Integrations come from two open ecosystems — MCP (thousands of tool servers) and skills.sh (CLI knowledge packs). No custom plugin format, no marketplace.
 
 | | CakeAgent | Popular alternatives |
 |---|---|---|
-| **Source code** | ~15,500 LOC | 400K+ LOC, 50+ modules |
+| **Source code** | ~15,700 LOC | 400K+ LOC, 50+ modules |
 | **Dependencies** | 8 | 47+ direct |
 | **Open ports** | 0 | WebSocket, HTTP API |
-| **Telegram** | ~500 LOC raw `fetch()` | Framework + adapter |
+| **Telegram** | ~400 LOC raw `fetch()` | Framework + adapter |
 | **Integrations** | MCP + skills.sh | Custom plugin marketplace |
 | **Security** | 11 hook groups + hang watchdog + structured logging, ~85 deny patterns, shell commands, approvals and changes audited | Varies — some have critical RCEs |
 | **CVEs** | 0 | Multiple critical RCEs |
@@ -75,7 +75,7 @@ The setup script:
 4. Configures passwordless sudo for the root helper only (`setup.sh` with `apt-get`, `apt`, `systemctl`, `nft`, `iptables`, `ip6tables`, `ufw`, `firewall-cmd`, `fail2ban-client`, `netfilter-persistent`, `install-config`, `certbot` and a few more, which check their arguments); the bot runs it only after you approve
 5. Asks for your **Telegram bot token** — [get one from @BotFather](https://t.me/BotFather)
 6. Asks for your **Telegram user ID** — [get it from @userinfobot](https://t.me/userinfobot)
-7. Asks for **Claude authentication** (see below)
+7. Asks for **Claude authentication** (see below; OpenRouter can also be added later in the chat)
 8. Offers the optional features — each is a yes/no question you can skip, and each can also be set up later in the chat (mail and calendar are connected there: "connect my mail"):
    - **Cloud drive and encrypted backup** — installs rclone and restic; the agent connects the drive with you in the chat
    - **Phone calls** — Vapi, set up in the chat
@@ -92,6 +92,7 @@ You do not need SSH again. Tell the agent what you want and it walks you through
 | "Connect my Google Drive" (or Dropbox, OneDrive, iCloud Drive/Photos, Nextcloud) | It sends you the sign-in link. After you sign in, the browser lands on a page that does not load — copy that address and send it back. iCloud asks for your regular Apple ID password (app-specific passwords do not work) and the code Apple sends; turn on *Access iCloud Data on the Web* first (iPhone: Settings → Apple Account → iCloud). Apple makes rclone sign in again every 30 days; the agent reminds you a few days before. iCloud Photos is read-only, so receipts and backups need one of the other drives (one drive at a time). |
 | "Turn on the backup" | Needs the drive. You make up a backup password in your password manager and send it once; the first backup starts right away. |
 | "Restore the backup" | Lists the snapshots; you pick one and confirm with a button. |
+| `/settings` → OpenRouter, `/model` | Switches between your Claude subscription and any OpenRouter model, and back (see below). |
 | "Set up the browser" / "Set up voice" | Runs the installer step as root on the server after you tap ✅. |
 | `/update` | Installs the newest release, including installer changes. |
 
@@ -103,9 +104,30 @@ Admin steps that need root run as short-lived systemd jobs (`cakeagent-job@<name
 |--------|-----------------|----------|
 | **Subscription token** (recommended) | Install [Claude Code CLI](https://www.npmjs.com/package/@anthropic-ai/claude-code), run `claude setup-token`, copy the `sk-ant-oat...` token (valid 1 year) | `CLAUDE_CODE_OAUTH_TOKEN` in `.env` |
 | **API key** | [console.anthropic.com/settings/keys](https://console.anthropic.com/settings/keys), copy the `sk-ant-api...` key | `ANTHROPIC_API_KEY` in `.env` |
-| **OpenRouter** | [openrouter.ai/keys](https://openrouter.ai/keys), copy the `sk-or-...` key | `ANTHROPIC_AUTH_TOKEN` + `ANTHROPIC_BASE_URL` in `.env` |
+| **OpenRouter** | [openrouter.ai/keys](https://openrouter.ai/keys), copy the `sk-or-...` key | `ANTHROPIC_AUTH_TOKEN` + `ANTHROPIC_BASE_URL` in `.env`; added later in the chat: the encrypted vault |
 
-**Web search on OpenRouter** works as is: OpenRouter's Anthropic-compatible endpoint runs Claude's built-in web search for Claude models (tested December 2026: one search, billed by OpenRouter). Claude Code only runs Claude models there, so nothing extra is needed. OpenRouter's own search engines (Parallel, Exa, Perplexity) cost about as much or more per search, so CakeAgent does not add them.
+#### Switching between Claude and OpenRouter
+
+The Claude subscription stays the default. You can add OpenRouter in the chat, without SSH:
+
+1. Send `/settings` and tap **OpenRouter**.
+2. Create a key at [openrouter.ai/keys](https://openrouter.ai/keys) (you can give it a spending limit) and send it. The bot deletes your message, checks the key and stores it encrypted.
+3. Choose the model with `/model`:
+
+| Send | What happens |
+|---|---|
+| `/model` | Shows which model answers now, and through which provider |
+| `/model haiku`, `sonnet` or `opus` | Claude, on either provider (also as buttons in `/settings`) |
+| `/model gemini` (any word, also `free`) | Lists matching OpenRouter models with prices, newest first; tap one |
+| `/model vendor/name` | Takes exactly that OpenRouter model |
+
+To go back, tap **Claude subscription** in `/settings`. Each side remembers its model. A switch starts a new conversation; memory, tasks and settings stay.
+
+- **Only you switch.** The bot never changes to OpenRouter by itself, not even when the subscription's limit is reached: every message and background task costs money there. `/usage` then also shows what OpenRouter itself counted for your key.
+- **Other models may be clumsier.** CakeAgent and Claude Code are made for Claude. The list only offers models that can use tools and hold 200,000 tokens, but how well one works is up to the model. They also read more per message (about 30,000 tokens), because only Claude can look up tools when needed. Tested with one free model: shell command, task with a date, follow-up question.
+- **Small jobs** (sorting mail, scanning receipts) stay with Claude Haiku and Sonnet through OpenRouter. With a `:free` model they use that model too, so nothing costs money.
+- **Free models** have a daily limit, are often busy, and whoever runs them may keep what you send, your mail included ([privacy settings](https://openrouter.ai/settings/privacy)).
+- **Web search** works through OpenRouter with Claude models (tested December 2026, billed by OpenRouter). With other models it is not tested; opening pages (`web_fetch`, the browser) does not depend on the model.
 
 `/usage` shows what you have used. With a subscription it shows the limit windows Claude reports; with a key, spend per day. At 80% you get a warning, at 90% background tasks pause (chat keeps working). Both thresholds and an optional daily budget are in `settings.json`.
 
@@ -145,7 +167,7 @@ The three users are the privilege split: the agent's shell can read neither your
 | Part | Files |
 |---|---|
 | Orchestrator, Telegram | `src/index.ts`, `channels/telegram.ts`, `src/scheduler.ts`, `src/cron.ts` |
-| Agent runs | `src/agent.ts`, `src/provider.ts`, `src/keyrelay.ts`, `src/privsep.ts`, `src/usage.ts` |
+| Agent runs | `src/agent.ts`, `src/provider.ts`, `src/settings.ts` (provider and model choice), `src/keyrelay.ts`, `src/privsep.ts`, `src/usage.ts` |
 | Rules and approvals | `src/hooks.ts`, `src/policy.ts`, `src/approvals.ts`, `src/rules.ts`, `src/security.ts` |
 | Tools | `src/tools.ts` (core), `src/connectors/` (mail, calendar, contacts, drive), one file per feature |
 | Integrations | `src/mcpproxy.ts`, `src/mcpauth.ts` |
@@ -154,11 +176,11 @@ The three users are the privilege split: the agent's shell can read neither your
 
 `CLAUDE.md` describes every file and the security decisions behind it.
 
-Messages go through three layers. Most never reach the Claude API:
+Messages go through three layers. Most never reach a model:
 
 1. **Buttons** (settings, cards, task list) — handled directly in the orchestrator
 2. **Commands** (`/status`, `/settings`, `/update`, etc.) — handled in the orchestrator, at once, also while a task runs
-3. **Everything else** — sent to Claude as a prompt with conversation context and persistent memory
+3. **Everything else** — sent to the model as a prompt with conversation context and persistent memory
 
 Two lanes run side by side: **chat** (your messages) and **background** (scheduled tasks, mail triage, memory upkeep). A long background job never blocks a reply. On a server with little memory background jobs wait until nothing else runs. `/stop` ends whatever is running now; `/pause` holds all background work until `/resume`.
 
@@ -410,13 +432,14 @@ Shell commands (allowed and denied), approvals, installs and every change a tool
 | Command | What it does |
 |---------|-------------|
 | `/status` | Model, uptime, skills, active tasks, voice status |
-| `/settings` | Inline keyboard — model (Haiku/Sonnet/Opus), thinking level, voice in/out, morning brief, evening note |
+| `/settings` | Buttons for the provider (your Claude access or OpenRouter), model, thinking level, voice in/out, morning brief, evening note |
+| `/model` | Shows or changes the model: `/model opus`; with OpenRouter also `/model gemini` (list with prices) or `/model vendor/name` |
 | `/skills` | List installed skills with source and install date |
 | `/tasks` | Your to-dos, waiting-on and promises, with ✓ / 💤 buttons |
 | `/activity` | What I did today, what was blocked, what's coming up |
 | `/memory` | What I remember, per topic, with read / forget buttons |
 | `/rules` | Your approval rules, with 🗑 buttons |
-| `/usage` | Usage, limits and spend |
+| `/usage` | Usage, limits and spend (with OpenRouter also its own count) |
 | `/stop` | Stop whatever is running right now |
 | `/pause` / `/resume` | Hold or release background tasks |
 | `/backup` | Backup status; `/backup now` runs one; `/backup check` test-reads it |

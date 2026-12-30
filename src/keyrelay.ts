@@ -47,17 +47,17 @@ export function relayUpstream(env: NodeJS.ProcessEnv = process.env): Upstream | 
 const MODEL_PATH = /^\/v1\/(?:messages(?:\/count_tokens)?|models(?:\/\w[\w.:-]*)*)(?:\?|$)/;
 
 const DROP = new Set(['host', 'connection', 'authorization', 'x-api-key']);
-const tokens = new Set<string>();
+/** The runs under way. Each keeps the provider it started with, also when the owner switches meanwhile. */
+const tokens = new Map<string, Upstream>();
 let server: Server | null = null;
 let listening: Promise<number> | null = null;
-let upstream: Upstream | null = null;
 
 function handle(req: IncomingMessage, res: ServerResponse): void {
-  const up = upstream!;
-  const sent = String(req.headers[up.header] ?? '').replace(/^Bearer\s+/i, '');
+  const sent = String(req.headers['x-api-key'] ?? req.headers.authorization ?? '').replace(/^Bearer\s+/i, '');
   // Claude Code's connectivity check carries no credential.
   const hello = req.method === 'HEAD' && req.url === '/api/hello';
-  if (!hello && !tokens.has(sent)) {
+  const up = hello ? [...tokens.values()].at(-1) : tokens.get(sent);
+  if (!up) {
     res.writeHead(401, { 'content-type': 'application/json' })
       .end('{"type":"error","error":{"type":"authentication_error","message":"invalid relay token"}}');
     return;
@@ -114,12 +114,11 @@ export interface RelayLease {
 export async function leaseRelay(env: NodeJS.ProcessEnv = process.env): Promise<RelayLease | null> {
   const up = relayUpstream(env);
   if (!up) return null;
-  upstream = up;
   // A failed start is not kept: the next run tries again.
   listening ??= start().catch(err => { listening = null; server = null; throw err; });
   const port = await listening;
   const token = up.tokenPrefix + randomBytes(24).toString('base64url');
-  tokens.add(token);
+  tokens.set(token, up);
   const out: Record<string, string | undefined> = { ANTHROPIC_BASE_URL: `http://127.0.0.1:${port}` };
   for (const name of CREDENTIAL_ENV) out[name] = undefined;
   out[up.envName] = token;
@@ -132,6 +131,5 @@ export async function closeRelay(): Promise<void> {
   const s = server;
   server = null;
   listening = null;
-  upstream = null;
   if (s) await new Promise<void>(ok => s.close(() => ok()));
 }

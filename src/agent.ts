@@ -9,6 +9,7 @@ import { log } from './logger.js';
 import { isValidMcpServerName } from './policy.js';
 import { leaseRelay, type RelayLease } from './keyrelay.js';
 import { detectProvider, providerEnv, providerModelId } from './provider.js';
+import { modelEnv } from './settings.js';
 import type { RateLimitInfo } from './usage.js';
 
 const MCP_JSON_PATH = resolve('.mcp.json');
@@ -37,7 +38,7 @@ function instructions(workspace: string): string {
 // token or other application secrets. Passing a filtered environment keeps
 // those values out of prompt-injected `printenv`/MCP exfiltration attempts
 // while retaining everything the CLI needs to authenticate and run locally.
-export function childEnv(): Record<string, string | undefined> {
+export function childEnv(provider = detectProvider(), model?: string): Record<string, string | undefined> {
   const exact = new Set([
     'PATH', 'HOME', 'USER', 'LOGNAME', 'SHELL', 'PWD', 'TERM', 'LANG', 'LANGUAGE', 'TZ',
     'TMPDIR', 'TMP', 'TEMP', 'NO_COLOR', 'FORCE_COLOR',
@@ -52,7 +53,7 @@ export function childEnv(): Record<string, string | undefined> {
       out[key] = value;
     }
   }
-  Object.assign(out, providerEnv(detectProvider()));
+  Object.assign(out, providerEnv(provider, model));
   out.CLAUDE_AGENT_SDK_CLIENT_APP = 'cakeagent';
   // Tools that wait for an approval card (send_mail, place_call, ask_owner)
   // can take up to 10 minutes; give MCP calls 15.
@@ -124,7 +125,7 @@ export function errorKind(kind: string, raw: string): string {
  * A failed model call in words the owner can act on. Claude Code reports it
  * as an assistant message with an `error` kind (and the raw API text).
  */
-export function apiErrorText(kind: string, provider = detectProvider()): string {
+export function apiErrorText(kind: string, provider = detectProvider(), keyFromChat = false): string {
   const where = provider === 'openrouter' ? 'OpenRouter' : provider === 'api' ? 'Anthropic API' : 'Claude';
   switch (kind) {
     case 'billing_error':
@@ -141,6 +142,7 @@ export function apiErrorText(kind: string, provider = detectProvider()): string 
     case 'account_on_hold':
     case 'verification_required':
     case 'cloud_credential_error':
+      if (keyFromChat) return 'OpenRouter refused the key. Tap OpenRouter in /settings to send a new one, or your other provider to go back.';
       return `${where} refused the key or token. Renew it on the server: sudo bash /usr/local/lib/cakeagent/setup.sh secret ${
         provider === 'openrouter' ? 'anthropic_auth_token' : provider === 'api' ? 'anthropic_api_key' : 'claude_code_oauth_token'}`;
     case 'model_not_found':
@@ -227,15 +229,19 @@ async function runOnce(
   const onStop = () => controller.abort();
   deps.signal?.addEventListener('abort', onStop, { once: true });
 
+  // Fixed for this run, also when the owner switches meanwhile.
+  const authEnv = modelEnv();
+  const provider = detectProvider(authEnv);
+  const errorText = (kind: string) => apiErrorText(kind, provider, authEnv !== process.env);
   let lease: RelayLease | null = null;
   try {
-    lease = await leaseRelay();
+    lease = await leaseRelay(authEnv);
     for await (const message of query({
       prompt: `${nowLine()}\n${params.prompt}`,
       options: {
         cwd: workspace,
-        resume: params.sessionId || undefined,
-        model: deps.settings.model ? providerModelId(deps.settings.model, detectProvider()) : undefined,
+        resume: params.sessionId?.startsWith('new:') ? undefined : params.sessionId || undefined,
+        model: deps.settings.model ? providerModelId(deps.settings.model, provider) : undefined,
         thinking: deps.settings.thinkingLevel === 'off'
           ? { type: 'disabled' as const }
           : { type: 'adaptive' as const },
@@ -276,7 +282,7 @@ async function runOnce(
         } as Record<string, any>,
         hooks: deps.hooks,
         abortController: controller,
-        env: { ...childEnv(), ...lease?.env },
+        env: { ...childEnv(provider, deps.settings.model), ...lease?.env },
         ...(agentUser() ? { spawnClaudeCodeProcess: makeSpawner(agentUser()!) } : {}),
       },
     })) {
@@ -339,7 +345,7 @@ async function runOnce(
         }
       }
     }
-    if (apiError) throw new Error(apiErrorText(apiError));
+    if (apiError) throw new Error(errorText(apiError));
   } catch (err) {
     // If streaming/delivery failed (or any consumer error escaped), make sure
     // the SDK subprocess is torn down rather than left running unsupervised.
@@ -350,7 +356,7 @@ async function runOnce(
     }
     if (apiError) {
       log.warn({ context: 'agent', kind: apiError, err: (err as Error).message }, 'Model call failed');
-      throw new Error(apiErrorText(apiError), { cause: err });
+      throw new Error(errorText(apiError), { cause: err });
     }
     throw err;
   } finally {

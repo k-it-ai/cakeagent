@@ -23,9 +23,9 @@ export function currentModel(model: string): string {
   return family ? MODELS[family] : model;
 }
 
-// An OpenRouter slug such as "openai/gpt-6-luna". Only accepted when the
-// backend is OpenRouter; Claude Code itself is only guaranteed to work with
-// Claude models, so other slugs are an advanced, unsupported choice.
+// An OpenRouter slug such as "openai/gpt-6-luna". Only used when the backend
+// is OpenRouter. Claude Code is made for Claude models; the owner is told so
+// when they choose another one (settings.ts).
 export const OPENROUTER_SLUG_RE = /^[a-z0-9][a-z0-9-]*\/[a-z0-9][a-z0-9.:_-]{0,80}$/;
 
 export function isValidModel(model: string): boolean {
@@ -49,15 +49,23 @@ export function providerModelId(model: string, provider: Provider): string {
   return m ? `anthropic/claude-${m[1]}-${m[2]}.${m[3]}` : `anthropic/${model}`;
 }
 
+/** Small jobs run on `wanted`, except when the owner chose a free model: then nothing may cost money. */
+export function helperModel(wanted: string, chosen: string): string {
+  return chosen.endsWith(':free') ? chosen : wanted;
+}
+
 /**
  * Extra environment for the Claude Code process. Claude Code picks its own
  * small model for auxiliary calls (titles, summaries); on OpenRouter those
  * must also be OpenRouter slugs or the calls fail.
  */
-export function providerEnv(provider: Provider): Record<string, string> {
+export function providerEnv(provider: Provider, model: string = DEFAULT_MODEL): Record<string, string> {
   if (provider !== 'openrouter') return {};
   return {
-    ANTHROPIC_DEFAULT_HAIKU_MODEL: providerModelId(MODELS.haiku, provider),
+    // Tools looked up when needed (tool_reference) reach Claude models only:
+    // any other gets all descriptions in each request, or it cannot call them.
+    ...(providerModelId(model, provider).startsWith('anthropic/') ? {} : { ENABLE_TOOL_SEARCH: 'false' }),
+    ANTHROPIC_DEFAULT_HAIKU_MODEL: providerModelId(helperModel(FAST_MODEL, model), provider),
     ANTHROPIC_DEFAULT_SONNET_MODEL: providerModelId(MODELS.sonnet, provider),
     ANTHROPIC_DEFAULT_OPUS_MODEL: providerModelId(MODELS.opus, provider),
     // OpenRouter holds back credit for the whole max_tokens of every request

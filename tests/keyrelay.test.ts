@@ -67,6 +67,22 @@ test('keyrelay: swaps the run token for the key, streams back, refuses other tok
   p.server.close();
 });
 
+test('keyrelay: two runs with different providers each reach their own', async () => {
+  const [a, b] = [await fakeProvider(), await fakeProvider()];
+  const own = (await leaseRelay({ ANTHROPIC_BASE_URL: `http://127.0.0.1:${a.port}`, CLAUDE_CODE_OAUTH_TOKEN: 'sk-ant-oat01-own' }))!;
+  const other = (await leaseRelay({ ANTHROPIC_BASE_URL: `http://127.0.0.1:${b.port}/api`, ANTHROPIC_AUTH_TOKEN: 'or-key' }))!;
+  const post = (l: typeof own, token: string) => fetch(`${l.env.ANTHROPIC_BASE_URL}/v1/messages`, { method: 'POST', headers: { authorization: `Bearer ${token}` }, body: '{}' });
+  assert.equal((await post(own, own.env.CLAUDE_CODE_OAUTH_TOKEN!)).status, 200);
+  assert.equal((await post(other, other.env.ANTHROPIC_AUTH_TOKEN!)).status, 200);
+  assert.deepEqual(a.seen.map(s => [s.url, s.headers.authorization]), [['/v1/messages', 'Bearer sk-ant-oat01-own']]);
+  assert.deepEqual(b.seen.map(s => [s.url, s.headers.authorization]), [['/api/v1/messages', 'Bearer or-key']]);
+  own.release();
+  assert.equal((await post(own, own.env.CLAUDE_CODE_OAUTH_TOKEN!)).status, 401);
+  assert.equal((await post(other, other.env.ANTHROPIC_AUTH_TOKEN!)).status, 200);
+  other.release();
+  a.server.close(); b.server.close();
+});
+
 test('keyrelay: a subscription token keeps its shape and goes out as Bearer', async () => {
   const p = await fakeProvider();
   const lease = (await leaseRelay({ ANTHROPIC_BASE_URL: `http://127.0.0.1:${p.port}`, CLAUDE_CODE_OAUTH_TOKEN: 'sk-ant-oat01-real' }))!;
