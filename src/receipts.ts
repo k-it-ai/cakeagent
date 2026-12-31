@@ -11,7 +11,7 @@
 import { tool } from '@anthropic-ai/claude-agent-sdk';
 import type { SdkMcpToolDefinition } from '@anthropic-ai/claude-agent-sdk';
 import * as z from 'zod';
-import { existsSync, mkdirSync, unlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, unlinkSync, writeFileSync } from 'node:fs';
 import { readBytesNoFollow, writeShared } from './security.js';
 import { ownerOkIfTainted } from './approvals.js';
 import { extname, join } from 'node:path';
@@ -98,10 +98,15 @@ export function fileReceipt(dataDir: string, raw: FileReceiptInput): Receipt {
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   const ext = (extname(input.sourcePath).toLowerCase().match(/^\.[a-z0-9]{1,5}$/)?.[0]) ?? '.bin';
   const base = receiptFileName({ date: input.date, vendor: input.vendor, total: input.total ?? null, currency: input.currency ?? null, title: input.title }, '');
-  let target = join(dir, base + ext);
-  for (let i = 2; existsSync(target); i++) target = join(dir, `${base}_${i}${ext}`);
   // The agent can still change its own folders: no link is followed.
-  writeFileSync(target, readBytesNoFollow(input.sourcePath, 50 * 1024 * 1024).data, { mode: 0o600, flag: 'wx' });
+  const { data } = readBytesNoFollow(input.sourcePath, 50 * 1024 * 1024);
+  let target = join(dir, base + ext);
+  for (let i = 2; ; i++) {
+    try { writeFileSync(target, data, { mode: 0o600, flag: 'wx' }); break; } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+      target = join(dir, `${base}_${i}${ext}`);
+    }
+  }
   const info = getDb().prepare(`INSERT INTO receipts
     (kind, vendor, date, total, currency, tax, category, payment_method, title, due_date, notes, items, file_path, created_at, warranty_until)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
