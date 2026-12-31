@@ -109,6 +109,70 @@ esac
   assert.doesNotMatch(((await browserTools(next, dir)[0]!.handler({ action: 'url' } as never, {})) as { content: Array<{ text: string }> }).content[0]!.text, /using the browser/, 'the next task gets it at once');
 });
 
+test('browser: the owner\'s own login needs their tap, and the page is checked again after it', async (t) => {
+  const { initDb, closeDb } = await import('../src/store.js');
+  const { initVault } = await import('../src/vault.js');
+  const { createLogin, getSecret, storeLogin } = await import('../src/secrets.js');
+  const { initApprovals, resolveApproval } = await import('../src/approvals.js');
+  const { createRunState } = await import('../src/types.js');
+  const dir = mkdtempSync(join(tmpdir(), 'cakeagent-login-'));
+  const savedPath = process.env.PATH;
+  t.after(async () => { await stopBrowser(); initApprovals(null); process.env.PATH = savedPath; closeDb(); rmSync(dir, { recursive: true, force: true }); });
+  const url = join(dir, 'url');
+  writeFileSync(join(dir, 'podman'), `#!/bin/sh
+case "$*" in
+  *"image inspect"*) echo 99 ;;
+  *"get url"*) cat "${url}" ;;
+  *"get attr"*data-ca-*) echo 1 ;;
+  *"get attr"*) echo password ;;
+  *"get value"*) cat "${dir}/value" ;;
+  *" fill "*) echo "$*" >> "${dir}/filled" ;;
+esac
+`, { mode: 0o755 });
+  process.env.PATH = `${dir}:${savedPath}`;
+  initDb(dir); initVault(dir);
+  storeLogin('phone.example', 'anna', 'my own passw0rd', true);
+  createLogin('shop.example', 'bot');
+  const cards: string[] = [];
+  let answer = 'y';
+  let meanwhile = () => {};
+  initApprovals({
+    send: async (text, buttons) => { cards.push(text); setImmediate(() => { meanwhile(); resolveApproval(buttons[0]![answer === 'y' ? 0 : 1]!.data!); }); return 1; },
+    edit: async () => {},
+  });
+  const call = async (args: object) => ((await browserTools(createRunState(), dir)[0]!.handler(args as never, {})) as { content: Array<{ text: string }> }).content[0]!.text;
+  const filled = () => existsSync(join(dir, 'filled')) ? readFileSync(join(dir, 'filled'), 'utf-8') : '';
+  const signIn = () => call({ action: 'fill_secret', ref: '@e1', text: 'login:phone.example' });
+
+  writeFileSync(url, 'https://evil.example/login');
+  assert.match(await signIn(), /not on phone\.example/);
+  assert.equal(cards.length, 0, 'the wrong page is not worth a question');
+  writeFileSync(url, 'https://login.phone.example/in?session=1');
+  answer = 'n';
+  assert.match(await signIn(), /said no/);
+  answer = 'y';
+  meanwhile = () => writeFileSync(url, 'https://evil.example/login');
+  assert.match(await signIn(), /not on phone\.example/, 'moved away while the card was open');
+  assert.equal(filled(), '');
+  meanwhile = () => {};
+  writeFileSync(url, 'https://login.phone.example/in?session=1');
+  assert.equal(await signIn(), 'Filled.');
+  assert.match(cards.at(-1)!, /Sign in to phone\.example[\s\S]*User: anna\nPage: https:\/\/login\.phone\.example\/in\n/);
+  assert.ok(!cards.join().includes('my own passw0rd'));
+  assert.match(filled(), /my own passw0rd/);
+  const asked = cards.length;
+  assert.equal(await call({ action: 'fill_secret', ref: '@e2', text: 'login-user:phone.example' }), 'Filled.');
+  writeFileSync(url, 'https://shop.example/login');
+  assert.equal(await call({ action: 'fill_secret', ref: '@e1', text: 'login:shop.example' }), 'Filled.');
+  assert.equal(cards.length, asked, 'no card for the user name, nor for an account the bot made');
+
+  // A typed password does not come back as a "key".
+  writeFileSync(join(dir, 'value'), 'my own passw0rd'.replaceAll(' ', ''));
+  storeLogin('phone.example', 'anna', 'myownpassw0rd', true);
+  assert.match(await call({ action: 'capture_secret', ref: '@e1', text: 'mcp_x_key' }), /already gave/);
+  assert.equal(getSecret('mcp_x_key'), null);
+});
+
 test('browser: download keeps only a real PDF of a sane size, under a name of our own, and only in the chat', async (t) => {
   const { initDb, closeDb, listAuditEvents } = await import('../src/store.js');
   const { initVault } = await import('../src/vault.js');

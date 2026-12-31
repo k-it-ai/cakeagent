@@ -10,19 +10,22 @@
 // to end, so Telegram's servers see the message briefly. For the cautious,
 // `sudo bash /usr/local/lib/cakeagent/setup.sh secret <name>` stores the same thing from a terminal.
 //
-// Logins: create_login generates a strong password for one website. The
-// browser can type it (fill_secret) only into a page on that website's
-// domain; the password itself never appears in the conversation.
+// Logins: create_login generates a strong password for one website, save_login
+// takes the owner's own password for an account they already have (captured the
+// same way). The browser can type it (fill_secret) only into a page on that
+// website's domain; the password itself never appears in the conversation. An
+// account of the owner's own needs their tap for every sign-in (browser.ts).
 
 import { randomInt } from 'node:crypto';
 import { tool } from '@anthropic-ai/claude-agent-sdk';
 import type { SdkMcpToolDefinition } from '@anthropic-ai/claude-agent-sdk';
 import * as z from 'zod';
 import { vaultDelete, vaultGet, vaultList, vaultSet } from './vault.js';
-import { getKv, logAudit, setKv } from './store.js';
+import { deleteKv, getKv, logAudit, setKv } from './store.js';
 import type { RunState } from './types.js';
 import { waitForOwner } from './types.js';
 import { ownerOkIfTainted } from './approvals.js';
+import { cardLine, oneLine } from './security.js';
 import { toolText as text } from './types.js';
 
 export const SECRET_NAME_RE = /^[a-z][a-z0-9_]{1,40}$/;
@@ -91,6 +94,8 @@ interface PendingCapture {
   label: string;
   resolve: (saved: boolean) => void;
   timer: NodeJS.Timeout;
+  /** Puts the value into the vault. */
+  store?: (value: string) => void;
   /** Hand-off mode: the answer goes to this callback (typed into a page), never stored. */
   answer?: (value: string) => void;
 }
@@ -105,12 +110,57 @@ interface CaptureNotifier {
 let notifier: CaptureNotifier | null = null;
 export function initSecretCapture(n: CaptureNotifier | null): void { notifier = n; }
 
+// A password sent too late (after the timeout, or while the bot restarts)
+// must not become a normal message that the model reads. This mark is 'open'
+// while a capture waits, also across a restart; when one ends without the
+// owner's doing, it holds the time up to which messages are deleted unread.
+const waiting = (chatId: string) => `secret_wait:${chatId}`;
+const LATE_MS = 10_000;
+
+/** The bot stopped waiting by itself: say so, before the owner sends the secret after all. */
+function stoppedWaiting(chatId: string, why: string, graceMs: number): void {
+  setKv(waiting(chatId), String(Date.now() + graceMs));
+  notifier?.send(chatId, `⌛ ${why}, so I no longer wait for your password, key or code. *Don't send it now*: it would be a normal message that the AI reads. Ask me again when you are ready.`)
+    .catch(() => {});
+}
+
+/** At startup: a capture the last process left open is over. */
+export function closeLeftCapture(chatId: string): void {
+  if (getKv(waiting(chatId)) === 'open') stoppedWaiting(chatId, 'I was restarted', LATE_MS);
+}
+
+function sentTooLate(chatId: string, sentAt: number): boolean {
+  const until = getKv(waiting(chatId));
+  if (!until) return false;
+  if (until === 'open' || sentAt <= Number(until)) return true;
+  deleteKv(waiting(chatId));
+  return false;
+}
+
 /** Test helper: whether chatId is waiting for a secret. */
 export function captureActive(chatId: string): boolean { return captures.has(chatId); }
 
+type CaptureResult = 'saved' | 'cancelled' | 'timeout';
+
+/** Take the owner's next message in chatId; ends with the run that asked. */
+async function awaitCapture(chatId: string, what: Pick<PendingCapture, 'name' | 'label' | 'store' | 'answer'>,
+  state: RunState | undefined, timeoutMs: number): Promise<CaptureResult> {
+  let timedOut = false;
+  let entry: PendingCapture | undefined;
+  const saved = await waitForOwner(state, new Promise<boolean>(resolve => {
+    const timer = setTimeout(() => {
+      timedOut = true;
+      endOwn(chatId, entry, `${Math.round(timeoutMs / 60_000)} minutes are over`, LATE_MS);
+    }, timeoutMs);
+    captures.set(chatId, entry = { ...what, resolve, timer });
+    setKv(waiting(chatId), 'open');
+  }), () => endOwn(chatId, entry));
+  return saved ? 'saved' : timedOut ? 'timeout' : 'cancelled';
+}
+
 /** Wait for the owner's next message in chatId and store it as a secret. */
 export async function requestSecret(chatId: string, name: string, label: string, hint: string, state?: RunState,
-  timeoutMs = CAPTURE_TIMEOUT_MS): Promise<'saved' | 'cancelled' | 'timeout'> {
+  timeoutMs = CAPTURE_TIMEOUT_MS): Promise<CaptureResult> {
   if (!notifier) return 'cancelled';
   supersede(chatId);
   await notifier.send(chatId,
@@ -120,14 +170,27 @@ export async function requestSecret(chatId: string, name: string, label: string,
     // one-time pasted address, nor for integration keys (vault only).
     (name === 'oauth_reply' || name.startsWith('mcp_') ? '/cancel to stop.'
       : `/cancel to stop. Prefer a terminal? Run \`sudo bash /usr/local/lib/cakeagent/setup.sh secret ${name}\`, then tell me here.`));
-  let timedOut = false;
-  let entry: PendingCapture | undefined;
-  const saved = await waitForOwner(state, new Promise<boolean>(resolve => {
-    const timer = setTimeout(() => { timedOut = true; release(chatId, timer); resolve(false); }, timeoutMs);
-    captures.set(chatId, entry = { name, label, resolve, timer });
-  }), () => endOwn(chatId, entry));
-  logAudit('secret_capture', `${name}: ${saved ? 'saved' : timedOut ? 'timeout' : 'cancelled'}`);
-  return saved ? 'saved' : timedOut ? 'timeout' : 'cancelled';
+  const r = await awaitCapture(chatId, { name, label, store: v => setSecret(name, v) }, state, timeoutMs);
+  logAudit('secret_capture', `${name}: ${r}`);
+  return r;
+}
+
+/** Wait for the password of an account the owner already has, and store it for that website. */
+export async function requestLogin(chatId: string, site: string, username: string, state?: RunState,
+  timeoutMs = CAPTURE_TIMEOUT_MS): Promise<CaptureResult> {
+  if (!notifier) return 'cancelled';
+  supersede(chatId);
+  const old = getLogin(site);
+  // The website is spelled out and the wording is fixed: a page that talked
+  // the agent into asking cannot pose as somebody else.
+  await notifier.send(chatId,
+    `🔑 *Send me your password* as the next message.\nWebsite: \`${site}\`\nUser: \`${cardLine(username)}\`\n` +
+    (old ? `⚠️ This replaces the login stored for \`${cardLine(old.username)}\`.\n` : '') +
+    'Only if you want me to keep it. I store it encrypted, delete your message right away, type it only into pages of that website, ' +
+    'and ask you before every sign-in. It never goes into the chat history or to the AI model.\n/cancel to stop.');
+  const r = await awaitCapture(chatId, { name: 'login', label: `Login for ${site}`, store: v => { storeLogin(site, username, v, true); } }, state, timeoutMs);
+  logAudit('login_saved', `${site}: ${r}`);
+  return r;
 }
 
 /**
@@ -143,11 +206,7 @@ export async function requestAnswer(chatId: string, prompt: string, photo: strin
   if (photo && notifier.sendFile) await notifier.sendFile(chatId, photo, caption);
   else await notifier.send(chatId, caption);
   let value: string | null = null;
-  let entry: PendingCapture | undefined;
-  await waitForOwner(state, new Promise<boolean>(resolve => {
-    const timer = setTimeout(() => { release(chatId, timer); resolve(false); }, timeoutMs);
-    captures.set(chatId, entry = { name: 'handoff', label: 'answer', resolve, timer, answer: v => { value = v; } });
-  }), () => endOwn(chatId, entry));
+  await awaitCapture(chatId, { name: 'handoff', label: 'answer', answer: v => { value = v; } }, state, timeoutMs);
   logAudit('browser_handoff', value === null ? 'no answer' : 'answered');
   return value;
 }
@@ -157,43 +216,52 @@ export async function requestAnswer(chatId: string, prompt: string, photo: strin
  * is stored. Returns true when the message was a captured secret (or /cancel)
  * and must not be processed further.
  */
-export async function interceptSecret(chatId: string, text: string | undefined, telegramMessageId: number | null): Promise<boolean> {
+export async function interceptSecret(chatId: string, text: string | undefined, telegramMessageId: number | null,
+  sentAt = Date.now()): Promise<boolean> {
   const p = captures.get(chatId);
-  if (!p) return false;
   const value = (text ?? '').trim();
+  if (!p) {
+    if (value.startsWith('/') || !sentTooLate(chatId, sentAt)) return false;
+    const gone = telegramMessageId !== null && await notifier?.deleteMessage(chatId, telegramMessageId).catch(() => false);
+    logAudit('secret_late', gone ? 'deleted unread' : 'not read, not deleted');
+    await notifier?.send(chatId, 'That came just after I stopped waiting for a password, key or code, so nobody read it, not even the AI. ' +
+      `${gone ? 'I deleted it.' : '⚠️ I could not delete it: please delete it yourself.'} If it was a normal message, please send it again.`);
+    return true;
+  }
   // A command ends the capture; /stop, /help etc. still run normally.
   if (/^\/[a-z]+(@\w+)?(\s|$)/i.test(value)) {
     finish(chatId, p, false);
     await notifier?.send(chatId, 'Cancelled. Nothing was stored.');
     return /^\/cancel(@\w+)?$/i.test(value);
   }
-  if (telegramMessageId !== null) await notifier?.deleteMessage(chatId, telegramMessageId).catch(() => false);
+  const gone = telegramMessageId !== null && await notifier?.deleteMessage(chatId, telegramMessageId).catch(() => false);
+  const deleted = gone ? 'I deleted your message.' : '⚠️ I could not delete your message: please delete it yourself.';
   if (p.answer) {
     if (!value || value.length > 200) {
-      await notifier?.send(chatId, 'Please send it as one short text message, or /cancel.');
+      await notifier?.send(chatId, `Please send it as one short text message, or /cancel.${gone ? '' : ` ${deleted}`}`);
       return true;
     }
     p.answer(value);
     finish(chatId, p, true);
-    await notifier?.send(chatId, '✅ Got it — continuing. I deleted your message.');
+    await notifier?.send(chatId, `✅ Got it — continuing. ${deleted}`);
     return true;
   }
   // A sign-in reply may be shared from the browser with the page title: keep only the address.
   const stored = p.name === 'oauth_reply' ? (/https?:\/\/(?:127\.0\.0\.1|localhost):\d+\/\S*/.exec(value)?.[0] ?? value) : value;
   const problem = stored ? plausibleSecret(stored) : 'Please send it as a text message.';
   if (problem) {
-    await notifier?.send(chatId, `${problem} Try again, or /cancel.`);
+    await notifier?.send(chatId, `${problem} Try again, or /cancel.${gone ? '' : ` ${deleted}`}`);
     return true;
   }
   try {
-    setSecret(p.name, stored);
+    p.store?.(stored);
   } catch (err) {
     finish(chatId, p, false);
-    await notifier?.send(chatId, `Could not store it: ${(err as Error).message}`);
+    await notifier?.send(chatId, `Could not store it: ${(err as Error).message}. ${deleted}`);
     return true;
   }
   finish(chatId, p, true);
-  await notifier?.send(chatId, `✅ ${p.label} stored encrypted. I deleted your message.`);
+  await notifier?.send(chatId, `✅ ${p.label} stored encrypted. ${deleted}`);
   return true;
 }
 
@@ -202,36 +270,45 @@ function supersede(chatId: string): void {
   const old = captures.get(chatId);
   if (old) finish(chatId, old, false);
 }
-/** A timeout removes only its own capture, never a newer one. */
-function release(chatId: string, timer: NodeJS.Timeout): void {
-  if (captures.get(chatId)?.timer === timer) captures.delete(chatId);
-}
-
-/** The run that armed a capture is over: end it, unless a newer one took its place. */
-function endOwn(chatId: string, p: PendingCapture | undefined): void {
-  if (p && captures.get(chatId) === p) finish(chatId, p, false);
+/** The time or the run that armed a capture is over: end it, unless a newer one took its place. */
+function endOwn(chatId: string, p: PendingCapture | undefined, why = 'That task has ended', graceMs = 0): void {
+  if (!p || captures.get(chatId) !== p) return;
+  finish(chatId, p, false);
+  stoppedWaiting(chatId, why, graceMs);
 }
 
 function finish(chatId: string, p: PendingCapture, saved: boolean): void {
   clearTimeout(p.timer);
   captures.delete(chatId);
+  deleteKv(waiting(chatId));
   p.resolve(saved);
 }
 
+/** Shutdown (after /stop none is open): the mark stays, for what is sent while the bot is down. */
 export function cancelAllCaptures(): void {
-  for (const [chatId, p] of captures) finish(chatId, p, false);
+  for (const [chatId, p] of captures) {
+    finish(chatId, p, false);
+    setKv(waiting(chatId), 'open');
+  }
 }
 
 // --- Logins ------------------------------------------------------------------
 
-interface Login { site: string; username: string; password: string; createdAt: string }
+interface Login {
+  site: string; username: string; password: string; createdAt: string;
+  /** An account the owner already had: every sign-in needs their tap. */
+  own?: boolean;
+}
+
+/** "co.uk", "com.au": a login for one of these would fit every website under it. */
+const SHARED_SUFFIX = /^(ac|co|com|edu|go|gob|gov|gv|ne|net|or|org)\.[a-z]{2}$/;
 
 /** Registrable host of a URL or bare domain, lowercased; null if unusable. */
 export function siteOf(input: string): string | null {
   let host = input.trim().toLowerCase();
   try { if (/^[a-z]+:\/\//.test(host)) host = new URL(host).hostname; } catch { return null; }
   host = host.replace(/^www\./, '').replace(/\.$/, '');
-  if (!/^[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(host)) return null;
+  if (!/^[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(host) || SHARED_SUFFIX.test(host) || host.length > 58) return null;
   return host;
 }
 
@@ -244,27 +321,33 @@ export function urlMatchesSite(pageUrl: string, site: string): boolean {
   return host === site || host.endsWith('.' + site);
 }
 
-function loginName(site: string): string {
-  return LOGIN_PREFIX + site.replace(/[^a-z0-9.-]/g, '-').slice(0, 58);
+// siteOf has checked the characters and the length (vault names end at 64).
+const loginName = (site: string): string => LOGIN_PREFIX + site;
+
+// Without l, I, O, 0 and 1, which look alike; symbols that websites accept.
+const PASSWORD_SETS = ['abcdefghijkmnopqrstuvwxyz', 'ABCDEFGHJKLMNPQRSTUVWXYZ', '23456789', '-_.!#%+'];
+const PASSWORD_CHARS = PASSWORD_SETS.join('');
+
+/**
+ * 20 characters from the system's cryptographic random source, each of 64
+ * equally likely: about 120 bits. Drawn again as a whole until every kind is
+ * present (websites ask for that), so no position or kind is predictable.
+ */
+export function generatePassword(): string {
+  for (;;) {
+    const chars = Array.from({ length: 20 }, () => PASSWORD_CHARS[randomInt(PASSWORD_CHARS.length)]!);
+    if (PASSWORD_SETS.every(set => chars.some(c => set.includes(c)))) return chars.join('');
+  }
 }
 
-/** 20 characters from a set every site accepts, with each class present. */
-export function generatePassword(length = 20): string {
-  const sets = ['abcdefghijkmnopqrstuvwxyz', 'ABCDEFGHJKLMNPQRSTUVWXYZ', '23456789', '-_.!#%+'];
-  const all = sets.join('');
-  const chars = sets.map(s => s[randomInt(s.length)]);
-  while (chars.length < length) chars.push(all[randomInt(all.length)]);
-  for (let i = chars.length - 1; i > 0; i--) {
-    const j = randomInt(i + 1);
-    [chars[i], chars[j]] = [chars[j], chars[i]];
-  }
-  return chars.join('');
+export function storeLogin(site: string, username: string, password: string, own = false): Login {
+  const login: Login = { site, username, password, createdAt: new Date().toISOString(), ...(own ? { own } : {}) };
+  vaultSet(loginName(site), 'secret', JSON.stringify(login));
+  return login;
 }
 
 export function createLogin(site: string, username: string): Login {
-  const login: Login = { site, username, password: generatePassword(), createdAt: new Date().toISOString() };
-  vaultSet(loginName(site), 'secret', JSON.stringify(login));
-  return login;
+  return storeLogin(site, username, generatePassword());
 }
 
 export function getLogin(site: string): Login | null {
@@ -274,12 +357,12 @@ export function getLogin(site: string): Login | null {
   } catch { return null; }
 }
 
-export function listLogins(): Array<{ site: string; username: string; createdAt: string }> {
+export function listLogins(): Array<Omit<Login, 'password'>> {
   try {
     return vaultList().filter(e => e.name.startsWith(LOGIN_PREFIX))
       .map(e => getLogin(e.name.slice(LOGIN_PREFIX.length)))
       .filter((l): l is Login => !!l)
-      .map(l => ({ site: l.site, username: l.username, createdAt: l.createdAt }));
+      .map(({ password: _, ...l }) => l);
   } catch { return []; }
 }
 
@@ -320,7 +403,7 @@ export function secretTools(state: RunState, chatId: string): Array<SdkMcpToolDe
     tool(
       'ask_secret',
       'Ask the owner for an API key, token or password. Their next message is captured, stored encrypted and deleted from the chat; you never see it. ' +
-      'Never ask the owner to type a secret in normal chat. Use the names other tools expect (e.g. vapi_api_key, twilio_auth_token, sip_password).',
+      'Never ask the owner to type a secret in normal chat. For a website password use save_login instead. Use the names other tools expect (e.g. vapi_api_key, twilio_auth_token, sip_password).',
       {
         name: z.string().regex(SECRET_NAME_RE).describe('lowercase name, e.g. vapi_api_key'),
         label: z.string().min(2).max(60).describe('What to call it in the message, e.g. "Vapi private API key"'),
@@ -354,6 +437,26 @@ export function secretTools(state: RunState, chatId: string): Array<SdkMcpToolDe
       },
     ),
     tool(
+      'save_login',
+      'Keep the owner\'s own login for a website where they already have an account, so they need not send the password each time. Only when they want that. ' +
+      'Asks them for the password (captured and deleted like ask_secret; you never see it). Then use browse fill_secret as with create_login; the owner taps OK for every sign-in. ' +
+      'A login already stored for that site is replaced (also for a changed password).',
+      {
+        site: z.string().max(200).describe('Domain of the page with the password field (browse "url" shows it), e.g. login.example.com'),
+        username: z.string().min(1).max(200).describe('Their user name or email address there'),
+      },
+      async (a) => {
+        if (state.scheduleId !== undefined || state.allowedTools) {
+          return text('Not in a background task. Say in your result which login is missing; they can give it to you in the chat.');
+        }
+        const site = siteOf(a.site);
+        if (!site) return text('That does not look like the domain of one website.');
+        const r = await requestLogin(chatId, site, oneLine(a.username, 200), state);
+        if (r === 'saved') return text(`Login for ${site} stored; you will never see the password. Fill it with browse fill_secret, text "login:${site}" (user name: "login-user:${site}").`);
+        return text(r === 'timeout' ? 'The owner did not send it within 10 minutes. Nothing stored.' : 'The owner cancelled. Nothing stored.');
+      },
+    ),
+    tool(
       'list_logins',
       'List the logins and secrets stored for the owner (names and usernames only, never values).',
       {},
@@ -361,7 +464,7 @@ export function secretTools(state: RunState, chatId: string): Array<SdkMcpToolDe
         const logins = listLogins();
         const secrets = listSecretNames();
         return text([
-          logins.length ? 'Logins:\n' + logins.map(l => `- ${l.site} (${l.username}, created ${l.createdAt.slice(0, 10)})`).join('\n') : 'No logins.',
+          logins.length ? 'Logins:\n' + logins.map(l => `- ${l.site} (${l.username}, ${l.own ? 'the owner\'s account, stored' : 'created'} ${l.createdAt.slice(0, 10)})`).join('\n') : 'No logins.',
           secrets.length ? 'Keys: ' + secrets.join(', ') : 'No keys.',
         ].join('\n'));
       },
@@ -387,9 +490,9 @@ export function secretTools(state: RunState, chatId: string): Array<SdkMcpToolDe
 }
 
 /** Resolve a secret reference for the browser: "login:<site>" → its password, bound to the site. */
-export function resolveSecretRef(ref: string): { value: string; site: string } | null {
+export function resolveSecretRef(ref: string): { value: string; site: string; username: string; own: boolean } | null {
   const m = /^(login|login-user):(.*)$/s.exec(ref);
   const site = m && siteOf(m[2]!);
   const l = site ? getLogin(site) : null;
-  return l && { value: m![1] === 'login' ? l.password : l.username, site: l.site };
+  return l && { value: m![1] === 'login' ? l.password : l.username, site: l.site, username: l.username, own: !!l.own };
 }

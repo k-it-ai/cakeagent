@@ -36,6 +36,8 @@ const ask = (opts) => new Promise((r) => {
   req.on('error', (e) => r(e.code));
   req.end();
 });
+// Right after the start the filter may not listen yet (nothing gets through then either).
+for (let i = 0; i < 40 && await ask({ path: 'http://127.0.0.1/' }) === 'ECONNREFUSED'; i++) await new Promise((r) => setTimeout(r, 250));
 const out = {};
 for (const t of ['http://192.168.1.1/', 'http://10.0.2.2/', 'http://169.254.169.254/', 'http://127.0.0.1:3128/', 'http://[::1]/', 'http://[::ffff:7f00:1]/', 'http://localhost/', 'http://0x7f000001/', 'http://2130706433/'])
   out[t] = await ask({ path: t });

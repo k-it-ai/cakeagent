@@ -8,7 +8,7 @@ import Database from 'better-sqlite3';
 import { createServer, type Server } from 'node:http';
 import { createServer as createTcpServer } from 'node:net';
 import { spawn, type ChildProcess } from 'node:child_process';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, chmodSync, existsSync, cpSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, chmodSync, existsSync, cpSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { randomBytes, createHash } from 'node:crypto';
@@ -541,6 +541,59 @@ test('orchestrator: the owner switches to OpenRouter, picks a model, and goes ba
   assert.doesNotMatch(app.output(), /sk-or-v1|sk-ant-oat01/, 'no key in the log');
 
   await stop(app);
+});
+
+test('orchestrator: website passwords never reach the model, the log or a readable file, also when sent during a restart', { timeout: 90_000 }, async (t) => {
+  const { dir, tg, provider, start } = await bench(t);
+  const call = (name: string, input: object) => ({ name: `mcp__cakeagent__${name}`, input });
+  const save = call('save_login', { site: 'phone.example', username: 'alex' });
+  const model = await provider([call('create_login', { site: 'shop.example', username: 'alex' }), save, call('list_logins', {}), save]);
+  existingInstall(dir, withModel(model.port));
+  const PW = 'Own passw0rd "x"', LATE = 'Late passw0rd <y>';
+  let app = start();
+  const wait = (what: string, fn: () => unknown) => waitFor(what, () => !!fn(), 25_000).catch(e => { throw new Error(`${e.message}\n${app.output().slice(-3000)}`); });
+  const sent = (re: RegExp) => tg.calls.filter(c => c.method === 'sendMessage' && re.test(c.body.text ?? ''));
+  const deleted = () => tg.calls.filter(c => c.method === 'deleteMessage').length;
+
+  await wait('boot', () => tg.calls.some(c => c.method === 'setMyCommands'));
+  tg.message(OWNER, 'remember my login for phone.example');
+  await wait('question', () => sent(/Send me your password[\s\S]*phone\.example/).length === 1);
+  tg.message(OWNER, PW);
+  await wait('stored', () => sent(/Login for phone\.example stored encrypted\. I deleted your message/).length === 1);
+  await wait('question to replace it', () => sent(/This replaces the login stored for/).length === 1);
+  assert.equal(deleted(), 1);
+  assert.ok(model.seen.some(s => /phone\.example \(alex, the owner's account/.test(s.body)), 'the model sees site and user name');
+
+  // The bot goes down while it waits, and the password is sent meanwhile.
+  const first = app;
+  first.child.kill('SIGTERM');
+  await exitCode(first);
+  tg.message(OWNER, LATE);
+  app = start();
+  await wait('late password dropped', () => sent(/nobody read it, not even the AI\. I deleted it/).length === 1);
+  assert.equal(sent(/I was restarted[\s\S]*Don't send it now/).length, 1);
+  assert.equal(deleted(), 2);
+  await stop(app);
+
+  const { initDb, closeDb } = await import('../src/store.js');
+  const { initVault } = await import('../src/vault.js');
+  const { getLogin } = await import('../src/secrets.js');
+  initDb(join(dir, 'data')); initVault(join(dir, 'data'));
+  const generated = getLogin('shop.example')!.password;
+  assert.equal(getLogin('phone.example')!.password, PW, 'the late one replaced nothing');
+  closeDb();
+  assert.equal(generated.length, 20);
+  const files = readdirSync(dir, { recursive: true, withFileTypes: true }).filter(f => f.isFile()).map(f => join(f.parentPath, f.name));
+  assert.ok(files.some(f => f.endsWith('store.db')) && files.some(f => f.endsWith('.jsonl')), 'database and conversation are among them');
+  for (const pw of [PW, LATE, generated]) {
+    // As typed, and as it would look inside JSON.
+    for (const form of new Set([pw, JSON.stringify(pw).slice(1, -1)])) {
+      assert.ok(!model.seen.some(s => s.body.includes(form)), 'sent to the model');
+      assert.ok(!(first.output() + app.output()).includes(form), 'in the log');
+      assert.ok(!JSON.stringify(tg.calls).includes(form), 'sent to Telegram');
+      assert.deepEqual(files.filter(f => readFileSync(f).includes(form)), [], 'in a file');
+    }
+  }
 });
 
 test('orchestrator: /restart waits for a mail that is being sent', { timeout: 60_000 }, async (t) => {
