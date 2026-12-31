@@ -553,7 +553,7 @@ export function secretTools(state: RunState, chatId: string): Array<SdkMcpToolDe
  * is its password, "login-code:<site>" the 2FA code of this moment (read
  * `value` when it is typed, not before the owner's tap).
  */
-export function resolveSecretRef(ref: string): { kind: 'password' | 'user' | 'code'; readonly value: string; site: string; username: string; own: boolean } | null {
+export function resolveSecretRef(ref: string): { kind: 'password' | 'user' | 'code'; readonly value: string; site: string; username: string; own: boolean; readonly seconds?: number } | null {
   const m = /^(login|login-user|login-code):(.*)$/s.exec(ref);
   const site = m && siteOf(m[2]!);
   const l = site ? getLogin(site) : null;
@@ -562,5 +562,5 @@ export function resolveSecretRef(ref: string): { kind: 'password' | 'user' | 'co
   if (m![1] === 'login') return { kind: 'password', value: l.password, ...about };
   if (m![1] === 'login-user') return { kind: 'user', value: l.username, ...about };
   const t = l.totp ? parseTotp(l.totp) : null;
-  return t && { kind: 'code', get value() { return totpCode(t).code; }, ...about };
+  return t && { kind: 'code', get value() { return totpCode(t).code; }, get seconds() { return totpCode(t).seconds; }, ...about };
 }

@@ -1151,7 +1151,8 @@ apt_critical() {
 apt_exact() {
   local name="${1%%[:=]*}"
   [[ "$name" == *[.+]* ]] || return 0
-  apt-cache pkgnames "$name" 2>/dev/null | grep -Fxq -- "$name"
+  # Not grep -q: it stops reading early, which pipefail counts as a failure.
+  apt-cache pkgnames "$name" 2>/dev/null | grep -Fx -- "$name" >/dev/null
 }
 if [ "${1:-}" = "apt" ] || [ "${1:-}" = "apt-get" ]; then
   shift

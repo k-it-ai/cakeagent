@@ -3,7 +3,7 @@ import { test, after, before, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { closeDb, getKv, initDb, listAuditEvents, setKv } from '../src/store.js';
@@ -13,7 +13,7 @@ import { parseTotp, setupKey, totpCode, totpUri } from '../src/totp.js';
 import { hideKeys, showsKeys } from '../src/pagekeys.js';
 import { LOGIN_MARK, handleLoginButton, hideLogin, initLogins, loginCard, loginsView } from '../src/logins.js';
 import { loginsCsv } from '../src/export.js';
-import { browserTools, stopBrowser } from '../src/browser.js';
+import { browserTools, rememberHandoff, stopBrowser } from '../src/browser.js';
 import { initApprovals, resolveApproval } from '../src/approvals.js';
 import { createRunState } from '../src/types.js';
 
@@ -256,8 +256,8 @@ test('export: a CSV other password apps read', () => {
   assert.deepEqual(loginsCsv(), { csv: want, count: 2 });
 
   // As setup.sh runs it: the key on stdin, only the file on stdout.
-  const run = (key: Buffer) => spawnSync(process.execPath, ['--import', import.meta.resolve('tsx'), resolve('src/export.ts')],
-    { input: key, encoding: 'utf-8', env: { PATH: process.env.PATH, DATA_DIR: dir } });
+  const run = (key: Buffer, data = dir) => spawnSync(process.execPath, ['--import', import.meta.resolve('tsx'), resolve('src/export.ts')],
+    { input: key, encoding: 'utf-8', env: { PATH: process.env.PATH, DATA_DIR: data } });
   const ok = run(vaultKey);
   assert.deepEqual([ok.status, ok.stdout, ok.stderr], [0, want, '2 logins exported.\n']);
   for (const key of [randomBytes(32), Buffer.alloc(0)]) {
@@ -265,6 +265,9 @@ test('export: a CSV other password apps read', () => {
     assert.deepEqual([r.status, r.stdout], [1, '']);
     assert.match(r.stderr, /Nothing exported/);
   }
+  const elsewhere = mkdtempSync(join(tmpdir(), 'nodb-'));
+  assert.match(run(vaultKey, elsewhere).stderr, /Nothing exported: No database in/);
+  assert.deepEqual(readdirSync(elsewhere), [], 'no empty database is made');
 });
 
 test('browser: the model stores and uses a 2FA key it never sees', async (t) => {
@@ -343,8 +346,7 @@ esac
 
   assert.equal(await call({ action: 'fill_secret', ref: '@e1', text: 'login-code:shop.example' }), 'Filled.');
   const code = /fill @e1 -- (\d{6})\n/.exec(readFileSync(join(bin, 'filled'), 'utf-8'))![1]!;
-  const now = Date.now(), t2 = parseTotp(KEY)!;
-  assert.ok([totpCode(t2, now).code, totpCode(t2, now - 30_000).code].includes(code));
+  assert.equal(totpCode(parseTotp(KEY)!).code, code, 'never typed in its last seconds');
   put('page', `You typed ${code}. Your key was ${KEY}.`);
   assert.doesNotMatch(await call({ action: 'read' }), new RegExp(`${code}|${KEY}`));
   put('url', 'https://evil.example/');
@@ -359,7 +361,8 @@ esac
   assert.match(cards.at(-1)!, /Replaces the key stored under this name/);
   setSecret('short_key', 'pin-4711'); put('page', 'Your key: pin-4711'); put('url', 'https://my.shop.example/key');
   assert.match(await call({ action: 'screenshot' }), /No screenshot/, 'a stored value counts too, whatever its shape');
-  put('page', 'Just a hotel'); put('url', 'https://my.shop.example/rooms');
+  rememberHandoff('2026');
+  put('page', 'Just a hotel in 2026'); put('url', 'https://my.shop.example/rooms');
   assert.match(await call({ action: 'screenshot' }), /Screenshot saved/);
   const all = said.join('\n').toUpperCase();
   for (const secret of [KEY, 'JBSW Y3DP', 'SK_LIVE_4EC', code]) assert.ok(!all.includes(secret), secret);

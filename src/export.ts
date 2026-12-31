@@ -3,8 +3,8 @@
 // terminal; not in sudoers): the vault key comes in on stdin, the file goes to
 // stdout.
 
-import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { existsSync, readFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { closeDb, initDb, logAudit } from './store.js';
 import { initVaultWithKey, vaultList } from './vault.js';
@@ -26,7 +26,9 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   try {
     const key = readFileSync(0);
     if (key.length !== 32) throw new Error('No vault key.');
-    initDb(resolve(process.env.DATA_DIR || './data'));
+    const dir = resolve(process.env.DATA_DIR || './data');
+    if (!existsSync(join(dir, 'store.db'))) throw new Error(`No database in ${dir}.`);   // else an empty one is made
+    initDb(dir);
     initVaultWithKey(key);
     const { csv, count } = loginsCsv();
     logAudit('logins_exported', String(count));

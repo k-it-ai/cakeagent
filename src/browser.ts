@@ -242,9 +242,9 @@ const handedOff: Array<{ value: string; until: number }> = [];
 export function rememberHandoff(value: string, now = Date.now()): void {
   if (value.length >= 4) handedOff.push({ value, until: now + 30 * 60_000 });
 }
-export function scrubValues(now = Date.now()): string[] {
+export function scrubValues(now = Date.now(), shortestAnswer = 0): string[] {
   for (let i = handedOff.length - 1; i >= 0; i--) if (handedOff[i]!.until < now) handedOff.splice(i, 1);
-  return [...allSecretValues(), ...handedOff.map(h => h.value)];
+  return [...allSecretValues(), ...handedOff.map(h => h.value).filter(v => v.length >= shortestAnswer)];
 }
 
 const OUT = {
@@ -420,6 +420,9 @@ export function browserTools(state: RunState, dataDir: string, ownerChatId = '')
               const type = isPassword ? (await ab(['get', 'attr', ref, 'type']).catch(() => '')).trim().toLowerCase() : '';
               return isPassword && type !== 'password' ? 'Refused: that element is not a password field. Snapshot again and pick the password input.' : null;
             };
+            // Submitting is a step of its own: a code about to run out would come too late.
+            const left = secret.seconds ?? Infinity;
+            if (left < 8) await new Promise(r => setTimeout(r, left * 1000));
             let no = await refusal();
             // The owner's own account: no page may talk the agent into signing
             // in there. They tap first, then everything is checked once more.
@@ -515,7 +518,8 @@ export function browserTools(state: RunState, dataDir: string, ownerChatId = '')
               }
               // Nothing is taken out of a picture.
               const page = `${await ab(['read'])}\n${await ab(['snapshot', '-i'])}`;
-              if (showsKeys(page, true) || scrubSecrets(page, scrubValues()) !== page) {
+              // A short hand-off answer ("2026") may stand on any page.
+              if (showsKeys(page, true) || scrubSecrets(page, scrubValues(Date.now(), 8)) !== page) {
                 return text('No screenshot: this page shows something that looks like a key or a code to scan. Use snapshot or read.');
               }
               const out = await screenshot(dataDir);
