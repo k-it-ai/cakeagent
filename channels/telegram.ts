@@ -375,15 +375,18 @@ export function createTelegramChannel(
       }
     },
 
-    async editMessage(chatId: string, messageId: number, text: string, buttons?: Button[][]): Promise<void> {
-      await tg(token, 'editMessageText', {
+    async editMessage(chatId: string, messageId: number, text: string, buttons?: Button[][]): Promise<boolean> {
+      return tg(token, 'editMessageText', {
         chat_id: chatId,
         message_id: messageId,
         text: markdownToHtml(text.slice(0, MAX_CARD_TEXT)),
         parse_mode: 'HTML',
         reply_markup: buttons ? buildButtons(buttons) : { inline_keyboard: [] },
         ...NO_PREVIEW,
-      }).catch(err => log.warn({ context: 'telegram', err: (err as Error).message }, 'editMessage failed'));
+      }).then(() => true, err => {
+        log.warn({ context: 'telegram', err: (err as Error).message }, 'editMessage failed');
+        return false;
+      });
     },
 
     async setProfilePhoto(pngPath: string): Promise<void> {

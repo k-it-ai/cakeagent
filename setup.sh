@@ -668,6 +668,25 @@ if [ "${1:-}" = "secret" ]; then
   exit 0
 fi
 
+# --- All website logins as a file for another password app ---
+# On your computer: ssh root@SERVER bash /usr/local/lib/cakeagent/setup.sh export-logins > logins.csv
+# Only for root and not in sudoers. The key goes to the export on stdin.
+if [ "${1:-}" = "export-logins" ]; then
+  if [ -t 1 ]; then
+    echo "This would print every password on the screen. On your computer, run:" >&2
+    echo "  ssh root@SERVER bash $HELPER export-logins > logins.csv" >&2
+    exit 1
+  fi
+  vault_key() {
+    if [ -e /etc/credstore.encrypted/cakeagent-vault ]; then systemd-creds decrypt --name=cakeagent-vault /etc/credstore.encrypted/cakeagent-vault -
+    else cat /etc/credstore/cakeagent-vault; fi
+  }
+  # shellcheck disable=SC2016  # $1 and $2 belong to the inner shell
+  vault_key | as_svc sh -c 'cd "$1" && exec "$2" dist/src/export.js' sh "$INSTALL_DIR" "$(command -v node)" || exit 1
+  echo "Import the file into your password app, then delete it: the passwords in it are readable by anyone." >&2
+  exit 0
+fi
+
 # The MCP user exists only alongside the privilege split. Idempotent: run by
 # `privsep` and by `update`, so installs that had the split before get it too.
 ensure_mcp_user() {

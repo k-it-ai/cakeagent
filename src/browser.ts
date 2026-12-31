@@ -23,8 +23,10 @@ import { isSafeOutboundUrl, oneLine, readBytesNoFollow, untrustedBlock, writeSha
 import { getKv, logAudit, setKv } from './store.js';
 import { requestApproval } from './approvals.js';
 import type { RunState } from './types.js';
-import { SECRET_NAME_RE, allSecretValues, requestAnswer, resolveSecretRef, scrubSecrets, setSecret, urlMatchesSite } from './secrets.js';
+import { SECRET_NAME_RE, allSecretValues, requestAnswer, getLogin, resolveSecretRef, scrubSecrets, setSecret, siteOf, storeTotp, urlMatchesSite } from './secrets.js';
 import { toolText as text } from './types.js';
+import { hideKeys, showsKeys } from './pagekeys.js';
+import { parseTotp } from './totp.js';
 
 const CONTAINER = 'cakeagent-browser';
 export const IMAGE = 'localhost/cakeagent-browser:latest';
@@ -145,6 +147,7 @@ async function ensureContainer(): Promise<void> {
 
 export async function stopBrowser(): Promise<void> {
   secretPages.clear();
+  hidden.clear();
   if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; }
   await podman(['rm', '-f', '-t', '2', CONTAINER], 30_000).catch(() => {});
 }
@@ -155,6 +158,22 @@ const secretPages = new Set<string>();
 function pageOf(url: string): string {
   try { const u = new URL(url); return u.origin + u.pathname; } catch { return ''; }
 }
+
+// Keys taken out of a page's text (pagekeys.ts), by the number the model got
+// instead, with the website that showed them. Gone with the browser.
+const hidden = new Map<number, { value: string; host: string }>();
+let lastHidden = 0;
+function rememberKey(value: string, host: string): number {
+  for (const [n, k] of hidden) if (k.value === value && k.host === host) return n;
+  if (hidden.size >= 200) hidden.delete(hidden.keys().next().value!);
+  hidden.set(++lastHidden, { value, host });
+  return lastHidden;
+}
+
+const currentUrl = async () => (await ab(['get', 'url']).catch(() => '')).trim();
+const httpsHost = (url: string): string => {
+  try { const u = new URL(url); return u.protocol === 'https:' ? u.hostname : ''; } catch { return ''; }
+};
 
 async function ab(args: string[], timeoutMs = 60_000): Promise<string> {
   await ensureContainer();
@@ -191,6 +210,7 @@ export async function ownField(ref: string): Promise<boolean> {
     return (await ab(['get', 'attr', ref, attr])).trim() === '1';
   } catch { return false; }
 }
+const NO_KEY = 'No such key: snapshot or read the page again and use the number shown there.';
 const FOREIGN_FIELD = 'Refused: that field is inside an embedded frame from another website, not on the page itself. ' +
   'If the site signs in that way, the owner has to do it on their own device.';
 
@@ -266,16 +286,29 @@ const PAUSE_MS = 2 * 60_000;
 export function browserTools(state: RunState, dataDir: string, ownerChatId = ''): Array<SdkMcpToolDefinition<any>> { // eslint-disable-line @typescript-eslint/no-explicit-any
   // Stored passwords and keys never reach the model, even if a page shows
   // them back (an API-key page, an echoed form value, an error message).
+  // Keys it shows for the first time are replaced by a number (pagekeys.ts).
+  const clean = async (raw: string) => {
+    const scrubbed = scrubSecrets(raw, scrubValues());
+    if (!showsKeys(scrubbed)) return scrubbed;
+    const host = httpsHost(await currentUrl());
+    return hideKeys(scrubbed, value => rememberKey(value, host));
+  };
   const run = async (args: string[], wrap = true) => {
     try {
-      const out = scrubSecrets(await ab(args), scrubValues());
+      const out = await clean(await ab(args));
       return text(wrap ? untrustedPage(out) : out.slice(0, 2000));
     } catch (err) {
       const why = (err as Error).message;
       // The headless shell has no PDF viewer: a file address ends like this.
       if (why.includes('net::ERR_ABORTED')) return text('Nothing to show: this address is probably a file (a PDF, say), which the browser cannot display. Go back to the page that links to it and use download with the ref of that link. If it should be a page, open it once more.');
-      return text(`Browser error: ${scrubSecrets(why, scrubValues())}`);
+      return text(`Browser error: ${hideKeys(scrubSecrets(why, scrubValues()), () => 0)}`);
     }
+  };
+  /** The value a tool call means: a hidden key by its number, or the text of an element. */
+  const keyFrom = async (key: number | undefined, ref: string, host: string): Promise<string> => {
+    if (key !== undefined) { const k = hidden.get(key); return k?.host === host ? k.value : ''; }
+    const read = async (what: string) => (await ab(['get', what, ref]).catch(() => '')).trim();
+    return await read('value') || await read('text');
   };
 
   return [
@@ -286,15 +319,18 @@ export function browserTools(state: RunState, dataDir: string, ownerChatId = '')
       'Before anything that books, buys, sends or signs up, stop and get the owner\'s OK with ask_owner. Never enter payment card numbers. ' +
       'It cannot display PDFs (clicking one changes nothing): download with the ref of the link or button saves a PDF, also behind a sign-in, so you can Read, file or send it. ' +
       'Passwords: fill_secret with text "login:<site>" types the stored password (create_login for a new account, save_login for one the owner already has: they tap OK first); it only works on that site. ' +
-      'capture_secret with text "<name>" stores the text of an element (e.g. a newly created API key) encrypted under that name without showing it to you. ' +
+      'Keys a page shows reach you as "[hidden key 3]". capture_secret with key 3 and text "<name>" stores that one encrypted under that name (ref instead of key: the text of an element). ' +
+      '2FA with an authenticator app, for an account you created: choose "enter the key by hand" on the site so it shows as "[hidden 2FA setup key 4]", then save_2fa with key 4 and text "login:<site>" (the owner taps OK), ' +
+      'then fill_secret "login-code:<site>" types the 6-digit code, now and at every sign-in. ' +
       'Stuck on a CAPTCHA, a 2FA/SMS code, an app confirmation or a sign-in only the owner can do: handoff with text = what you need ' +
       '("the 6-digit code your bank just texted you") and ref = the input to type it into (no ref: the owner just does it and replies "done"). ' +
       'They get a screenshot; their answer goes straight into the page and you never see it.',
       {
-        action: z.enum(['open', 'snapshot', 'read', 'click', 'fill', 'type', 'fill_secret', 'capture_secret', 'handoff', 'download', 'press', 'select', 'scroll', 'back', 'wait', 'url', 'screenshot', 'close']),
+        action: z.enum(['open', 'snapshot', 'read', 'click', 'fill', 'type', 'fill_secret', 'capture_secret', 'save_2fa', 'handoff', 'download', 'press', 'select', 'scroll', 'back', 'wait', 'url', 'screenshot', 'close']),
         url: z.string().max(2000).optional().describe('open: the https URL'),
-        ref: REF.optional().describe('click/fill/type/select/download/fill_secret/capture_secret: element ref from the last snapshot'),
-        text: z.string().max(500).optional().describe('fill/type: text; fill_secret: "login:<site>" or "login-user:<site>"; capture_secret: name to store under; handoff: what the owner should send or do; select: option; press: key name; scroll: up|down'),
+        ref: REF.optional().describe('click/fill/type/select/download/fill_secret/capture_secret/save_2fa: element ref from the last snapshot'),
+        key: z.number().int().min(1).optional().describe('capture_secret/save_2fa: the number of a hidden key'),
+        text: z.string().max(500).optional().describe('fill/type: text; fill_secret: "login:<site>", "login-user:<site>" or "login-code:<site>"; capture_secret: name to store under; save_2fa: "login:<site>"; handoff: what the owner should send or do; select: option; press: key name; scroll: up|down'),
       },
       async (a) => {
         if (!(await browserAvailable())) {
@@ -311,7 +347,7 @@ export function browserTools(state: RunState, dataDir: string, ownerChatId = '')
         // Scheduled and constrained runs work unattended: nothing that waits
         // for the owner's next message, types their stored passwords or fetches
         // files from an account.
-        if (owner !== 'chat' && ['handoff', 'fill_secret', 'capture_secret', 'download'].includes(a.action)) {
+        if (owner !== 'chat' && ['handoff', 'fill_secret', 'capture_secret', 'save_2fa', 'download'].includes(a.action)) {
           return text('Not in a background task: the owner is not watching. Say in your result what they need to do, and they can continue in the chat.');
         }
         if (browserOwner !== owner) {
@@ -348,13 +384,16 @@ export function browserTools(state: RunState, dataDir: string, ownerChatId = '')
           case 'fill_secret': {
             if (!ref || !a.text) return text('fill_secret needs ref and text ("login:<site>").');
             const secret = resolveSecretRef(a.text);
-            if (!secret) return text('No stored login for that site. New account: create_login. One the owner already has: save_login, or handoff to ask for the password once.');
+            if (!secret) {
+              return text(a.text.startsWith('login-code:') ? 'No 2FA key stored for that site. Use handoff to ask the owner for the code.'
+                : 'No stored login for that site. New account: create_login. One the owner already has: save_login, or handoff to ask for the password once.');
+            }
             // Bind the password to its website: a page elsewhere (a lookalike
             // domain, a redirect, an injected link) never receives it.
-            const isPassword = !a.text.startsWith('login-user:');
+            const isPassword = secret.kind === 'password';
             let here = '';
             const refusal = async (): Promise<string | null> => {
-              here = (await ab(['get', 'url']).catch(() => '')).trim();
+              here = await currentUrl();
               if (!urlMatchesSite(here, secret.site)) {
                 logAudit('secret_fill_refused', `${secret.site} on ${here.slice(0, 200)}`);
                 return `Refused: this page is not on ${secret.site} over https.`;
@@ -371,12 +410,12 @@ export function browserTools(state: RunState, dataDir: string, ownerChatId = '')
             let no = await refusal();
             // The owner's own account: no page may talk the agent into signing
             // in there. They tap first, then everything is checked once more.
-            if (!no && isPassword && secret.own) {
+            if (!no && secret.kind !== 'user' && secret.own) {
               chatUntil = Infinity;   // the page stays while the owner decides
               const ok = await requestApproval({
                 title: `Sign in to ${secret.site}`,
                 detail: `User: ${secret.username}\nPage: ${pageOf(here)}`,
-                reason: 'Types the password you stored. Only approve if you asked for something there.',
+                reason: `Types the ${isPassword ? 'password you stored' : '2FA code'}. Only approve if you asked for something there.`,
               }, state).finally(() => { chatUntil = Date.now() + PAUSE_MS; });
               if (ok !== 'approved') return text(ok === 'timeout' ? 'The owner did not answer. Not signed in; tell them where you stopped.' : 'The owner said no. Do not sign in.');
               no = await refusal();
@@ -384,18 +423,19 @@ export function browserTools(state: RunState, dataDir: string, ownerChatId = '')
             if (no) return text(no);
             logAudit('secret_filled', secret.site);
             secretPages.add(pageOf(here));
-            try { await ab(['fill', ref, '--', secret.value]); } catch (err) {
-              return text(`Browser error: ${scrubSecrets((err as Error).message, [secret.value])}`);
+            const value = secret.value;
+            if (secret.kind === 'code') rememberHandoff(value);
+            try { await ab(['fill', ref, '--', value]); } catch (err) {
+              return text(`Browser error: ${scrubSecrets((err as Error).message, [value])}`);
             }
             return text('Filled.');
           }
           case 'capture_secret': {
-            if (!ref || !a.text || !SECRET_NAME_RE.test(a.text)) return text('capture_secret needs ref and a lowercase name like vapi_api_key.');
-            const here = (await ab(['get', 'url']).catch(() => '')).trim();
-            if (!here.startsWith('https://')) return text('Refused: only from https pages.');
-            let value = '';
-            try { value = (await ab(['get', 'value', ref])).trim(); } catch { /* not an input */ }
-            if (!value) { try { value = (await ab(['get', 'text', ref])).trim(); } catch { /* ignore */ } }
+            if ((!ref && a.key === undefined) || !a.text || !SECRET_NAME_RE.test(a.text)) return text('capture_secret needs key (the number of a hidden key) or ref, and a lowercase name like vapi_api_key.');
+            const host = httpsHost(await currentUrl());
+            if (!host) return text('Refused: only from https pages.');
+            const value = await keyFrom(a.key, ref, host);
+            if (a.key !== undefined && !value) return text(NO_KEY);
             if (value.length < 6 || value.length > 4000 || /\s/.test(value)) return text('That element does not contain a single key (empty, too short, or has spaces). Snapshot again and pick the element with the key itself.');
             // A password typed into this page is not a new key: kept under a
             // key's name it could be sent to an integration. (Short hand-off
@@ -404,7 +444,6 @@ export function browserTools(state: RunState, dataDir: string, ownerChatId = '')
             // A hostile page could steer this to plant its own key (e.g. route
             // our calls through someone else's account), so the owner confirms
             // where the key comes from.
-            const host = new URL(here).hostname;
             const ok = await requestApproval({
               title: `Store a key from ${host} as "${a.text}"`,
               detail: `${value.slice(0, 4)}… (${value.length} characters)`,
@@ -414,6 +453,29 @@ export function browserTools(state: RunState, dataDir: string, ownerChatId = '')
             setSecret(a.text, value);
             logAudit('secret_captured', `${a.text} from ${host}`);
             return text(`Stored as "${a.text}" (${value.length} characters). You will not see the value.`);
+          }
+          case 'save_2fa': {
+            const site = a.text?.startsWith('login:') ? siteOf(a.text.slice(6)) : null;
+            if ((!ref && a.key === undefined) || !site) return text('save_2fa needs key (the number of the hidden 2FA setup key) or ref, and text "login:<site>".');
+            const login = getLogin(site);
+            // Password and codes in one place help only where nothing else is
+            // at stake: not for accounts the owner brought along.
+            if (!login || login.own) return text('Only for a login you created with create_login. For the owner\'s own accounts they keep the codes in their own app; use handoff to ask for one.');
+            const here = await currentUrl();
+            if (!urlMatchesSite(here, site)) return text(`Refused: this page is not on ${site} over https.`);
+            const value = await keyFrom(a.key, ref, httpsHost(here));
+            if (!value) return text(NO_KEY);
+            if (!parseTotp(value)) return text('That is not a 2FA setup key. Look for "enter the key by hand" or "can\'t scan the code" on the page and snapshot again.');
+            const ok = await requestApproval({
+              title: `Turn on 2FA for ${site}`,
+              detail: `User: ${login.username}\nPage: ${pageOf(here)}${login.totp ? '\nReplaces the 2FA key stored for this login.' : ''}`,
+              reason: 'I keep the setup key encrypted next to the password and create the codes myself. /logins shows the key for your own password app.',
+            }, state);
+            if (ok !== 'approved') return text('The owner did not confirm. Nothing stored; do not turn on 2FA there.');
+            if (!storeTotp(site, value)) return text('Could not store it.');
+            logAudit('login_2fa_saved', site);
+            return text(`2FA key stored. Now type the code with fill_secret, text "login-code:${site}", and submit. If the site refuses the code, 2FA is not on yet: snapshot and try again. ` +
+              'If it then shows recovery codes, they are hidden from you: tell the owner they can sign in with /logins and note them.');
           }
           case 'select':
             if (!ref || !a.text) return text('select needs ref and text.');
@@ -438,6 +500,10 @@ export function browserTools(state: RunState, dataDir: string, ownerChatId = '')
             try {
               if (secretPages.has(pageOf((await ab(['get', 'url'])).trim()))) {
                 return text('No screenshot of a page where a password or code was typed: it could show it. Use snapshot, or go on to the next page.');
+              }
+              // Nothing is taken out of a picture.
+              if (showsKeys(`${await ab(['read'])}\n${await ab(['snapshot', '-i'])}`, true)) {
+                return text('No screenshot: this page shows something that looks like a key or a code to scan. Use snapshot or read.');
               }
               const out = await screenshot(dataDir);
               return text(`Screenshot saved to ${out} — Read it to look, or send_file it to the owner.`);

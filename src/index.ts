@@ -22,7 +22,8 @@ import { browserTools, maybeRefreshBrowser, stopBrowser } from './browser.js';
 import { closeRelays, mcpUser } from './mcpproxy.js';
 import { ruleEntries, ruleTools, rulesText, useStanding } from './rules.js';
 import { personaTools, pickAvatar } from './persona.js';
-import { secretTools, initSecretCapture, closeLeftCapture, interceptSecret, cancelAllCaptures, requestSecret } from './secrets.js';
+import { secretTools, initSecretCapture, closeLeftCapture, interceptSecret, cancelAllCaptures, requestSecret, scrubSecrets } from './secrets.js';
+import { LOGIN_MARK, handleLoginButton, hideLogin, initLogins, loginsView } from './logins.js';
 import { initVoice, transcribeAudio, synthesizeSpeech, voiceReady, edgeTtsOutdated, installEdgeTts } from './voice.js';
 import { createTelegramChannel, acquireTelegramLock } from '../channels/telegram.js';
 import { log } from './logger.js';
@@ -256,6 +257,7 @@ const COMMANDS: BotCommand[] = [
   { command: 'tasks', description: 'Your to-dos and open loops' },
   { command: 'activity', description: 'What I did today, what is coming up' },
   { command: 'memory', description: 'What I remember about you' },
+  { command: 'logins', description: 'Your website logins, to look up or copy' },
   { command: 'rules', description: 'Your approval rules' },
   { command: 'stop', description: 'Stop what I am doing right now' },
   { command: 'pause', description: 'Pause background tasks' },
@@ -278,7 +280,7 @@ telegram.setCommands(COMMANDS).catch(err =>
 // Approval cards go to the owner's chat, whichever run or task asked.
 initApprovals({
   send: (text, buttons) => telegram.sendButtons(config.telegramChatId, text, buttons),
-  edit: (messageId, text) => telegram.editMessage(config.telegramChatId, messageId, text),
+  edit: async (messageId, text) => { await telegram.editMessage(config.telegramChatId, messageId, text); },
 });
 
 initIdeas((text, buttons) => telegram.sendButtons(config.telegramChatId, text, buttons, { silent: true }));
@@ -288,7 +290,7 @@ initProjects((text, buttons) => telegram.sendButtons(config.telegramChatId, text
 initDrafts({
   send: (text) => telegram.send(config.telegramChatId, text, { preview: false }),
   sendButtons: (text, buttons, opts) => telegram.sendButtons(config.telegramChatId, text, buttons, opts),
-  edit: (messageId, text, buttons) => telegram.editMessage(config.telegramChatId, messageId, text, buttons),
+  edit: async (messageId, text, buttons) => { await telegram.editMessage(config.telegramChatId, messageId, text, buttons); },
   sendMail, addEvent, ownerAddress,
   // While paused, events wait on their card.
   mayAnswer: (kind, m) => !getPause() && !!m.headers && verifiedSender({ sender: m.sender, headers: m.headers }) && useStanding(kind, m.sender),
@@ -301,6 +303,10 @@ initSecretCapture({
   send: (chatId, text) => telegram.send(chatId, text),
   deleteMessage: (chatId, messageId) => telegram.deleteMessage(chatId, messageId),
   sendFile: (chatId, path, caption) => telegram.sendFile(chatId, path, caption),
+});
+initLogins({
+  edit: (messageId, v) => telegram.editMessage(config.telegramChatId, messageId, v.text, v.buttons),
+  remove: (messageId) => telegram.deleteMessage(config.telegramChatId, messageId),
 });
 
 // --- System tasks + missed task recovery ---
@@ -632,6 +638,10 @@ async function handleChatCommand(cmd: string, chatId: string): Promise<boolean> 
     }
     case 'rules': {
       await sendRules(chatId);
+      return true;
+    }
+    case 'logins': {
+      await sendView(chatId, loginsView(cmd.replace(/^\S+/, '')));
       return true;
     }
     case 'memory': {
@@ -1552,6 +1562,7 @@ async function main() {
   }
 
   closeLeftCapture(config.telegramChatId);
+  aside(hideLogin(), 'Hiding a login');
   for (const msg of store.getKvJson<IncomingMessage[]>(INBOX_KEY) ?? []) takeIn(msg);
   for await (const update of telegram.poll(abortController.signal)) {
     try {
@@ -1685,6 +1696,10 @@ async function handleUpdate(update: TelegramUpdate) {
       await telegram.editMessage(cq.chatId, cq.messageId, v.text, v.buttons);
       return;
     }
+    if (cq.data.startsWith('lg:')) {
+      await telegram.answerCallback(cq.id, await handleLoginButton(cq.data, cq.messageId) || undefined);
+      return;
+    }
     if (cq.data.startsWith('rl:')) {
       const answer = handleRuleButton(cq.data);
       await telegram.answerCallback(cq.id, answer);
@@ -1751,6 +1766,9 @@ async function handleUpdate(update: TelegramUpdate) {
     if (handled) return;
   }
 
+  // A login from /logins that is quoted, forwarded or pasted stays out of the database and the model.
+  if (msg.text) msg.text = scrubSecrets(msg.text);
+  if (msg.replyTo?.text) msg.replyTo.text = scrubSecrets(msg.replyTo.text);
   takeIn(msg);
 }
 
@@ -1808,7 +1826,7 @@ async function receive(msg: IncomingMessage): Promise<void> {
   }
 
   // Enrich with reply context
-  if (msg.replyTo?.text && !msg.forwardedFrom) {
+  if (msg.replyTo?.text && !msg.forwardedFrom && !msg.replyTo.text.startsWith(LOGIN_MARK)) {
     const snippet = msg.replyTo.text.length > 200
       ? msg.replyTo.text.slice(0, 200) + '…'
       : msg.replyTo.text;

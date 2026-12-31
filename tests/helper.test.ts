@@ -202,8 +202,8 @@ test('update: packages, sudo rules and users come from the new release', () => {
   const upd = src.slice(src.indexOf('if [ "${1:-}" = "update" ]'), src.indexOf('# --- Refresh'));
   assert.ok(upd.indexOf('install_helper "$VERIFIED/setup.sh"') < upd.indexOf('"$BASH_BIN" "$HELPER" refresh'));
   assert.doesNotMatch(upd, /^\s*(ensure_packages|write_sudoers|ensure_vault|ensure_mcp_user)\b/m, 'not from the old script');
-  // Root and people only: the bot has no rule for it.
-  assert.doesNotMatch(src.slice(src.indexOf('write_sudoers()'), src.indexOf('ensure_vault()')), /refresh/);
+  // Root and people only: the bot has no rule for these.
+  assert.doesNotMatch(src.slice(src.indexOf('write_sudoers()'), src.indexOf('ensure_vault()')), /refresh|export-logins/);
 });
 
 test('update: database copy is taken and put back', async () => {

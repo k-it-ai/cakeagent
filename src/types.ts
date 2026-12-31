@@ -40,7 +40,7 @@ export interface Channel {
   poll(signal: AbortSignal): AsyncGenerator<TelegramUpdate>;
   send(chatId: string, text: string, opts?: SendOptions): Promise<void>;
   sendButtons(chatId: string, text: string, buttons: Button[][], opts?: SendOptions): Promise<number>;
-  editMessage(chatId: string, messageId: number, text: string, buttons?: Button[][]): Promise<void>;
+  editMessage(chatId: string, messageId: number, text: string, buttons?: Button[][]): Promise<boolean>;
   setProfilePhoto(pngPath: string): Promise<void>;
   setName(name: string): Promise<void>;
   setDescription(description: string | undefined, short: string | undefined): Promise<void>;

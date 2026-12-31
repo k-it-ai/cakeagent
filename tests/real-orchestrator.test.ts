@@ -596,6 +596,55 @@ test('orchestrator: website passwords never reach the model, the log or a readab
   }
 });
 
+test('orchestrator: /logins shows a login to the owner only, and hides it when the bot stops', { timeout: 90_000 }, async (t) => {
+  const { dir, tg, provider, start } = await bench(t);
+  const model = await provider([]);
+  existingInstall(dir, withModel(model.port));
+  const store = await import('../src/store.js');
+  const { initVault } = await import('../src/vault.js');
+  const { createLogin, storeTotp } = await import('../src/secrets.js');
+  store.initDb(join(dir, 'data')); initVault(join(dir, 'data'));
+  const { password } = createLogin('shop.example', 'alex');
+  const KEY = 'JBSWY3DPEHPK3PXP';
+  storeTotp('shop.example', KEY);
+  store.closeDb();
+  let app = start();
+  const wait = (what: string, fn: () => unknown) => waitFor(what, () => !!fn(), 25_000).catch(e => { throw new Error(`${e.message}\n${app.output().slice(-3000)}`); });
+  const edits = () => tg.calls.filter(c => c.method === 'editMessageText' && c.body.message_id === 800).map(c => c.body.text as string);
+
+  await wait('boot', () => tg.calls.some(c => c.method === 'setMyCommands'));
+  tg.message(OWNER, '/logins');
+  await wait('list', () => tg.calls.some(c => c.method === 'sendMessage' && /Your logins/.test(c.body.text)));
+  const list = tg.calls.find(c => c.method === 'sendMessage' && /Your logins/.test(c.body.text))!.body;
+  assert.match(list.text, /&gt; logins\.csv/);
+  tg.button(list.reply_markup.inline_keyboard[0][0].callback_data, 800);
+  await wait('shown', () => edits().length === 1);
+  const shown = edits()[0]!.replace(/<[^>]+>/g, '');
+  assert.ok(edits()[0]!.includes(`<code>${password}</code>`), 'one tap copies exactly the password');
+
+  // Quoted, partly quoted and pasted into the chat: the model gets none of it.
+  const quote = (text: string) => ({ reply_to_message: { message_id: 800, from: { id: 1, is_bot: true, first_name: 'Cake' }, chat: { id: Number(OWNER) }, text }, });
+  tg.message(OWNER, 'which site is this?', OWNER, quote(shown));
+  tg.message(OWNER, 'and this?', OWNER, { ...quote(shown), quote: { text: `Password: ${password}` } });
+  tg.message(OWNER, `my password is ${password} and the key ${KEY}`);
+  await wait('model asked', () => model.seen.some(s => s.body.includes('my password is')));
+
+  const first = app;
+  first.child.kill('SIGTERM');
+  await exitCode(first);
+  app = start();
+  await wait('hidden again', () => edits().length === 2);
+  assert.match(edits()[1]!, /Your logins/);
+  await stop(app);
+  const seen = model.seen.map(s => s.body).join('\n');
+  for (const secret of [password, KEY]) {
+    assert.ok(!seen.includes(secret), 'sent to the model');
+    assert.ok(!(first.output() + app.output()).includes(secret), 'in the log');
+    const files = readdirSync(dir, { recursive: true, withFileTypes: true }).filter(f => f.isFile()).map(f => join(f.parentPath, f.name));
+    assert.deepEqual(files.filter(f => readFileSync(f).includes(secret)), [], 'in a file');
+  }
+});
+
 test('orchestrator: /restart waits for a mail that is being sent', { timeout: 60_000 }, async (t) => {
   const { dir, tg, start } = await bench(t);
   // A mail server that takes 3 s and then hangs up: the send fails.
