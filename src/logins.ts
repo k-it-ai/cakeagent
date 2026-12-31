@@ -46,7 +46,7 @@ export function loginCard(data: string, now = Date.now()): (View & { site: strin
   if (t) {
     const { code, seconds } = totpCode(t, now);
     lines.push(`2FA code: \`${code}\` (${seconds} s left)`, `2FA setup key, for your own password app: \`${setupKey(l.totp!)}\``);
-    if (l.oldTotp) lines.push(`The key before that, if the website did not take the new one: \`${setupKey(l.oldTotp)}\``);
+    if (l.oldTotp) lines.push(`Before that, if the website did not take the new one: ${l.oldTotp.map(k => `\`${setupKey(k)}\``).join(', ')}`);
   }
   return { site: l.site, text: `${lines.join('\n')}\n\nTap a value to copy it. Hidden again in a minute.`, buttons: [[{ text: '🙈 Hide now', data: 'lg:hide' }]] };
 }
@@ -63,13 +63,23 @@ const SHOWN_KEY = 'login_shown';
 /** Also at startup, for a login the last process left on the screen. */
 export function initLogins(c: Chat): void { chat = c; }
 
+// One at a time: a late answer to "hide" must not undo the note of the login shown after it.
+let last: Promise<unknown> = Promise.resolve();
+function inTurn<T>(work: () => Promise<T>): Promise<T> {
+  const p = last.then(work);
+  last = p.catch(() => {});
+  return p;
+}
+
 /** Put the list back; a message that cannot be changed is deleted, or tried again. */
-export async function hideLogin(tries = 10): Promise<void> {
+export const hideLogin = (tries = 10): Promise<void> => inTurn(() => hide(tries));
+
+async function hide(tries = 10): Promise<void> {
   if (timer) { clearTimeout(timer); timer = null; }
   const messageId = Number(getKv(SHOWN_KEY));
   if (!messageId || !chat) return;
   if (await chat.edit(messageId, loginsView()) || await chat.remove(messageId)) {
-    if (Number(getKv(SHOWN_KEY)) === messageId) deleteKv(SHOWN_KEY);
+    deleteKv(SHOWN_KEY);
   } else if (tries > 1) {
     timer = setTimeout(() => { hideLogin(tries - 1).catch(() => {}); }, SHOW_MS);
     timer.unref();
@@ -77,8 +87,10 @@ export async function hideLogin(tries = 10): Promise<void> {
 }
 
 /** A tap on a /logins button. Returns the short answer Telegram shows. */
-export async function handleLoginButton(data: string, messageId: number, showMs = SHOW_MS): Promise<string> {
-  await hideLogin();
+export const handleLoginButton = (data: string, messageId: number, showMs = SHOW_MS): Promise<string> => inTurn(() => show(data, messageId, showMs));
+
+async function show(data: string, messageId: number, showMs: number): Promise<string> {
+  await hide();
   if (data === 'lg:hide') return 'Hidden';
   const card = loginCard(data);
   if (!card || !chat) return 'Not stored any more. Send /logins again.';
@@ -87,7 +99,6 @@ export async function handleLoginButton(data: string, messageId: number, showMs 
   logAudit('login_shown', card.site);
   const shown = await chat.edit(messageId, card);
   // Also after an error: a request that timed out may still have arrived.
-  if (timer) clearTimeout(timer);
   timer = setTimeout(() => { hideLogin().catch(() => {}); }, showMs);
   return shown ? '' : 'Telegram did not take it. Send /logins again.';
 }

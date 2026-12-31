@@ -303,8 +303,8 @@ interface Login {
   own?: boolean;
   /** Two-factor setup key, as an otpauth:// address. */
   totp?: string;
-  /** The key before that: the website may not have accepted the new one. */
-  oldTotp?: string;
+  /** The keys before that, newest first: the website may not have accepted the new one. */
+  oldTotp?: string[];
 }
 
 /** "co.uk", "com.au": a login for one of these would fit every website under it. */
@@ -362,7 +362,9 @@ export function storeTotp(site: string, key: string): { code: string } | null {
   const t = parseTotp(key);
   if (!l || !t) return null;
   const totp = totpUri(t, l.site, l.username);
-  vaultSet(loginName(site), 'secret', JSON.stringify({ ...l, totp, oldTotp: totp === l.totp ? l.oldTotp : l.totp } satisfies Login));
+  // A website shows a new key at every attempt; which one it took nobody tells us.
+  const oldTotp = [l.totp, ...l.oldTotp ?? []].filter((k): k is string => !!k && k !== totp).slice(0, 10);
+  vaultSet(loginName(site), 'secret', JSON.stringify({ ...l, totp, ...(oldTotp.length ? { oldTotp } : {}) } satisfies Login));
   return totpCode(t);
 }
 
@@ -398,7 +400,7 @@ export function allSecretValues(): string[] {
       } else if (e.name.startsWith(LOGIN_PREFIX)) {
         const l = getLogin(e.name.slice(LOGIN_PREFIX.length));
         if (l) out.push(l.password);
-        for (const uri of [l?.totp, l?.oldTotp]) if (uri) out.push(uri, parseTotp(uri)!.secret);
+        for (const uri of [l?.totp, ...l?.oldTotp ?? []]) if (uri) out.push(uri, parseTotp(uri)!.secret);
       }
     }
   } catch { /* vault unavailable */ }
@@ -415,6 +417,19 @@ function encodings(v: string): string[] {
 export function scrubSecrets(text: string, values = allSecretValues()): string {
   let out = text;
   for (const v of values) if (v) for (const e of encodings(v)) out = out.split(e).join('[secret]');
+  return out;
+}
+
+/**
+ * The same for what the owner writes or quotes. A password can be an everyday
+ * word or a short number: "berlin" stays, "123456" goes only when it stands alone.
+ */
+export function scrubOwnerText(text: string): string {
+  const values = allSecretValues().filter(v => !/^\p{L}{1,15}$/u.test(v));
+  let out = scrubSecrets(text, values.filter(v => v.length >= 12));
+  for (const v of values) {
+    if (v.length < 12) out = out.replace(new RegExp(`(?<![\\p{L}\\p{N}])${v.replace(/[\\^$.*+?()[\]{}|/-]/g, '\\$&')}(?![\\p{L}\\p{N}])`, 'gu'), '[secret]');
+  }
   return out;
 }
 

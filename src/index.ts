@@ -22,7 +22,7 @@ import { browserTools, maybeRefreshBrowser, stopBrowser } from './browser.js';
 import { closeRelays, mcpUser } from './mcpproxy.js';
 import { ruleEntries, ruleTools, rulesText, useStanding } from './rules.js';
 import { personaTools, pickAvatar } from './persona.js';
-import { secretTools, initSecretCapture, closeLeftCapture, interceptSecret, cancelAllCaptures, requestSecret, scrubSecrets } from './secrets.js';
+import { secretTools, initSecretCapture, closeLeftCapture, interceptSecret, cancelAllCaptures, requestSecret, scrubOwnerText } from './secrets.js';
 import { LOGIN_MARK, handleLoginButton, hideLogin, initLogins, loginsView } from './logins.js';
 import { initVoice, transcribeAudio, synthesizeSpeech, voiceReady, edgeTtsOutdated, installEdgeTts } from './voice.js';
 import { createTelegramChannel, acquireTelegramLock } from '../channels/telegram.js';
@@ -1767,8 +1767,8 @@ async function handleUpdate(update: TelegramUpdate) {
   }
 
   // A login from /logins that is quoted, forwarded or pasted stays out of the database and the model.
-  if (msg.text) msg.text = scrubSecrets(msg.text);
-  if (msg.replyTo?.text) msg.replyTo.text = scrubSecrets(msg.replyTo.text);
+  if (msg.text) msg.text = scrubOwnerText(msg.text);
+  if (msg.replyTo?.text) msg.replyTo.text = scrubOwnerText(msg.replyTo.text);
   takeIn(msg);
 }
 

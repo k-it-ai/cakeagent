@@ -12,18 +12,38 @@ import { parseTotp } from './totp.js';
 // start where no token character comes before, so each is read once.
 const PARTS = new RegExp([
   /otpauth:\/\/[^\s"'<>)\]]+/,
-  /https?:\/\/[^\s"'<>)\]]+/,                                                              // left alone
+  /https?:\/\/[^\s"'<>)\]]+/,
   /(?<![\w-])[A-Z2-7]{4}(?:[ \u00A0-][A-Z2-7]{4}){3,31}(?:[ \u00A0-][A-Z2-7]{1,3})?(?!\w)/,   // JBSW Y3DP …
   /(?<![\w-])[a-z2-7]{4}(?:[ \u00A0-][a-z2-7]{4}){3,31}(?!\w)/,
   /(?<![\w@.+/-])[\w+/-]{16,}={0,2}(?:\.[\w-]{4,}){0,2}(?![\w@])/,
 ].map(r => r.source).join('|'), 'g');
 
-/** "enter this code abcd efgh …": words of four letters in front of a key in groups of four. */
-const WORDS_BEFORE = /^(?:(?:this|that|your|with|into|type|code|here|text|from|save|copy|then|also|dies|dein|oder|hier|wert)[ \u00A0-])+/i;
+/** Web addresses are left alone, except the kinds that are a key themselves: whoever has one can post or read there. */
+const SECRET_URL = /^https?:\/\/(?:hooks\.slack\.com\/|(?:\w+\.)?discord(?:app)?\.com\/api\/webhooks\/|hooks\.zapier\.com\/|[\w.-]+\.webhook\.office\.com\/|outlook\.office\.com\/webhook|chat\.googleapis\.com\/v1\/spaces\/|maker\.ifttt\.com\/\S*\/key\/|api\.telegram\.org\/bot|calendar\.google\.com\/calendar\/ical\/\S+\/private-|[^\s\/:@]+:[^\s\/@]+@)/i;
+
+/** "this code abcd efgh … into your": words of four letters around a key in groups of four. */
+const WORD = /^(?:this|that|your|with|into|onto|type|code|here|text|from|save|copy|scan|then|when|once|also|next|open|back|done|keys|will|must|only|dies|dein|oder|hier|wert|dann|wenn|nach|eine|dort)$/i;
+const GROUPED = /^[a-z2-7]{4}(?:[ \u00A0-][a-z2-7]{1,4})+$/i;
+
+/** Where in a match the key is: the longest stretch without such a word. */
+function keyIn(part: string): [number, number] {
+  if (!GROUPED.test(part)) return [0, part.length];
+  let best: [number, number] = [0, 0], start = 0;
+  for (let i = 0; i <= part.length; i += 5) {
+    if (i + 4 < part.length && !WORD.test(part.slice(i, i + 4))) continue;
+    const end = i + 4 >= part.length && !WORD.test(part.slice(i)) ? part.length : i - 1;
+    if (end - start > best[1] - best[0]) best = [start, end];
+    start = i + 5;
+  }
+  return best;
+}
 
 const SETUP_TALK = /authenticat|\b2fa\b|(?:two|multi|2)[ -]?(?:factor|step)|(?:setup|secret) key|zwei[ -]?(?:faktor|stufen)|schlüssel|двухфактор|двухэтап|ключ/i;
 const RECOVERY_TALK = /(?:recovery|backup|rescue|scratch|emergency|wiederherstellung|sicherung|notfall|ersatz|резервн|восстановлени)[^\n]{0,30}(?:code|schlüssel|код)/i;
 const RECOVERY_CODE = /(?<![\w-])(?:[A-Za-z0-9]{8,16}|[A-Za-z0-9]{4,8}(?:-[A-Za-z0-9]{4,8}){1,5}|\d{4} \d{4})(?![\w-])/g;
+
+/** Not "Download" or "Continue" under the codes. */
+const LONE_CODE = /^(?![A-Z][a-z]+$)(?:[A-Za-z0-9]{8,16}|[A-Za-z0-9]{4,8}(?:-[A-Za-z0-9]{4,8}){1,5})$/;
 
 const PREFIX = /^(?:sk|pk|rk|gh[a-z]|github|glpat|xox[a-z]|hf|re|whsec|key|api|token|secret|npm|dop|shpat)[-_]|^(?:AKIA|ASIA|AIza|SG)/;
 const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
@@ -51,13 +71,29 @@ function isKey(s: string, setupTalk: boolean): boolean {
 export function hideKeys(text: string, remember: (value: string) => number): string {
   const setupTalk = SETUP_TALK.test(text);
   const out = text.replace(PARTS, part => {
-    if (/^https?:/.test(part)) return part;
-    const words = WORDS_BEFORE.exec(part)?.[0] ?? '';
-    const m = part.slice(words.length);
+    if (/^https?:/.test(part)) return SECRET_URL.test(part) ? `[hidden key ${remember(part)}]` : part;
+    const [from, to] = keyIn(part);
+    const m = part.slice(from, to);
     const setup = m.startsWith('otpauth:') || (setupTalk && isKey(m, true) && !!parseTotp(m));
-    return setup || isKey(m, setupTalk) ? `${words}[hidden ${setup ? '2FA setup ' : ''}key ${remember(m)}]` : part;
+    return setup || isKey(m, setupTalk) ? `${part.slice(0, from)}[hidden ${setup ? '2FA setup ' : ''}key ${remember(m)}]${part.slice(to)}` : part;
   });
-  return RECOVERY_TALK.test(text) ? out.replace(RECOVERY_CODE, m => (/\d/.test(m) ? '[hidden recovery code]' : m)) : out;
+  return RECOVERY_TALK.test(text) ? hideRecoveryCodes(out) : out;
+}
+
+/** Codes with a digit anywhere; those of letters only where a line holds nothing else and a second one looks the same. */
+function hideRecoveryCodes(text: string): string {
+  const only = (line: string) => {
+    const words = line.replace(/^.*:\s/, '').split(/[\s|,;"'•*]+/).filter(w => w && !/^(?:-|\d{1,2}[.)]?)$/.test(w));
+    return words.every(w => LONE_CODE.test(w)) ? words : [];
+  };
+  const shape = (w: string) => w.replace(/[^-]/g, 'x');
+  const seen = new Map<string, Set<string>>();
+  const lines = text.split('\n');
+  for (const w of lines.flatMap(only)) seen.set(shape(w), (seen.get(shape(w)) ?? new Set()).add(w));
+  return lines.map(line => {
+    const lone = new Set(only(line).filter(w => seen.get(shape(w))!.size > 1));
+    return line.replace(RECOVERY_CODE, m => (/\d/.test(m) || lone.has(m) ? '[hidden recovery code]' : m));
+  }).join('\n');
 }
 
 /** Whether anything would be hidden; for a picture also a 2FA code to scan. */

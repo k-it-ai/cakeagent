@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { closeDb, getKv, initDb, listAuditEvents, setKv } from '../src/store.js';
 import { initVaultWithKey, vaultDelete, vaultList } from '../src/vault.js';
-import { allSecretValues, createLogin, getLogin, listLogins, resolveSecretRef, scrubSecrets, secretTools, setSecret, storeLogin, storeTotp } from '../src/secrets.js';
+import { allSecretValues, createLogin, getLogin, listLogins, resolveSecretRef, scrubOwnerText, scrubSecrets, secretTools, setSecret, storeLogin, storeTotp } from '../src/secrets.js';
 import { parseTotp, setupKey, totpCode, totpUri } from '../src/totp.js';
 import { hideKeys, showsKeys } from '../src/pagekeys.js';
 import { LOGIN_MARK, handleLoginButton, hideLogin, initLogins, loginCard, loginsView } from '../src/logins.js';
@@ -83,8 +83,19 @@ test('keys on a page are replaced before the model reads them', () => {
     assert.deepEqual(got, [key]);
   }
   assert.deepEqual(hide('2FA: enter this code jbsw y3dp ehpk 3pxp'), { out: '2FA: enter this code [hidden 2FA setup key 1]', got: ['jbsw y3dp ehpk 3pxp'] });
+  for (const [text, out] of [['2FA: copy jbsw y3dp ehpk 3pxp into your app', '2FA: copy [hidden 2FA setup key 1] into your app'],
+    ['2FA: scan this code jbsw y3dp ehpk 3pxp then type the code', '2FA: scan this code [hidden 2FA setup key 1] then type the code'],
+    ['2FA: your main code jbsw y3dp ehpk 3pxp once done', '2FA: your main code [hidden 2FA setup key 1] once done']]) {
+    assert.deepEqual(hide(text!), { out, got: ['jbsw y3dp ehpk 3pxp'] });
+  }
+  for (const url of ['https://hooks.slack.com/services/' + 'T00000000/B00000000/abc', 'https://discord.com/api/webhooks/1/x', 'https://user:pass@files.example/x',
+    'https://calendar.google.com/calendar/ical/sam%40x.test/private-0a1b2c/basic.ics']) assert.deepEqual(hide(`Copy ${url} now`), { out: 'Copy [hidden key 1] now', got: [url] });
   const codes = hide('Save your recovery codes\na1b2c3d4e5\n8f3k-29dk\n1234 5678\nDone');
   assert.equal(codes.out, 'Save your recovery codes\n[hidden recovery code]\n[hidden recovery code]\n[hidden recovery code]\nDone');
+  // Letters only: recognised by standing alone, more than one of a kind.
+  const H = '[hidden recovery code]';
+  assert.equal(hide('Backup codes: qkdjw-mxpzt lwrtz-bnmkj\n1. htrwp-bnzcx\n- text: abcdefghjk\n- text: qwrtzpsdfg\nDownload\nContinue\nThis page is read-only, see self-help\nKeep them safe-side and password secured').out,
+    `Backup codes: ${H} ${H}\n1. ${H}\n- text: ${H}\n- text: ${H}\nDownload\nContinue\nThis page is read-only, see self-help\nKeep them safe-side and password secured`);
 });
 
 test('ordinary page text stays readable', () => {
@@ -111,16 +122,23 @@ test('a login keeps its 2FA key when the password changes, and pages never show 
   assert.equal(scrubSecrets(`key ${KEY}.`), 'key [secret].');
   assert.ok(allSecretValues().every(v => v.length >= 6), 'an empty value would scrub everything');
   // A second setup the website may not accept: the key before it stays readable.
-  const KEY2 = 'KRSXG5CTMVRXEZLU';
-  storeTotp('shop.example', KEY2); storeTotp('shop.example', KEY2);
+  const KEY2 = 'KRSXG5CTMVRXEZLU', KEY3 = 'MFRGGZDFMZTWQ2LK';
+  storeTotp('shop.example', KEY2); storeTotp('shop.example', KEY2); storeTotp('shop.example', KEY3);
   const card = loginCard(button('shop.example'))!.text;
-  assert.ok(card.includes(`\`${KEY2}\``) && card.includes(`did not take the new one: \`${KEY}\``), card);
-  assert.equal(scrubSecrets(`${KEY} ${KEY2}`), '[secret] [secret]');
+  assert.ok(card.includes(`\`${KEY3}\``) && card.includes(`did not take the new one: \`${KEY2}\`, \`${KEY}\``), card);
+  assert.equal(scrubSecrets(`${KEY} ${KEY2} ${KEY3}`), '[secret] [secret] [secret]');
   assert.ok(!JSON.stringify(listLogins()).includes(KEY));
   storeLogin('shop.example', 'sam', 'a new passw0rd', true);
   assert.ok(getLogin('shop.example')!.totp);
   storeLogin('shop.example', 'someone else', 'a new passw0rd', true);
   assert.equal(getLogin('shop.example')!.totp, undefined);
+});
+
+test('the owner\'s own words stay, stored passwords do not', () => {
+  storeLogin('a.example', 'a', 'berlin', true); storeLogin('b.example', 'b', '123456', true); storeLogin('c.example', 'c', 'p+w)1/[x', true);
+  const { password } = createLogin('d.example', 'd'); storeTotp('d.example', 'ABCDEFGHIJKLMNOP');
+  assert.equal(scrubOwnerText('a hotel in berlin, call 0171123456789'), 'a hotel in berlin, call 0171123456789');
+  assert.equal(scrubOwnerText(`pin 123456, p+w)1/[x or x${password}x, ABCDEFGHIJKLMNOP`), 'pin [secret], [secret] or x[secret]x, [secret]');
 });
 
 test('deleting a login with 2FA always asks', async () => {
@@ -188,6 +206,18 @@ test('/logins: hidden again after its time, on a tap, before the next one, and a
   assert.equal(await handleLoginButton('lg:hide', 6), 'Hidden');
   assert.equal(shows(6), false);
   assert.match(await handleLoginButton(button('gone.example'), 6), /Not stored any more/);
+
+  // The timer's edit answers late, while the owner already taps the next one.
+  let answer = () => {};
+  initLogins({ edit: async (id, v) => { screen.set(id, v.text); if (!v.text.startsWith(LOGIN_MARK)) await new Promise<void>(r => { answer = r; setTimeout(r, 30); }); return true; }, remove: async () => true });
+  await handleLoginButton(button('shop.example'), 5, 10);
+  await new Promise(r => setTimeout(r, 20));
+  const next = handleLoginButton(button('b.example'), 5, 40);
+  answer(); await next;
+  assert.equal(getKv('login_shown'), '5', 'still noted as shown');
+  await new Promise(r => setTimeout(r, 120));
+  assert.equal(shows(5), false);
+  initLogins({ edit: async (id, v) => { if (works) screen.set(id, v.text); return works; }, remove: async (id) => works && screen.delete(id) });
 
   // What the last process left on the screen.
   screen.set(7, LOGIN_MARK); setKv('login_shown', '7');
