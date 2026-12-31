@@ -11,9 +11,14 @@ import { join, relative } from 'node:path';
 import { getDb, getKv, getKvJson, setKv } from './store.js';
 import { log } from './logger.js';
 import { configValue } from './secrets.js';
+import { cardLine } from './security.js';
 import { rcloneConfPath } from './connectors/drive.js';
 
-interface BackupStatus { at: string; ok: boolean; snapshot?: string; error?: string; seconds?: number }
+interface BackupStatus {
+  at: string; ok: boolean; snapshot?: string; error?: string; seconds?: number;
+  /** Files restic could not read; everything else is in the snapshot. */
+  skipped?: string[];
+}
 
 const LAST_KEY = 'backup:last';
 const PRUNE_KEY = 'backup:last_prune';
@@ -61,7 +66,9 @@ export function restic(dataDir: string, cwd: string, args: string[], timeoutMs =
   return new Promise((resolve, reject) => {
     execFile('restic', args, { cwd, timeout: timeoutMs, maxBuffer: 8 * 1024 * 1024, env: resticEnv(dataDir, repo) },
       (err, stdout, stderr) => {
-        if (err) reject(new Error((stderr || err.message).trim().slice(-400)));
+        // 3: a snapshot was made, but some files could not be read (named on stderr).
+        if (err?.code === 3 && args[0] === 'backup') resolve(`${stdout}\n${stderr}`);
+        else if (err) reject(new Error((stderr || err.message).trim().slice(-400)));
         else resolve(stdout);
       });
   });
@@ -94,6 +101,15 @@ let running = false;
 export function backupRunning(): boolean { return running; }
 export function claimBackupLock(): boolean { if (running) return false; running = true; return true; }
 export function releaseBackupLock(): void { running = false; }
+
+function unreadable(out: string): string[] {
+  return out.split('\n').filter(l => l.includes('"message_type":"error"')).map(l => {
+    try { return String((JSON.parse(l) as { item?: string }).item ?? '?'); } catch { return '?'; }
+  });
+}
+/** For the owner: what a good backup had to leave out. */
+export const skippedNote = (s: BackupStatus): string => !s.skipped?.length ? ''
+  : `\n⚠️ Not in it, because I could not read ${s.skipped.length === 1 ? 'it' : 'them'}: ${s.skipped.slice(0, 5).map(p => `\`${cardLine(p)}\``).join(', ')}${s.skipped.length > 5 ? ' …' : ''}`;
 
 export async function runBackup(rootDir: string, dataDir: string): Promise<BackupStatus> {
   if (!backupConfigured()) return { at: new Date().toISOString(), ok: false, error: 'Backup is not set up yet. Ask me in the chat to set it up.' };
@@ -132,13 +148,16 @@ export async function runBackup(rootDir: string, dataDir: string): Promise<Backu
     const summary = out.split('\n').reverse().find(l => l.includes('"message_type":"summary"'));
     const snapshot = summary ? (JSON.parse(summary) as { snapshot_id?: string }).snapshot_id?.slice(0, 8) : undefined;
 
+    const skipped = unreadable(out);
+    if (skipped.length) log.warn({ context: 'backup', skipped: skipped.slice(0, 20) }, 'Some files could not be read');
+
     // Weekly: keep 7 daily, 4 weekly, 6 monthly.
     const lastPrune = Number(getKv(PRUNE_KEY) || 0);
     if (Date.now() - lastPrune > 7 * 86400_000) {
       await restic(dataDir, rootDir, ['forget', '--tag', 'cakeagent', '--keep-daily', '7', '--keep-weekly', '4', '--keep-monthly', '6', '--prune']);
       setKv(PRUNE_KEY, String(Date.now()));
     }
-    status = { at: new Date().toISOString(), ok: true, snapshot, seconds: Math.round((Date.now() - started) / 1000) };
+    status = { at: new Date().toISOString(), ok: true, snapshot, seconds: Math.round((Date.now() - started) / 1000), ...(skipped.length ? { skipped: skipped.slice(0, 20) } : {}) };
     log.info({ context: 'backup', snapshot, seconds: status.seconds }, 'Backup finished');
   } catch (err) {
     status = { at: new Date().toISOString(), ok: false, error: (err as Error).message };
@@ -207,7 +226,7 @@ export function backupReport(): string {
   const lines = ['Backup: encrypted (restic), nightly after 03:00.'];
   if (running) lines.push('A backup is running right now.');
   if (!last) lines.push('No backup has run yet.');
-  else if (last.ok) lines.push(`Last backup: ${last.at.slice(0, 16).replace('T', ' ')} UTC, snapshot ${last.snapshot ?? '?'} (${last.seconds ?? '?'}s).`);
+  else if (last.ok) lines.push(`Last backup: ${last.at.slice(0, 16).replace('T', ' ')} UTC, snapshot ${last.snapshot ?? '?'} (${last.seconds ?? '?'}s).${skippedNote(last)}`);
   else lines.push(`Last attempt failed at ${last.at.slice(0, 16).replace('T', ' ')} UTC: ${last.error}`);
   const check = lastCheck();
   if (check?.ok) lines.push(`Last test read (monthly): ${check.at.slice(0, 10)}, part ${check.subset} of the data, no errors.`);

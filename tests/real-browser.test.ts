@@ -93,6 +93,16 @@ test('browser container: starts locked down, Chromium works, private targets are
         assert.equal(readFileSync(path!, 'utf-8'), body, name);
       }
       assert.match(await download(links.THREE!), /not a PDF/);
+      // Keys in the page's text, a field and a button never reach the model.
+      const page = `<h1>Two-factor authentication</h1><p>Enter this key: <code>JBSW Y3DP EHPK 3PXP</code></p>` +
+        `<input aria-label=KEY value=${'sk_live_'}4eC39HqLyjWDarjtT1zdp7dc><button>Copy ${'ghp_'}16C7e42F292c6912E7710c838347Ae178B4a</button>`;
+      ab('open', `data:text/html,${encodeURIComponent(page)}`);
+      const see = async (action: string) => ((await browserTools(createRunState(), dir)[0]!.handler({ action } as never, {})) as { content: Array<{ text: string }> }).content[0]!.text;
+      const read = await see('read'), snapshot = await see('snapshot');
+      assert.match(read, /Enter this key: \[hidden 2FA setup key \d+\]/);
+      assert.match(snapshot, /textbox "KEY".*: \[hidden key \d+\][\s\S]*Copy \[hidden key \d+\]/);
+      assert.doesNotMatch(read + snapshot, /JBSW|sk_live|ghp_/);
+      assert.match(await see('screenshot'), /No screenshot/);
     } finally { closeDb(); rmSync(dir, { recursive: true, force: true }); }
     ab('open', 'http://192.168.1.1/');
     assert.match(ab('get', 'text', 'body'), /Blocked by CakeAgent/);

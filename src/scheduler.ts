@@ -27,9 +27,17 @@ export function nextRunOf(type: ScheduledTask['scheduleType'], value: string, no
   return iso ? { next: iso } : { error: 'A one-time task needs nextRun or scheduleValue as an ISO 8601 timestamp.' };
 }
 
+/** After a run of `task` (as it was when the run started): when it runs next. */
 export function advanceScheduledTask(task: ScheduledTask, error?: string): void {
   const now = new Date();
   const lastRun = now.toISOString();
+
+  // Postponed or changed while it ran: the new time stands.
+  const saved = store.getScheduleById(task.id);
+  if (saved && (saved.nextRun !== task.nextRun || saved.scheduleType !== task.scheduleType || saved.scheduleValue !== task.scheduleValue)) {
+    store.updateSchedule(task.id, { lastRun, lastError: error ?? null });
+    return;
+  }
 
   if (!task.recurring || task.scheduleType === 'once') {
     store.updateSchedule(task.id, { status: 'completed', lastRun, lastError: error ?? null });

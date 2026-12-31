@@ -147,3 +147,15 @@ test('watcher: parcels go on the list, an event card replaces the alert, newslet
   assert.deepEqual(sent.map(s => s.text), ['📬 *N*: subj23', '📬 *N*: Your ticket'], 'a failed card falls back to the alert');
   assert.match(sent[1]!.data[3]!, /^un:[0-9a-f]{16}:a$/);
 });
+
+test('watcher: an alert Telegram did not take waits for the next brief', async () => {
+  const { digestSince } = await import('../src/watchers.js');
+  const w = new MailWatcher({
+    send: async () => {}, sendButtons: async () => { throw new Error('offline'); },
+    triage: async items => items.map(i => ({ uid: i.uid, importance: 'urgent', summary: '' })),
+    isPaused: () => false, settings: () => ({ ...DEFAULT_SETTINGS, quietHours: '' }),
+  });
+  (w as unknown as { batch: unknown[] }).batch.push({ uid: 77, from: 'N <n@x.example>', sender: 'n@x.example', subject: 'Offline alert', snippet: 'x', headers: {} });
+  await w.flush();
+  assert.match(digestSince(Date.now() - 60_000), /Offline alert/);
+});

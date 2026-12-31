@@ -140,3 +140,21 @@ test('cron: the next run is after now in the hour repeated at the DST change', (
     if (tz === undefined) delete process.env.TZ; else process.env.TZ = tz;
   }
 });
+
+test('cron: around the clock change a daily task runs once', () => {
+  const tz = process.env.TZ;
+  process.env.TZ = 'Europe/Berlin';
+  try {
+    const runs = (cron: string, from: string, n: number) => {
+      const out: string[] = [];
+      for (let t = new Date(from); out.length < n;) { t = computeNextCronRun(parseCronExpression(cron)!, t)!; out.push(t.toISOString().slice(0, 16)); }
+      return out;
+    };
+    assert.deepEqual(runs('30 2 * * *', '2026-10-24T12:00:00Z', 2), ['2026-10-25T00:30', '2026-10-26T01:30']);
+    assert.deepEqual(runs('30 2 * * *', '2026-03-28T12:00:00Z', 3), ['2026-03-29T01:00', '2026-03-30T00:30', '2026-03-31T00:30']);
+    assert.deepEqual(runs('0 3 * * *', '2026-03-28T12:00:00Z', 2), ['2026-03-29T01:00', '2026-03-30T01:00']);
+    assert.deepEqual(runs('30 * * * *', '2026-10-25T00:00:00Z', 3), ['2026-10-25T00:30', '2026-10-25T01:30', '2026-10-25T02:30']);
+  } finally {
+    if (tz === undefined) delete process.env.TZ; else process.env.TZ = tz;
+  }
+});

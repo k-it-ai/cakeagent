@@ -8,6 +8,7 @@ import { htmlToText, jsonIn, untrustedBlock } from '../src/security.js';
 import { createHooks, findBashDeny } from '../src/hooks.js';
 import { createRunState, INJECTION_PATTERNS } from '../src/types.js';
 import { displayName } from '../src/connectors/mail.js';
+import { showsKeys } from '../src/pagekeys.js';
 
 // Outside text is read in the bot's own process, and the watchdog ends a bot
 // that is busy for 60 s: no page, mail or command may take long to look at.
@@ -25,6 +26,10 @@ test('a hostile page or mail is read quickly', () => {
   for (const part of ['<', '<!', '<!--', '<script ', '<script>', '<script></script', '<style>< /', '< ']) {
     quick(`page of ${part}`, () => htmlToText(part.repeat(2 * MB / part.length)));
     quick(`page of ${part} with an end`, () => htmlToText(part.repeat(2 * MB / part.length) + '>'));
+  }
+  // agent-browser hands over up to 2 MB.
+  for (const part of ['a', '-', 'a-', 'a.', 'abcd ', 'ABCD ', 'abcd.', 'A2-/+', '1234-', 'a1b2c3d4-', 'otpauth://', 'https://', '2fa recovery ', 'backup code a1b2c3d4 ', 'a'.repeat(600) + '@']) {
+    quick(`keys in ${part.slice(0, 20)}`, () => showsKeys('2fa recovery code\n' + part.repeat(2 * MB / part.length) + '@', true));
   }
   quick('fence', () => untrustedBlock('X', '[' + ' '.repeat(200_000)));
   quick('role', () => INJECTION_PATTERNS.some(p => p.test('\n'.repeat(200_000))));

@@ -65,7 +65,7 @@ export function initVault(dataDir: string): boolean {
   return true;
 }
 
-/** For tests. */
+/** With the key itself: the login export and tests. */
 export function initVaultWithKey(k: Buffer): void {
   key = k;
 }

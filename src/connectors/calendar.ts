@@ -311,7 +311,8 @@ const MAX_ICS = 64 * 1024;
 /** Read a calendar file from a mail. Null when it is none we can act on (an answer, one date of a series). */
 export function parseMailedEvent(text: string): MailedEvent | null {
   // eslint-disable-next-line no-control-regex
-  const lines = textLines(text.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, ''));
+  text = text.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, '');
+  const lines = textLines(text);
   const method = (lines.find(l => l.name === 'METHOD')?.value ?? 'PUBLISH').trim().toLowerCase();
   if (method !== 'request' && method !== 'cancel' && method !== 'publish') return null;
   const first = parseIcsEvents(text)[0];
@@ -328,6 +329,8 @@ export function parseMailedEvent(text: string): MailedEvent | null {
     return keep;
   });
   const events = eventLines(lines).filter(ev => ev.some(l => l.name === 'UID' && unescapeText(l.value).slice(0, 500) === uid));
+  // The card shows one event, so only one may go into the calendar.
+  if (events.length !== 1) return null;
   const ics = ['BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//CakeAgent//EN',
     ...zones.map(l => l.raw),
     ...events.flatMap(ev => ['BEGIN:VEVENT', ...ev.filter(l => KEEP.test(l.name)).map(l => l.raw), 'END:VEVENT']),

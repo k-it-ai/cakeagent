@@ -15,6 +15,7 @@ const STUBS = mkdtempSync(join(tmpdir(), 'helper-stubs-'));
 for (const cmd of ['apt', 'apt-get', 'systemctl', 'nft', 'iptables', 'ip6tables', 'ufw', 'firewall-cmd', 'fail2ban-client', 'netfilter-persistent', 'certbot', 'sshd']) {
   writeFileSync(join(STUBS, cmd), '#!/bin/sh\necho "RAN $0 $*"\n', { mode: 0o755 });
 }
+writeFileSync(join(STUBS, 'apt-cache'), '#!/bin/sh\nprintf "sudo\\ng++\\npython3.12\\nopenssh-server\\n"\n', { mode: 0o755 });
 
 function helper(...args: string[]) {
   const r = spawnSync('bash', [SETUP, ...args], {
@@ -37,12 +38,22 @@ const denied: string[][] = [
   ['apt', 'install', 'sudo'],
   ['apt', 'remove', 'openssh-server'],
   ['apt', 'install'],
+  // a name that does not exist is a pattern for apt
+  ['apt', 'remove', 'sud.'],
+  ['apt', 'install', 'openssh.server-'],
+  ['apt', 'purge', 'su+do'],
   ['apt', 'download', 'nginx'],
   // systemctl: paths would load agent-written units
   ['systemctl', 'enable', '/opt/cakeagent/data/tmp/evil.service'],
   ['systemctl', 'link', '/tmp/evil.service'],
   ['systemctl', 'start', 'nginx', 'evil'],
   ['systemctl', 'stop', 'ssh'],
+  ['systemctl', 'start', 'poweroff.target'],
+  ['systemctl', 'start', 'emergency.service'],
+  ['systemctl', 'restart', 'systemd-reboot.service'],
+  ['systemctl', 'stop', 'systemd-networkd'],
+  ['systemctl', 'stop', 'systemd-networkd.socket'],
+  ['systemctl', 'mask', 'NetworkManager'],
   ['systemctl', 'restart', 'cakeagent'],
   // jobs: fixed names only, one argument
   ['run-job', 'uninstall'],
@@ -60,6 +71,10 @@ const denied: string[][] = [
   ['firewall-cmd', '--new-zone-from-file=/etc/shadow'],
   // nft: file loading echoes file content on parse errors
   ['nft', '-f', '/etc/shadow'],
+  ['nft', '-nf', '/etc/shadow'],
+  ['nft', '-cf/etc/shadow'],
+  ['nft', '--fil=/etc/shadow'],
+  ['nft', '-ni'],
   ['nft', 'flush', 'ruleset'],
   ['nft', 'flush ruleset'],
   ['nft', '-a', 'flush', 'ruleset'],
@@ -75,6 +90,10 @@ const denied: string[][] = [
   ['iptables', '--flu', 'INPUT'],
   ['iptables', '-vP', 'INPUT', 'ACCEPT'],
   ['iptables', '-P', 'INPUT', 'ACCEPT'],
+  ['iptables', '-PINPUT', 'ACCEPT'],
+  ['iptables', '--pol', 'INPUT', 'ACCEPT'],
+  ['iptables', '--policy=INPUT', 'ACCEPT'],
+  ['iptables', '-w', '-P', 'INPUT', '-v', 'ACCEPT'],
   // fail2ban: action definitions run as root
   ['fail2ban-client', 'set', 'sshd', 'action', 'iptables', 'actionban', 'id'],
   ['fail2ban-client', 'stop'],
@@ -87,6 +106,8 @@ const denied: string[][] = [
   ['certbot', 'certonly', '-nc', '/tmp/cli.ini'],
   ['certbot', 'certonly', '-c', '/tmp/cli.ini'],
   ['certbot', 'certonly', '--work-dir=/tmp/x'],
+  ['certbot', 'certonly', '--wor', '/tmp/x'],
+  ['certbot', 'certonly', '--log=/tmp/x'],
   // ufw
   ['ufw', 'disable'],
   ['ufw', 'allow', '22'],
@@ -151,6 +172,11 @@ const allowed: string[][] = [
   ['systemctl', 'restart', 'nginx'],
   ['systemctl', 'daemon-reload'],
   ['systemctl', 'restart', 'fail2ban'],
+  ['systemctl', 'enable', 'nginx.service'],
+  ['apt', 'install', 'g++', 'python3.12'],
+  ['iptables', '-P', 'INPUT', 'DROP'],
+  ['iptables', '-A', 'INPUT', '-pTCP', '--dport', '80', '-j', 'ACCEPT'],
+  ['nft', '-a', 'list', 'ruleset'],
   ['nft', 'list', 'ruleset'],
   ['ufw', 'default', 'deny', 'incoming'],
   ['ufw', 'reload'],
@@ -202,8 +228,8 @@ test('update: packages, sudo rules and users come from the new release', () => {
   const upd = src.slice(src.indexOf('if [ "${1:-}" = "update" ]'), src.indexOf('# --- Refresh'));
   assert.ok(upd.indexOf('install_helper "$VERIFIED/setup.sh"') < upd.indexOf('"$BASH_BIN" "$HELPER" refresh'));
   assert.doesNotMatch(upd, /^\s*(ensure_packages|write_sudoers|ensure_vault|ensure_mcp_user)\b/m, 'not from the old script');
-  // Root and people only: the bot has no rule for it.
-  assert.doesNotMatch(src.slice(src.indexOf('write_sudoers()'), src.indexOf('ensure_vault()')), /refresh/);
+  // Root and people only: the bot has no rule for these.
+  assert.doesNotMatch(src.slice(src.indexOf('write_sudoers()'), src.indexOf('ensure_vault()')), /refresh|export-logins/);
 });
 
 test('update: database copy is taken and put back', async () => {
@@ -282,4 +308,39 @@ test('service file: containers can start in it', () => {
   assert.match(unit, /^OOMPolicy=continue$/m);
   assert.match(unit, /^Environment=XDG_RUNTIME_DIR=\/run\/cakeagent$/m);
   assert.match(readFileSync(SETUP, 'utf-8'), /RUNTIME_DIR="\/run\/\$SERVICE_NAME"/);
+});
+
+test('update: one that was cut off starts again from the version that last ran', () => {
+  const src = readFileSync(SETUP, 'utf-8');
+  const part = src.slice(src.indexOf('  DONE=$(cat "$INSTALLED_FILE"'), src.indexOf('  installed() {'));
+  const dir = mkdtempSync(join(tmpdir(), 'cutoff-'));
+  const run = (cmd: string) => spawnSync('bash', ['-ec', cmd], { cwd: dir, encoding: 'utf-8' });
+  const git = 'git -c user.name=t -c user.email=t@x.test -c commit.gpgsign=false';
+  assert.equal(run(`git init -q . && ${git} commit -q --allow-empty -m 1 && ${git} commit -q --allow-empty -m 2`).status, 0);
+  const at = (rev: string) => run(`git rev-parse ${rev}`).stdout.trim();
+  const from = (installed: string | null, head = at('HEAD')) => {
+    writeFileSync(join(dir, 'installed'), installed ?? '');
+    const r = run(`as_svc() { "$@"; }; INSTALLED_FILE='${dir}/installed'; BEFORE=${head}\n${part}\necho "$BEFORE"`);
+    assert.equal(r.status, 0, r.stderr);
+    return r.stdout.trim().split('\n').at(-1);
+  };
+  assert.equal(from(at('HEAD~1')), at('HEAD~1'), 'the code moved on, but never ran');
+  assert.equal(from(at('HEAD')), at('HEAD'));
+  assert.equal(from(null), at('HEAD'), 'no note yet (an older install)');
+  assert.equal(from('0'.repeat(40)), at('HEAD'));
+  assert.equal(from(at('HEAD'), at('HEAD~1')), at('HEAD~1'), 'put back by hand to an older version');
+  // Every way out after the code changed goes back to that version.
+  const upd = src.slice(src.indexOf('if [ "${1:-}" = "update" ]'), src.indexOf('# --- Refresh'));
+  assert.equal(upd.match(/if \[ "\$CHANGED" = 1 \]; then rollback; fi/g)?.length, 2);
+});
+
+test('privilege split: shared folders are opened by the owner of each file, never by root', () => {
+  const src = readFileSync(SETUP, 'utf-8');
+  const fn = src.slice(src.indexOf('share_dir() {'), src.indexOf('# <<< svcfiles'));
+  assert.doesNotMatch(fn, /^\s*(?:find|chmod|chgrp|setfacl)\b/m);
+  // Started from a folder the other users cannot enter (root's home).
+  for (const job of ['browser', 'privsep']) {
+    const block = src.slice(src.indexOf(`if [ "\${1:-}" = "${job}" ]`));
+    assert.ok(block.indexOf('\n  cd /') > 0 && block.indexOf('\n  cd /') < block.indexOf('sudo -u'), job);
+  }
 });

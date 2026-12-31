@@ -39,6 +39,21 @@ close_code() {
   as_svc find "$INSTALL_DIR" -xdev \( -path "$INSTALL_DIR/workspace" -o -path "$INSTALL_DIR/data" -o -path "$INSTALL_DIR/agent-home" \) -prune \
     -o -user "$SERVICE_USER" ! -type l -perm /022 -exec chmod go-w {} +
 }
+
+# A tree both users work in: setgid and a default ACL, so each can use what the
+# other writes, whatever its umask is. Done by the owner of each file: the agent
+# user could swap a path for a link, and root would follow it anywhere. Twice as
+# the service user, for its files in folders the agent user has to open first.
+share_dir() {
+  local u
+  [ -d "$1" ] || install -d -o "$SERVICE_USER" -g "$SERVICE_USER" -m 2770 "$1"
+  sudo -u "$(stat -c %U "$1")" setfacl -m "g:$SERVICE_USER:rwX,d:g:$SERVICE_USER:rwX" "$1" || return 1
+  for u in "$SERVICE_USER" "$AGENT_USER" "$SERVICE_USER"; do
+    sudo -u "$u" find "$1" -xdev -user "$u" ! -type l -exec chgrp -h "$SERVICE_USER" {} + -exec chmod g+rwX {} + \
+      -exec setfacl -m "g:$SERVICE_USER:rwX" {} + 2>/dev/null || true
+    sudo -u "$u" find "$1" -xdev -user "$u" -type d -exec chmod g+s {} + -exec setfacl -m "d:g:$SERVICE_USER:rwX" {} + 2>/dev/null || true
+  done
+}
 # <<< svcfiles
 
 # The orchestrator may invoke only these setup.sh subcommands through sudo,
@@ -141,6 +156,13 @@ UNIT
 }
 # Refuse with a reason (to stderr) and stop.
 deny() { echo "Denied: $*" >&2; exit 1; }
+
+# The Node.js the service runs with. A root job has a short PATH of its own.
+service_node() {
+  local n
+  n=$(sed -n 's|^ExecStart=\(/[^ ]*\) .*|\1|p' "/etc/systemd/system/$SERVICE_NAME.service" 2>/dev/null | head -1)
+  if [ -n "$n" ] && [ -x "$n" ]; then echo "$n"; else command -v node; fi
+}
 
 # The service unit for this server: install dir, node binary and user filled in.
 render_unit() {  # SRC NODE_BIN NODE_DIR
@@ -348,7 +370,6 @@ validate_config_path() {
     /etc/caddy/*|\
     /etc/systemd/system/*.service|/etc/systemd/system/*.timer|/etc/systemd/system/*.socket|\
     /etc/systemd/system/*.path|/etc/systemd/system/*.mount|/etc/systemd/system/*.target|\
-    /etc/systemd/system/*.conf.d/*.conf|\
     /etc/systemd/resolved.conf.d/*.conf|/etc/systemd/network/*|\
     /etc/letsencrypt/cli.ini|/etc/letsencrypt/renewal-hooks/*/*|\
     /etc/sysctl.d/*.conf|\
@@ -394,7 +415,8 @@ if [ "${1:-}" = "install-config" ]; then
   if [ "$(wc -c < "$TMP")" -gt $((1024 * 1024)) ]; then
     deny "config content exceeds the 1 MiB limit"
   fi
-  chmod 0644 "$TMP"
+  # certbot runs only hooks that are executable.
+  case "$TARGET" in /etc/letsencrypt/renewal-hooks/*) chmod 0755 "$TMP" ;; *) chmod 0644 "$TMP" ;; esac
   mv "$TMP" "$TARGET"
   trap - EXIT
   echo "Wrote $TARGET ($(wc -c < "$TARGET") bytes)"
@@ -441,7 +463,7 @@ if [ "${1:-}" = "certbot" ]; then
       --pre-*|--po*|--dep*|--renew-h*|--manual-a*|--manual-c*)
         deny "${arg%%=*} — use /etc/letsencrypt/renewal-hooks/{pre,deploy,post}/ via install-config instead"
         ;;
-      --con*|--work*|--logs*|--cert-p*|--key-p*|--chain*|--fullchain*|--csr*|--nginx-*|--apache-*|-c*|-[!-]*c*)
+      --con*|--wo*|--lo*|--cert-p*|--key-p*|--chain*|--fullchain*|--csr*|--nginx-*|--apache-*|-c*|-[!-]*c*)
         deny "${arg%%=*} — path redirection not allowed (certbot must use default /etc/letsencrypt layout)"
         ;;
     esac
@@ -466,12 +488,6 @@ fi
 # agent complete a common admin task ("harden SSH") on request.
 if [ "${1:-}" = "harden-sshd" ]; then
   DROPIN="/etc/ssh/sshd_config.d/99-cakeagent-hardening.conf"
-  BACKUP=""
-  if [ -f "$DROPIN" ]; then
-    BACKUP="$(mktemp "${DROPIN}.bak.XXXXXX")"
-    cp -a "$DROPIN" "$BACKUP"
-  fi
-  mkdir -p /etc/ssh/sshd_config.d
 
   # Check for at least one authorized_keys file before disabling password auth.
   # This prevents locking out password-only users. We check all users' home
@@ -493,6 +509,12 @@ if [ "${1:-}" = "harden-sshd" ]; then
     exit 1
   fi
 
+  mkdir -p /etc/ssh/sshd_config.d
+  BACKUP=""
+  if [ -f "$DROPIN" ]; then
+    BACKUP="$(mktemp "${DROPIN}.bak.XXXXXX")"
+    cp -a "$DROPIN" "$BACKUP"
+  fi
   TMP="$(mktemp "${DROPIN}.XXXXXX.tmp")"
   trap 'rm -f "$TMP"; [ -n "$BACKUP" ] && rm -f "$BACKUP"' EXIT
   cat > "$TMP" <<'HARDENING'
@@ -615,6 +637,7 @@ fi
 # --- Browser (human/root only: installs Podman and builds the container) ---
 if [ "${1:-}" = "browser" ]; then
   echo "🍰 Setting up the isolated browser..."
+  cd /   # the service user may not enter the folder this was started from
   apt_install podman uidmap slirp4netns || { echo "❌ Could not install Podman" >&2; exit 1; }
   if ! grep -q "^${SERVICE_USER}:" /etc/subuid 2>/dev/null; then
     usermod --add-subuids 200000-265535 --add-subgids 200000-265535 "$SERVICE_USER"
@@ -668,6 +691,25 @@ if [ "${1:-}" = "secret" ]; then
   exit 0
 fi
 
+# --- All website logins as a file for another password app ---
+# On your computer: ssh root@SERVER bash /usr/local/lib/cakeagent/setup.sh export-logins > logins.csv
+# Only for root and not in sudoers. The key goes to the export on stdin.
+if [ "${1:-}" = "export-logins" ]; then
+  if [ -t 1 ]; then
+    echo "This would print every password on the screen. On your computer, run:" >&2
+    echo "  ssh root@SERVER bash $HELPER export-logins > logins.csv" >&2
+    exit 1
+  fi
+  vault_key() {
+    if [ -e /etc/credstore.encrypted/cakeagent-vault ]; then systemd-creds decrypt --name=cakeagent-vault /etc/credstore.encrypted/cakeagent-vault -
+    else cat /etc/credstore/cakeagent-vault; fi
+  }
+  # shellcheck disable=SC2016  # $1 and $2 belong to the inner shell
+  vault_key | as_svc sh -c 'cd "$1" && exec "$2" dist/src/export.js' sh "$INSTALL_DIR" "$(service_node)" || exit 1
+  echo "Import the file into your password app, then delete it: the passwords in it are readable by anyone." >&2
+  exit 0
+fi
+
 # The MCP user exists only alongside the privilege split. Idempotent: run by
 # `privsep` and by `update`, so installs that had the split before get it too.
 ensure_mcp_user() {
@@ -697,6 +739,7 @@ ensure_mcp_user() {
 # data/ is closed to the agent except data/tmp and data/downloads.
 if [ "${1:-}" = "privsep" ]; then
   echo "🍰 Enabling the privilege split..."
+  cd /   # the other users may not enter the folder this was started from
   had_chats=""
   [ ! -e "$INSTALL_DIR/data/store.db" ] || had_chats=" Conversations start fresh (memory is kept)."
   command -v setfacl &>/dev/null || apt_install acl
@@ -707,8 +750,11 @@ if [ "${1:-}" = "privsep" ]; then
   # Any failure from here on must not leave the bot stopped: it is the only
   # way the owner hears about the result.
   trap 'systemctl start "$SERVICE_NAME" 2>/dev/null || true' EXIT
-  pkill -u "$SERVICE_USER" 2>/dev/null || true
-  id "$AGENT_USER" &>/dev/null && { pkill -u "$AGENT_USER" 2>/dev/null || true; }
+  for sig in TERM KILL; do
+    pkill -"$sig" -u "$SERVICE_USER" 2>/dev/null || true
+    id "$AGENT_USER" &>/dev/null && { pkill -"$sig" -u "$AGENT_USER" 2>/dev/null || true; }
+    sleep 1
+  done
   for p in "$INSTALL_DIR" "$INSTALL_DIR/data" "$INSTALL_DIR/workspace" "$INSTALL_DIR/data/tmp" \
            "$INSTALL_DIR/data/downloads" "$INSTALL_DIR/agent-home"; do
     if [ -L "$p" ]; then echo "   ❌ $p is a symlink — refusing." >&2; exit 1; fi
@@ -722,25 +768,16 @@ if [ "${1:-}" = "privsep" ]; then
   if ! grep -q "^${AGENT_USER}:" /etc/subuid 2>/dev/null; then
     usermod --add-subuids 400000-465535 --add-subgids 400000-465535 "$AGENT_USER"
   fi
-  # Shared trees: setgid + default ACL so both users can read what the other
-  # writes, whatever the creating process's umask is.
-  share_dir() {
-    [ -d "$1" ] || install -d -o "$SERVICE_USER" -g "$SERVICE_USER" -m 2770 "$1"
-    find "$1" -xdev ! -type l -exec chgrp -h "$SERVICE_USER" {} + -exec chmod g+rwX {} +
-    find "$1" -xdev -type d -exec chmod g+s {} +
-    find "$1" -xdev ! -type l -exec setfacl -m "g:$SERVICE_USER:rwX" {} +
-    find "$1" -xdev -type d -exec setfacl -m "d:g:$SERVICE_USER:rwX" {} +
-  }
-  share_dir "$AGENT_HOME"; chown "$AGENT_USER" "$AGENT_HOME"
-  share_dir "$INSTALL_DIR/workspace"
-  share_dir "$INSTALL_DIR/data/tmp"
-  share_dir "$INSTALL_DIR/data/downloads"
   # Code is readable, not writable. data/ is traverse-only; everything in it
   # except the two shared folders is private to the orchestrator.
   chgrp "$SERVICE_USER" "$INSTALL_DIR" "$INSTALL_DIR/data"
   chmod 750 "$INSTALL_DIR"
-  close_code
   chmod 710 "$INSTALL_DIR/data"
+  for p in "$AGENT_HOME" "$INSTALL_DIR/workspace" "$INSTALL_DIR/data/tmp" "$INSTALL_DIR/data/downloads"; do
+    share_dir "$p" || { echo "   ❌ Could not share $p (does the disk support ACLs?)" >&2; exit 1; }
+  done
+  chown -h "$AGENT_USER" "$AGENT_HOME"
+  close_code
   find "$INSTALL_DIR/data" -xdev -mindepth 1 ! -type l ! -path "$INSTALL_DIR/data/tmp*" ! -path "$INSTALL_DIR/data/downloads*" -exec chmod go-rwx {} +
   ENV_FILE="$INSTALL_DIR/.env"
   ensure_mcp_user || exit 1
@@ -784,6 +821,7 @@ db_restore() {
 # tag with a valid SSH signature from that file is installed. Otherwise the
 # tracked branch is followed.
 ALLOWED_SIGNERS="/etc/cakeagent/allowed_signers"
+INSTALLED_FILE="/var/lib/cakeagent/installed"   # the commit that last came up
 if [ "${1:-}" = "update" ]; then
   echo "🍰 Updating CakeAgent..."
   cd "$INSTALL_DIR"
@@ -792,8 +830,16 @@ if [ "${1:-}" = "update" ]; then
     exit 1
   fi
   BEFORE=$(as_svc git rev-parse HEAD)
-  NODE_DIR=$(dirname "$(command -v node)")
-  NODE_BIN=$(command -v node)
+  # An update that was cut off (power, reboot) left the new code unbuilt or
+  # untested: start again from the version that last ran.
+  DONE=$(cat "$INSTALLED_FILE" 2>/dev/null || true)
+  if [[ "$DONE" =~ ^[0-9a-f]{40}$ ]] && [ "$DONE" != "$BEFORE" ] && as_svc git merge-base --is-ancestor "$DONE" "$BEFORE" 2>/dev/null; then
+    echo "   The last update did not finish — doing it again."
+    BEFORE="$DONE"
+  fi
+  installed() { if install -d -m 0700 "${INSTALLED_FILE%/*}"; then echo "$1" > "$INSTALLED_FILE" || true; fi; }
+  NODE_BIN=$(service_node)
+  NODE_DIR=$(dirname "$NODE_BIN")
   npm_as_svc() { as_svc bash -c "export PATH='$NODE_DIR':\$PATH && $1"; }
   rebuild() { npm_as_svc "npm ci --ignore-scripts --no-fund --no-audit && npm run --silent build"; }
   rollback() {
@@ -883,10 +929,15 @@ if [ "${1:-}" = "update" ]; then
        [ ! -s "$VERIFIED/setup.sh" ] || [ ! -s "$VERIFIED/cakeagent.service" ]; then
       rm -rf "$VERIFIED"
       echo "   ❌ Could not read setup.sh / cakeagent.service from the verified release." >&2
+      if [ "$CHANGED" = 1 ]; then rollback; fi
       exit 1
     fi
     install_helper "$VERIFIED/setup.sh"
-    "$BASH_BIN" "$HELPER" refresh || { rm -rf "$VERIFIED"; exit 1; }
+    if ! "$BASH_BIN" "$HELPER" refresh; then
+      rm -rf "$VERIFIED"
+      if [ "$CHANGED" = 1 ]; then rollback; fi
+      exit 1
+    fi
     # Kept for a rollback: the old code may not run under the new unit.
     if [ "$CHANGED" = 1 ] && [ -f "$UNIT_FILE" ]; then
       PREV_UNIT=$(mktemp); cp -p "$UNIT_FILE" "$PREV_UNIT"
@@ -915,6 +966,7 @@ if [ "${1:-}" = "update" ]; then
       fi
       if [ "$ok" = 1 ]; then
         [ -n "$PREV_UNIT" ] && rm -f "$PREV_UNIT"
+        installed "$TARGET"
         echo "✅ Updated to $TARGET_LABEL and running."
       else
         echo "   ❌ The new version did not come up within 90s."
@@ -933,9 +985,11 @@ if [ "${1:-}" = "update" ]; then
         exit 1
       fi
     else
+      installed "$TARGET"
       echo "✅ Updated and built. Restart pending."
     fi
   else
+    installed "$TARGET"
     echo "✅ No changes."
   fi
   exit 0
@@ -1046,7 +1100,8 @@ if [ "${1:-}" = "systemctl" ]; then
   case "$VERB" in
     stop|restart|disable|enable|mask|unmask|kill)
       case "$UNIT" in
-        ssh|sshd|ssh.service|sshd.service|ssh.socket|sshd.socket|networking|networking.service)
+        ssh|sshd|ssh.service|sshd.service|ssh.socket|sshd.socket|networking|networking.service|\
+        systemd-networkd|systemd-networkd.*|NetworkManager|NetworkManager.service)
           deny "$VERB on critical unit $UNIT"
           ;;
       esac
@@ -1056,6 +1111,11 @@ if [ "${1:-}" = "systemctl" ]; then
     stop\ nftables|stop\ firewalld|stop\ ufw|stop\ fail2ban|kill\ nftables|kill\ firewalld|kill\ ufw|kill\ fail2ban|\
     disable\ nftables|disable\ firewalld|disable\ ufw|disable\ fail2ban|mask\ nftables|mask\ firewalld|mask\ ufw|mask\ fail2ban)
       deny "$VERB would switch the firewall off: $UNIT"
+      ;;
+    # Starting one of these shuts the server down or ends every service.
+    start\ *.target|restart\ *.target|start\ emergency|start\ rescue|*\ systemd-poweroff|*\ systemd-reboot|*\ systemd-halt|\
+    *\ systemd-kexec|*\ systemd-soft-reboot|*\ systemd-suspend|*\ systemd-hibernate|*\ systemd-hybrid-sleep)
+      deny "$VERB $UNIT would stop the server or its services"
       ;;
   esac
 
@@ -1085,6 +1145,14 @@ apt_critical() {
     *cakeagent*|*sshd*|*openssh-server*|*sudo*|*systemd*|*libc6*|*grub*|*kernel*|*linux-image*) return 0 ;;
   esac
   return 1
+}
+# apt takes a name it does not know as a pattern ("sud.") when it has one of
+# these characters: only names that exist.
+apt_exact() {
+  local name="${1%%[:=]*}"
+  [[ "$name" == *[.+]* ]] || return 0
+  # Not grep -q: it stops reading early, which pipefail counts as a failure.
+  apt-cache pkgnames "$name" 2>/dev/null | grep -Fx -- "$name" >/dev/null
 }
 if [ "${1:-}" = "apt" ] || [ "${1:-}" = "apt-get" ]; then
   shift
@@ -1118,6 +1186,7 @@ if [ "${1:-}" = "apt" ] || [ "${1:-}" = "apt-get" ]; then
         if apt_critical "$pkg"; then
           deny "critical package: $pkg"
         fi
+        apt_exact "$pkg" || deny "no package with exactly this name: $pkg"
       done
       if [ "$VERB" = "install" ] && [ ${#PKGS[@]} -eq 0 ]; then
         deny "apt install needs at least one package"
@@ -1152,7 +1221,8 @@ if [ "${1:-}" = "nft" ]; then
   shift
   for arg in "$@"; do
     case "$arg" in
-      -f|--file|--file=*|-f*|-I|--includepath|--includepath=*|-I*|-i|--interactive|*include*)
+      # Joined (-nf) and abbreviated (--fil=) options too.
+      -[fIi]*|-[!-]*[fIi]*|--f*|--inc*|--int*|*include*)
         deny "nft $arg (loading files is not allowed; add rules one by one or use install-config for /etc/nftables.d/)"
         ;;
     esac
@@ -1195,8 +1265,9 @@ if [ "${1:-}" = "iptables" ] || [ "${1:-}" = "ip6tables" ]; then
       --modp*|-M*|-[!-]*M*)
         deny "$CMD $arg (runs a program as root)"
         ;;
-      -P|-[!-]*P|--policy)
-        if [ "${ARGS[$((i + 2))]:-}" = "ACCEPT" ]; then
+      # -P INPUT, -PINPUT, -vP, --pol, --policy=INPUT.
+      -P*|-[vnxfwW46]*P*|--pol*)
+        if [[ " $* " == *" ACCEPT "* ]]; then
           deny "$CMD -P ... ACCEPT (default accept policy not allowed)"
         fi
         ;;
@@ -1441,7 +1512,8 @@ if ! [[ "$BOT_TOKEN" =~ ^[0-9]+:[A-Za-z0-9_-]+$ ]]; then
 fi
 
 echo "   Validating..."
-RESULT=$(curl -sf "https://api.telegram.org/bot${BOT_TOKEN}/getMe" 2>/dev/null || echo '{"ok":false}')
+# Keys go to curl on its stdin: its arguments are visible to every user.
+RESULT=$(curl -sf -K - <<< "url = \"https://api.telegram.org/bot${BOT_TOKEN}/getMe\"" 2>/dev/null || echo '{"ok":false}')
 if echo "$RESULT" | grep -q '"ok":true'; then
   BOT_NAME=$(echo "$RESULT" | grep -o '"first_name":"[^"]*"' | cut -d'"' -f4)
   echo "   ✅ $BOT_NAME"
@@ -1502,7 +1574,7 @@ case "$AUTH_CHOICE" in
     read -rsp "   API key: " AUTH_KEY; echo ""
     if ! [[ "$AUTH_KEY" =~ ^sk-ant-[A-Za-z0-9_-]+$ ]]; then echo "   ❌ Expected a key starting with sk-ant-"; exit 1; fi
     echo "   Validating..."
-    if curl -sf -o /dev/null -H "x-api-key: ${AUTH_KEY}" -H "anthropic-version: 2023-06-01" https://api.anthropic.com/v1/models; then
+    if curl -sf -o /dev/null -K - -H "anthropic-version: 2023-06-01" https://api.anthropic.com/v1/models <<< "header = \"x-api-key: ${AUTH_KEY}\""; then
       echo "   ✅ Key works"
     else
       echo "   ❌ Anthropic rejected the key"; exit 1
@@ -1513,7 +1585,7 @@ case "$AUTH_CHOICE" in
     read -rsp "   OpenRouter key: " AUTH_KEY; echo ""
     if ! [[ "$AUTH_KEY" =~ ^sk-or-[A-Za-z0-9_-]+$ ]]; then echo "   ❌ Expected a key starting with sk-or-"; exit 1; fi
     echo "   Validating..."
-    if curl -sf -o /dev/null -H "Authorization: Bearer ${AUTH_KEY}" https://openrouter.ai/api/v1/key; then
+    if curl -sf -o /dev/null -K - https://openrouter.ai/api/v1/key <<< "header = \"Authorization: Bearer ${AUTH_KEY}\""; then
       echo "   ✅ Key works"
     else
       echo "   ❌ OpenRouter rejected the key"; exit 1

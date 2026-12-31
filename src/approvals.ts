@@ -89,6 +89,7 @@ export async function requestApproval(
     logAudit('approval_unavailable', req.title.slice(0, 200));
     return 'rejected';
   }
+  if (state?.over) return 'rejected';   // stopped while the tool was still working
   const cardText = card(req, state?.label);
   if ((req.detail ?? '').length > MAX_CARD_DETAIL || cardText.length > MAX_CARD_TEXT) {
     logAudit('approval_too_long', `${cardText.length} ${req.title.slice(0, 200)}`);

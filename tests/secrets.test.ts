@@ -369,3 +369,49 @@ test('ask_secret: a background task never takes the owner\'s next message', asyn
     assert.equal(captureActive('7'), false);
   }
 });
+
+test('secrets: a new mail password waits until connect_mail has tried it', async () => {
+  const { newPassword, keepNewPassword } = await import('../src/secrets.js');
+  const chat = fakeChat();
+  setSecret('mail_password', 'the-old-mailbox');
+  const p = requestSecret('42', 'mail_password', 'app password', '');
+  await new Promise(r => setImmediate(r));
+  assert.match(chat.sent[0]!, /setup\.sh secret mail_password`/);
+  await interceptSecret('42', 'the-new-mailbox', 60);
+  assert.equal(await p, 'saved');
+  assert.deepEqual([getSecret('mail_password'), newPassword('MAIL_PASSWORD')], ['the-old-mailbox', 'the-new-mailbox']);
+  keepNewPassword('mail_password');
+  assert.deepEqual([getSecret('mail_password'), getSecret('mail_password_new')], ['the-new-mailbox', null]);
+  keepNewPassword('mail_password');
+  assert.equal(getSecret('mail_password'), 'the-new-mailbox');
+});
+
+test('secrets: a picture is no password; the time running out while a message is deleted stores nothing', async () => {
+  const chat = fakeChat();
+  const p = requestSecret('42', 'pic_key', 'Key', '');
+  await new Promise(r => setImmediate(r));
+  assert.equal(await interceptSecret('42', undefined, 70), true);
+  assert.match(chat.sent.at(-1)!, /as a text message/);
+  assert.equal(getSecret('pic_key'), null);
+  await interceptSecret('42', '/cancel', 71);
+  assert.equal(await p, 'cancelled');
+
+  const sent: string[] = [];
+  initSecretCapture({ send: async (_c, t) => { sent.push(t); }, deleteMessage: async () => { await new Promise(r => setTimeout(r, 80)); return true; } });
+  const late = requestSecret('42', 'late_two', 'Key', '', undefined, 30);
+  await new Promise(r => setImmediate(r));
+  assert.equal(await interceptSecret('42', 'pw_0123456789', 72), true);
+  assert.equal(await late, 'timeout');
+  assert.equal(getSecret('late_two'), null);
+  assert.match(sent.at(-1)!, /nothing was stored/);
+});
+
+test('secrets: two captures started at the same moment: the first one ends, none is left hanging', async () => {
+  fakeChat();
+  const results = [requestSecret('42', 'one_key', 'One', ''), requestSecret('42', 'two_key', 'Two', '')];
+  await new Promise(r => setImmediate(r));
+  assert.equal(await results[0], 'cancelled');
+  await interceptSecret('42', 'val_0123456789', 80);
+  assert.equal(await results[1], 'saved');
+  assert.deepEqual([getSecret('one_key'), getSecret('two_key')], [null, 'val_0123456789']);
+});

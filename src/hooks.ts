@@ -8,8 +8,8 @@ import { neverAllow, ruleFor, setRule } from './rules.js';
 import { log } from './logger.js';
 import { homedir } from 'node:os';
 import { agentUser } from './privsep.js';
-import { basename, join, resolve, isAbsolute } from 'node:path';
-import { lstatSync, readdirSync } from 'node:fs';
+import { basename, dirname, join, resolve, isAbsolute } from 'node:path';
+import { existsSync, lstatSync, readdirSync } from 'node:fs';
 
 // Normalize command for pattern matching. Quotes and backslashes are removed
 // (to defeat `b"a"sh`), and newlines are folded to spaces (to defeat
@@ -116,7 +116,7 @@ function bashTokens(cmd: string): string[] {
 }
 
 function tokenCandidates(token: string, baseDir: string, look: PathLookup, extraDirs: string[] = []): string[] {
-  if (!token || token.startsWith('/dev/')) return [];
+  if (!token || (token.startsWith('/dev/') && resolve(token).startsWith('/dev/'))) return [];
   // Support options with an attached path (`-o/etc/passwd`, `-I/usr`), which
   // otherwise look like flags and bypass the path check.
   const attachedPath = token.match(/^-[A-Za-z]+(\/.*)$/);
@@ -416,10 +416,8 @@ const BASH_DENY = [
   /`[^`]+`/,                           // backtick execution
   /\|\s*(ba)?sh\b/,                    // pipe to shell
   /\|\s*zsh\b/,
-  /\b(curl|wget)\b.*\|\s*(ba)?sh/,     // download-and-execute
   /\beval\b/,                          // eval
-  /\b(?:ba|da|k|fi|z)?sh\s+-[a-z]*c\b/, // bash/dash/ksh/fish/zsh -c and combined flags (-lc)
-  /\b(?:ba|da|k|fi|z)?sh\s+-[a-z]*c\S*/,// attached -c code after quote removal
+  /\b(?:ba|da|k|fi|z)?sh\s+-[a-z]*c/,  // bash/dash/ksh/fish/zsh -c, combined (-lc) and with the code attached
   /\bpython[23]?\s+-c(?:\s|\S)/,       // python -c (attached or spaced)
   /\bperl\s+-[eE](?:\s|\S)/,            // perl -e/-E
   /\bnode\s+(?:-e|--eval)(?:\s|\S)/,   // node -e/--eval
@@ -668,11 +666,48 @@ function namedPaths(command: string, baseDir: string): string[] {
   return [...new Set(bashTokens(cmd).flatMap(t => pathCandidates(t, baseDir, look, cdTargets)))];
 }
 
-/** The files a command names that were written after reading outside content. */
+const SCRIPT_FILE = /\.(?:py|js|mjs|cjs|ts|sh|bash|rb|pl|php)$/;
+const RUNS_CODE = /(?:^|[\s;&|(/])(?:python[\d.]*|node|deno|bun|tsx|ruby|perl|php|(?:ba|da|z)?sh)(?=\s|$)/;
+const RUNS_FOLDER = /(?:^|[\s;&|(/])(?:pytest|npm|npx|yarn|pnpm|make|python[\d.]*\s+-m)(?=\s|$)/;
+
+/** Whether Python has a module of this name: a file beside a script would take its place. */
+function isPythonModule(name: string): boolean {
+  const dirs = ['/usr/lib', '/usr/local/lib', '/opt/cakeagent-docs/lib'].flatMap(root => {
+    try { return readdirSync(root).filter(d => /^python3/.test(d)).flatMap(d => ['', 'dist-packages', 'site-packages'].map(s => join(root, d, s))); } catch { return []; }
+  });
+  return dirs.some(d => existsSync(join(d, `${name}.py`)) || existsSync(join(d, name)));
+}
+
+/**
+ * Files beside a script that it loads without the command naming them: the
+ * script (or the code in the command) mentions them, or they take the place of
+ * a Python module. make, npm and the like: whatever lies in the folder.
+ */
+function loadedFiles(command: string, named: string[], baseDir: string, known: string[]): string[] {
+  const scripts = named.filter(p => SCRIPT_FILE.test(p));
+  const cmd = expandAllBraces(normalizeCommand(command));
+  const folder = RUNS_FOLDER.test(cmd);
+  if (!scripts.length && !folder && !RUNS_CODE.test(cmd)) return [];
+  const dirs = new Set([canonicalPath(baseDir), ...bashCdTargets(cmd, baseDir, new PathLookup()), ...scripts.map(p => dirname(p))]);
+  const near = known.filter(k => dirs.has(dirname(k)) && !/\.(?:md|txt|csv|pdf|png|jpe?g|html?)$/i.test(k));
+  if (!near.length || folder) return near;
+  const words = new Set([command, ...scripts.map(p => { try { return readFileNoFollow(p).text; } catch { return ''; } })].flatMap(s => s.split(/[^\w-]+/)));
+  return near.filter(k => {
+    const name = basename(k).replace(/\..*$/, '');
+    return words.has(name) || name === 'node_modules' || isPythonModule(name);
+  });
+}
+
+/** The files a command names or loads that were written after reading outside content. */
 function taintedFilesIn(command: string, baseDir: string): string[] {
   const known = taintedFiles();
-  return known.length ? namedPaths(command, baseDir).filter(p => isTaintedFile(p, known)) : [];
+  if (!known.length) return [];
+  const named = namedPaths(command, baseDir);
+  return [...new Set([...named.filter(p => isTaintedFile(p, known)), ...loadedFiles(command, named, baseDir, known)])];
 }
+
+/** Searches the text of every file below a folder. */
+const SEARCHES_FOLDER = /\b[ef]?grep\b[^|;&]*\s(?:-[a-zA-Z]*[rR]|--(?:dereference-)?recursive\b)|(?:^|[\s;&|(/])(?:rg|ag|ack)\s/;
 
 /** What a shell command left in the workspace since `since`: new folders (whole) and new or changed files. */
 function changedSince(dir: string, since: number, budget = { left: 20_000 }): string[] {
@@ -698,7 +733,6 @@ function changedSince(dir: string, since: number, budget = { left: 20_000 }): st
 
 const NETWORK_CODE = /\b(?:requests\.\w|urllib|httpx|aiohttp|axios|fetch\s*\(|https?\.(?:get|request|client)|socket\.|curl\s|wget\s|imaplib|paramiko|Net::HTTP)/;
 const INLINE_CODE = /\b(?:python[\d.]*|node|deno|bun|ruby|perl|php|(?:ba|da|z)?sh)\b[^\n;|&]*(?:\s-[a-zA-Z]*[ce]\b|\s--eval\b|<<)/;
-const SCRIPT_FILE = /\.(?:py|js|mjs|cjs|ts|sh|bash|rb|pl|php)$/;
 
 /** A command that runs code which goes to the network itself (a script file, inline after -c/-e, or a heredoc). */
 function runsNetworkCode(command: string, baseDir: string): boolean {
@@ -742,17 +776,20 @@ export function readsOutsideFile(
   const data = canonicalPath(resolve(dataDir));
   const outside = (p: string) => isPathInside(join(data, 'downloads'), p) || isPathInside(join(data, 'tmp'), p);
   if (toolName === 'Read' || toolName === 'Grep' || toolName === 'Glob') {
-    const p = input.file_path ?? input.path;
-    if (!p) return false;
-    const real = canonicalPath(resolve(baseDir, p));
-    return outside(real) || isTaintedFile(real);
+    const real = canonicalPath(resolve(baseDir, input.file_path ?? input.path ?? '.'));
+    const known = taintedFiles();
+    return outside(real) || isTaintedFile(real, known) || (toolName === 'Grep' && known.some(k => isPathInside(real, k)));
   }
   if (toolName === 'Bash') {
     const cmd = normalizeCommand(input.command ?? '');
     const look = new PathLookup();
     try {
       const cdTargets = bashCdTargets(cmd, baseDir, look);
-      return bashTokens(cmd).some(t => pathCandidates(t, baseDir, look, cdTargets).some(outside));
+      const known = taintedFiles();
+      const below = SEARCHES_FOLDER.test(cmd);
+      return bashTokens(cmd).some(t => pathCandidates(t, baseDir, look, cdTargets).some(p =>
+        outside(p) || isTaintedFile(p, known) || (below && known.some(k => isPathInside(p, k))))) ||
+        (below && [baseDir, ...cdTargets].some(d => known.some(k => isPathInside(canonicalPath(d), k))));
     } catch {
       return true;  // a glob too broad to list: assume it reached them
     }
@@ -771,7 +808,9 @@ export function createHooks(state: RunState, workspaceDir = './workspace', dataD
     // Integrations describe their own tools: a search that returns one is their text.
     const external = toolName === 'ToolSearch' && 'tool_response' in input &&
       /mcp__(?!cakeagent__)/.test(JSON.stringify(input.tool_response) ?? '');
-    const source = taintSource(external ? 'mcp__external__' : toolName)
+    const fenced = toolName === 'mcp__cakeagent__list_schedules' && 'tool_response' in input &&
+      JSON.stringify(input.tool_response)?.includes('[UNTRUSTED');
+    const source = taintSource(external ? 'mcp__external__' : toolName) ?? (fenced ? 'a stored document or list' : null)
       ?? (toolName === 'Bash' && (fetchesFromNetwork(ti.command ?? '') || runsNetworkCode(ti.command ?? '', baseDir)) ? 'the web' : null)
       ?? (readsOutsideFile(toolName, ti, dataDir, baseDir) ? 'a downloaded file' : null);
     if (source) {
@@ -971,6 +1010,13 @@ export function createHooks(state: RunState, workspaceDir = './workspace', dataD
         if (resolvedPathBlocked(filePath, protectedFiles, baseDir)) {
           logAudit('file_denied', filePath);
           return deny('Protected file — access blocked');
+        }
+        // What lies elsewhere (the home folder: Python start-up files, tool
+        // settings) runs later without any command naming it.
+        const real = canonicalPath(resolve(baseDir, filePath)), data = canonicalPath(resolve(dataDir));
+        if (state.tainted && ![canonicalPath(baseDir), join(data, 'downloads'), join(data, 'tmp')].some(d => isPathInside(d, real))) {
+          logAudit('file_denied', `${filePath} (after outside content)`);
+          return deny(`After reading ${state.tainted}, files can only be written in the workspace and the download/tmp folders`);
         }
         return allow();
       }],

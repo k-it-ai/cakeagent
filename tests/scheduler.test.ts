@@ -79,3 +79,16 @@ test('scheduler: one-shot completes after a failed attempt', () => {
   assert.equal(updated.status, 'completed');
   assert.equal(updated.lastError, 'failed once');
 });
+
+test('scheduler: a change made while the task runs stands', () => {
+  const later = new Date(Date.now() + 3_600_000).toISOString();
+  const once = store.getScheduleById(add({ task: 'remind', scheduleType: 'once', recurring: false }))!;
+  store.updateSchedule(once.id, { nextRun: later });
+  advanceScheduledTask(once);
+  const o = store.getScheduleById(once.id)!;
+  assert.deepEqual([o.status, o.nextRun, !!o.lastRun], ['active', later, true]);
+  const cron = store.getScheduleById(add({ task: 'daily' }))!;
+  store.updateSchedule(cron.id, { scheduleValue: '0 8 * * *', nextRun: later });
+  advanceScheduledTask(cron);
+  assert.equal(store.getScheduleById(cron.id)!.nextRun, later);
+});

@@ -87,6 +87,18 @@ test('scan: duplicates are not filed twice; non-documents are left alone', async
   assert.equal(cat.status, 'not_document');
 });
 
+test('scan: a file swapped for a link while it is read is not filed', async () => {
+  const { symlinkSync, rmSync: rm } = await import('node:fs');
+  const secret = join(tmp, 'secret.txt'); writeFileSync(secret, 'secret');
+  const img = join(tmp, 'swap.jpg'); writeFileSync(img, 'jpeg');
+  const other = GOOD.replace(/"vendor":\s*"[^"]*"/, '"vendor":"Swapped"');
+  const blocked = await scanDocument(fakeDeps({ fast: other, strong: '' }, []), img, { stillAllowed: () => false });
+  assert.equal(blocked.status, 'error');
+  rm(img); symlinkSync(secret, img);
+  const r = await scanDocument(fakeDeps({ fast: other, strong: '' }, []), img);
+  assert.equal(r.status, 'error', r.message);
+});
+
 test('scan: digital PDFs are read from their text layer, without giving the model the file', async () => {
   const pdf = join(tmp, 'invoice.pdf');
   writeFileSync(pdf, makePdf(['Rechnung Nr. 4711', 'Stadtwerke Musterstadt', 'Datum 01.12.2026', 'Gesamtbetrag 54,20 EUR']));

@@ -15,6 +15,8 @@
 // same way). The browser can type it (fill_secret) only into a page on that
 // website's domain; the password itself never appears in the conversation. An
 // account of the owner's own needs their tap for every sign-in (browser.ts).
+// A login the bot created can also hold the 2FA setup key; the browser types the
+// current code the same way.
 
 import { randomInt } from 'node:crypto';
 import { tool } from '@anthropic-ai/claude-agent-sdk';
@@ -24,9 +26,10 @@ import { vaultDelete, vaultGet, vaultList, vaultSet } from './vault.js';
 import { deleteKv, getKv, logAudit, setKv } from './store.js';
 import type { RunState } from './types.js';
 import { waitForOwner } from './types.js';
-import { ownerOkIfTainted } from './approvals.js';
+import { ownerOkIfTainted, requestApproval } from './approvals.js';
 import { cardLine, oneLine } from './security.js';
 import { toolText as text } from './types.js';
+import { parseTotp, totpCode, totpUri } from './totp.js';
 
 export const SECRET_NAME_RE = /^[a-z][a-z0-9_]{1,40}$/;
 const SECRET_PREFIX = 'secret.';
@@ -50,6 +53,15 @@ export function takeSecret(name: string): string | null {
 export function setSecret(name: string, value: string): void {
   if (!SECRET_NAME_RE.test(name)) throw new Error('Invalid secret name');
   vaultSet(SECRET_PREFIX + name, 'secret', value);
+}
+
+/** Passwords of a connected account: a new one waits here until the connect tool has tried it. */
+const TRIED_FIRST = /^(?:mail|caldav|carddav)_password$/;
+export const newPassword = (envName: string): string | null =>
+  process.env[envName]?.trim() || getSecret(`${envName.toLowerCase()}_new`) || configValue(envName);
+export function keepNewPassword(name: string): void {
+  const value = takeSecret(`${name}_new`);
+  if (value) setSecret(name, value);
 }
 
 /**
@@ -145,6 +157,7 @@ type CaptureResult = 'saved' | 'cancelled' | 'timeout';
 /** Take the owner's next message in chatId; ends with the run that asked. */
 async function awaitCapture(chatId: string, what: Pick<PendingCapture, 'name' | 'label' | 'store' | 'answer'>,
   state: RunState | undefined, timeoutMs: number): Promise<CaptureResult> {
+  supersede(chatId);   // another one may have started while the question was sent
   let timedOut = false;
   let entry: PendingCapture | undefined;
   const saved = await waitForOwner(state, new Promise<boolean>(resolve => {
@@ -163,6 +176,7 @@ export async function requestSecret(chatId: string, name: string, label: string,
   timeoutMs = CAPTURE_TIMEOUT_MS): Promise<CaptureResult> {
   if (!notifier) return 'cancelled';
   supersede(chatId);
+  const target = TRIED_FIRST.test(name) ? `${name}_new` : name;
   await notifier.send(chatId,
     `🔑 *Send me your ${label}* as the next message.\n${hint ? hint + '\n' : ''}` +
     `I store it encrypted and delete your message right away. It never goes into the chat history or to the AI model.\n` +
@@ -170,7 +184,7 @@ export async function requestSecret(chatId: string, name: string, label: string,
     // one-time pasted address, nor for integration keys (vault only).
     (name === 'oauth_reply' || name.startsWith('mcp_') ? '/cancel to stop.'
       : `/cancel to stop. Prefer a terminal? Run \`sudo bash /usr/local/lib/cakeagent/setup.sh secret ${name}\`, then tell me here.`));
-  const r = await awaitCapture(chatId, { name, label, store: v => setSecret(name, v) }, state, timeoutMs);
+  const r = await awaitCapture(chatId, { name, label, store: v => setSecret(target, v) }, state, timeoutMs);
   logAudit('secret_capture', `${name}: ${r}`);
   return r;
 }
@@ -185,7 +199,7 @@ export async function requestLogin(chatId: string, site: string, username: strin
   // the agent into asking cannot pose as somebody else.
   await notifier.send(chatId,
     `🔑 *Send me your password* as the next message.\nWebsite: \`${site}\`\nUser: \`${cardLine(username)}\`\n` +
-    (old ? `⚠️ This replaces the login stored for \`${cardLine(old.username)}\`.\n` : '') +
+    (old ? `⚠️ This replaces the login stored for \`${cardLine(old.username)}\`${old.totp && old.username !== username ? ' and its 2FA key' : ''}.\n` : '') +
     'Only if you want me to keep it. I store it encrypted, delete your message right away, type it only into pages of that website, ' +
     'and ask you before every sign-in. It never goes into the chat history or to the AI model.\n/cancel to stop.');
   const r = await awaitCapture(chatId, { name: 'login', label: `Login for ${site}`, store: v => { storeLogin(site, username, v, true); } }, state, timeoutMs);
@@ -235,6 +249,12 @@ export async function interceptSecret(chatId: string, text: string | undefined, 
     return /^\/cancel(@\w+)?$/i.test(value);
   }
   const gone = telegramMessageId !== null && await notifier?.deleteMessage(chatId, telegramMessageId).catch(() => false);
+  // The time ran out, or the run ended, while the message was being deleted.
+  if (captures.get(chatId) !== p) {
+    logAudit('secret_late', gone ? 'deleted unread' : 'not read, not deleted');
+    await notifier?.send(chatId, `That came just as I stopped waiting, so nothing was stored.${gone ? '' : ' ⚠️ I could not delete your message: please delete it yourself.'}`);
+    return true;
+  }
   const deleted = gone ? 'I deleted your message.' : '⚠️ I could not delete your message: please delete it yourself.';
   if (p.answer) {
     if (!value || value.length > 200) {
@@ -298,6 +318,10 @@ interface Login {
   site: string; username: string; password: string; createdAt: string;
   /** An account the owner already had: every sign-in needs their tap. */
   own?: boolean;
+  /** Two-factor setup key, as an otpauth:// address. */
+  totp?: string;
+  /** The keys before that, newest first: the website may not have accepted the new one. */
+  oldTotp?: string[];
 }
 
 /** "co.uk", "com.au": a login for one of these would fit every website under it. */
@@ -341,9 +365,24 @@ export function generatePassword(): string {
 }
 
 export function storeLogin(site: string, username: string, password: string, own = false): Login {
-  const login: Login = { site, username, password, createdAt: new Date().toISOString(), ...(own ? { own } : {}) };
+  // A changed password leaves the account's 2FA as it is.
+  const old = getLogin(site);
+  const keys = old?.username === username ? { totp: old.totp, oldTotp: old.oldTotp } : {};
+  const login: Login = { site, username, password, createdAt: new Date().toISOString(), ...(own ? { own } : {}), ...keys };
   vaultSet(loginName(site), 'secret', JSON.stringify(login));
   return login;
+}
+
+/** Keep the 2FA setup key of a stored login; null when it is not one. */
+export function storeTotp(site: string, key: string): { code: string } | null {
+  const l = getLogin(site);
+  const t = parseTotp(key);
+  if (!l || !t) return null;
+  const totp = totpUri(t, l.site, l.username);
+  // A website shows a new key at every attempt; which one it took nobody tells us.
+  const oldTotp = [l.totp, ...l.oldTotp ?? []].filter((k): k is string => !!k && k !== totp).slice(0, 10);
+  vaultSet(loginName(site), 'secret', JSON.stringify({ ...l, totp, ...(oldTotp.length ? { oldTotp } : {}) } satisfies Login));
+  return totpCode(t);
 }
 
 export function createLogin(site: string, username: string): Login {
@@ -357,12 +396,13 @@ export function getLogin(site: string): Login | null {
   } catch { return null; }
 }
 
-export function listLogins(): Array<Omit<Login, 'password'>> {
+/** Without the password; `totp` only says whether there is a 2FA key. */
+export function listLogins(): Array<Omit<Login, 'password' | 'totp' | 'oldTotp'> & { totp: boolean }> {
   try {
     return vaultList().filter(e => e.name.startsWith(LOGIN_PREFIX))
       .map(e => getLogin(e.name.slice(LOGIN_PREFIX.length)))
       .filter((l): l is Login => !!l)
-      .map(({ password: _, ...l }) => l);
+      .map(({ password: _, oldTotp: __, totp, ...l }) => ({ ...l, totp: !!totp }));
   } catch { return []; }
 }
 
@@ -377,6 +417,7 @@ export function allSecretValues(): string[] {
       } else if (e.name.startsWith(LOGIN_PREFIX)) {
         const l = getLogin(e.name.slice(LOGIN_PREFIX.length));
         if (l) out.push(l.password);
+        for (const uri of [l?.totp, ...l?.oldTotp ?? []]) if (uri) out.push(uri, parseTotp(uri)!.secret);
       }
     }
   } catch { /* vault unavailable */ }
@@ -393,6 +434,19 @@ function encodings(v: string): string[] {
 export function scrubSecrets(text: string, values = allSecretValues()): string {
   let out = text;
   for (const v of values) if (v) for (const e of encodings(v)) out = out.split(e).join('[secret]');
+  return out;
+}
+
+/**
+ * The same for what the owner writes or quotes. A password can be an everyday
+ * word or a short number: "berlin" stays, "123456" goes only when it stands alone.
+ */
+export function scrubOwnerText(text: string): string {
+  const values = allSecretValues().filter(v => !/^\p{L}{1,15}$/u.test(v));
+  let out = scrubSecrets(text, values.filter(v => v.length >= 12));
+  for (const v of values) {
+    if (v.length < 12) out = out.replace(new RegExp(`(?<![\\p{L}\\p{N}])${v.replace(/[\\^$.*+?()[\]{}|/-]/g, '\\$&')}(?![\\p{L}\\p{N}])`, 'gu'), '[secret]');
+  }
   return out;
 }
 
@@ -422,7 +476,7 @@ export function secretTools(state: RunState, chatId: string): Array<SdkMcpToolDe
     tool(
       'create_login',
       'Create a new login for a website the owner asked you to sign up for: generates a strong password and stores it encrypted with the username. ' +
-      'Returns nothing secret. Then use browse with action "fill_secret" on the password field; it only works on that website. Ask the owner (ask_owner) before signing up.',
+      'Returns nothing secret; the owner can look the password up with /logins. Then use browse with action "fill_secret" on the password field; it only works on that website. Ask the owner (ask_owner) before signing up.',
       {
         site: z.string().max(200).describe('Website domain or URL, e.g. vapi.ai'),
         username: z.string().min(1).max(200).describe('Usually the owner\'s email address'),
@@ -458,13 +512,13 @@ export function secretTools(state: RunState, chatId: string): Array<SdkMcpToolDe
     ),
     tool(
       'list_logins',
-      'List the logins and secrets stored for the owner (names and usernames only, never values).',
+      'List the logins and secrets stored for the owner (names and usernames only, never values). The owner sees the passwords you created with /logins.',
       {},
       async () => {
         const logins = listLogins();
         const secrets = listSecretNames();
         return text([
-          logins.length ? 'Logins:\n' + logins.map(l => `- ${l.site} (${l.username}, ${l.own ? 'the owner\'s account, stored' : 'created'} ${l.createdAt.slice(0, 10)})`).join('\n') : 'No logins.',
+          logins.length ? 'Logins:\n' + logins.map(l => `- ${l.site} (${l.username}, ${l.own ? 'the owner\'s account, stored' : 'created'} ${l.createdAt.slice(0, 10)}${l.totp ? ', 2FA' : ''})`).join('\n') : 'No logins.',
           secrets.length ? 'Keys: ' + secrets.join(', ') : 'No keys.',
         ].join('\n'));
       },
@@ -474,10 +528,15 @@ export function secretTools(state: RunState, chatId: string): Array<SdkMcpToolDe
       'Delete a stored key (by name) or a login (site).',
       { name: z.string().max(200).describe('Key name, or "login:<site>"') },
       async (a) => {
-        if (!await ownerOkIfTainted(state, `Delete stored ${a.name.startsWith('login:') ? 'login' : 'key'} "${a.name}"`, '')) return text('Not done: the owner did not approve.');
+        const site = a.name.startsWith('login:') ? siteOf(a.name.slice(6)) : null;
+        const title = `Delete stored ${a.name.startsWith('login:') ? 'login' : 'key'} "${a.name}"`;
+        // Without the 2FA key nobody gets into the account any more.
+        const agreed = site && getLogin(site)?.totp
+          ? await requestApproval({ title, detail: 'With its 2FA setup key. Without that key nobody can sign in there any more, unless you turned 2FA off or saved the key elsewhere (/logins shows it).' }, state) === 'approved'
+          : await ownerOkIfTainted(state, title, '');
+        if (!agreed) return text('Not done: the owner did not approve.');
         let ok = false;
         if (a.name.startsWith('login:')) {
-          const site = siteOf(a.name.slice(6));
           ok = !!site && vaultDelete(loginName(site));
         } else if (SECRET_NAME_RE.test(a.name)) {
           ok = vaultDelete(SECRET_PREFIX + a.name);
@@ -489,10 +548,19 @@ export function secretTools(state: RunState, chatId: string): Array<SdkMcpToolDe
   ];
 }
 
-/** Resolve a secret reference for the browser: "login:<site>" → its password, bound to the site. */
-export function resolveSecretRef(ref: string): { value: string; site: string; username: string; own: boolean } | null {
-  const m = /^(login|login-user):(.*)$/s.exec(ref);
+/**
+ * Resolve a secret reference for the browser, bound to the site: "login:<site>"
+ * is its password, "login-code:<site>" the 2FA code of this moment (read
+ * `value` when it is typed, not before the owner's tap).
+ */
+export function resolveSecretRef(ref: string): { kind: 'password' | 'user' | 'code'; readonly value: string; site: string; username: string; own: boolean; readonly seconds?: number } | null {
+  const m = /^(login|login-user|login-code):(.*)$/s.exec(ref);
   const site = m && siteOf(m[2]!);
   const l = site ? getLogin(site) : null;
-  return l && { value: m![1] === 'login' ? l.password : l.username, site: l.site, username: l.username, own: !!l.own };
+  if (!l) return null;
+  const about = { site: l.site, username: l.username, own: !!l.own };
+  if (m![1] === 'login') return { kind: 'password', value: l.password, ...about };
+  if (m![1] === 'login-user') return { kind: 'user', value: l.username, ...about };
+  const t = l.totp ? parseTotp(l.totp) : null;
+  return t && { kind: 'code', get value() { return totpCode(t).code; }, get seconds() { return totpCode(t).seconds; }, ...about };
 }

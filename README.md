@@ -7,7 +7,7 @@
 [![Build](https://github.com/k-it-ai/cakeagent/actions/workflows/build.yml/badge.svg)](https://github.com/k-it-ai/cakeagent/actions/workflows/build.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-A personal AI agent you can actually read — around 16,000 lines of TypeScript and 8 runtime dependencies.
+A personal AI agent you can actually read — around 16,700 lines of TypeScript and 8 runtime dependencies.
 
 CakeAgent connects Claude to Telegram and gives it tools, voice, scheduling, file access, web fetch, and code execution. On top of that it works like a secretary:
 
@@ -28,11 +28,11 @@ Runs as a single Node.js 22+ process under a dedicated system user. No web UI, n
 
 Open-source AI assistants have a bloat problem. The popular ones ship 400K+ lines of code, 50+ dependencies, WebSocket control planes, and custom plugin marketplaces — then get hit with critical RCE vulnerabilities and tens of thousands of exposed instances. Their plugin ecosystems? Some have been found to leak credentials.
 
-CakeAgent does little itself and lets the ecosystem do the rest. The entire codebase is ~15,900 lines. Integrations come from two open ecosystems — MCP (thousands of tool servers) and skills.sh (CLI knowledge packs). No custom plugin format, no marketplace.
+CakeAgent does little itself and lets the ecosystem do the rest. The entire codebase is ~16,700 lines. Integrations come from two open ecosystems — MCP (thousands of tool servers) and skills.sh (CLI knowledge packs). No custom plugin format, no marketplace.
 
 | | CakeAgent | Popular alternatives |
 |---|---|---|
-| **Source code** | ~15,900 LOC | 400K+ LOC, 50+ modules |
+| **Source code** | ~16,700 LOC | 400K+ LOC, 50+ modules |
 | **Dependencies** | 8 | 47+ direct |
 | **Open ports** | 0 | WebSocket, HTTP API |
 | **Telegram** | ~400 LOC raw `fetch()` | Framework + adapter |
@@ -250,7 +250,7 @@ How it reads them, cheapest first:
 2. **Photos and scans**: Claude reads the image directly. A separate OCR step would not help — the model already reads text in images, and OCR tends to lose the layout that tells a total from a subtotal.
 3. A fast model extracts the fields. If a field is missing or it is unsure, the strong model gets one more try. Only what is still unreadable is asked of you — nothing is guessed.
 
-Invoices arriving **by mail** with a PDF or image attached are spotted and filed the same way. The first time, you choose *Always / Just this one / No*; change it later in `/settings` (`autoFileInvoices`).
+Invoices arriving **by mail** with a PDF or image attached are spotted and filed the same way. The first time, you choose *Always / Just this one / No*; to change it later, tell the agent ("stop filing invoices by itself").
 
 Each filed receipt or invoice comes as a card: 📅 remind me the day before it is due, 💶 paid, ✅ put it on my task list, 🛡 warranty (2 years by default; a reminder 30 days before it ends), ↩️ undo.
 
@@ -306,13 +306,13 @@ For sites without an API, the agent drives a real Chromium ([agent-browser](http
 
 ### Keys and passwords
 
-**In short:** the AI never sees them. Telegram could, for a moment. On your server they are encrypted.
+**In short:** the AI never sees the passwords. Telegram could, for a moment. On your server they are encrypted. `/logins` shows you what is stored.
 
 **When the bot needs a password or key**, it says "Send me … as the next message". The bot's program, not the AI, takes that one message out of the chat: it encrypts it, stores it, and has Telegram delete it. The AI is only told "stored". So send passwords **only after that question**, never in a normal message, because the AI reads those. `/cancel` stops.
 
 If you are too late (10 minutes) or the bot restarts while it waits, it tells you not to send it any more, and deletes unread what was already on its way.
 
-**When the bot signs in somewhere**, the AI only says "type the login for phone.example into this field". The program opens the vault, checks that the page really belongs to that website (https, a password field, not a frame from another site), and types it. If the page shows the password back, it is blacked out before the AI reads the page.
+**When the bot signs in somewhere**, the AI only says "type the login for phone.example into this field". The program opens the vault, checks that the page really belongs to that website (https, a password field, not a frame from another site), and types it. If the page shows the password back, it is blacked out before the AI reads the page. New keys a website shows (an API key, a 2FA setup key, recovery codes) are cut out as well: the AI reads "[hidden key 3]" and can only say "store number 3". They are recognised by their shape, so a very short or unusual one could slip through.
 
 **Who can see a password you send?**
 
@@ -320,7 +320,7 @@ If you are too late (10 minutes) or the bot restarts while it waits, it tells yo
 |---|---|
 | The AI (Anthropic or OpenRouter) | **No.** It gets the name of the website and your user name, never the password |
 | Telegram | **Yes, in principle, for a moment.** Chats with bots are encrypted on the way and [on Telegram's servers](https://telegram.org/faq#q-so-how-do-you-encrypt-data), but Telegram holds the keys: end-to-end encrypted "secret chats" do not exist for bots. The bot deletes the message within seconds and says so if that failed. What Telegram keeps internally nobody outside can check |
-| Someone with your unlocked phone or your Telegram account | Not the password: it is deleted, and the bot never shows one. But they can use your bot. Turn on Telegram's two-step verification and a passcode for the app |
+| Someone with your unlocked phone or your Telegram account | Not a password you sent: it is deleted, and the bot never shows it. **But they can open `/logins`** and see the accounts the bot created, and use your bot. Turn on Telegram's two-step verification and a passcode for the app |
 | Your server | Encrypted in the database (AES-256-GCM); the key is kept apart from it. Whoever has root on the server, its provider included, could get at it, as with any program that signs in by itself |
 | Your backup | Included, encrypted with your backup password |
 | The website | Yes, that is what the password is for |
@@ -333,9 +333,21 @@ If you are too late (10 minutes) or the bot restarts while it waits, it tells yo
 sudo bash /usr/local/lib/cakeagent/setup.sh secret vapi_api_key
 ```
 
-**Accounts the bot creates for you** (only when you ask) get a random password: 20 characters from the system's cryptographic random source, about 120 bits, a different one for every website. The bot does not show it to you either. To have an account in your own password manager, use "Forgot password" on the website, let your password manager make a new one, and say "remember my login for *site*".
+**Accounts the bot creates for you** (only when you ask) get a random password: 20 characters from the system's cryptographic random source, about 120 bits, a different one for every website. `/logins` shows it to you.
 
 **Accounts you already have:** say "remember my login for *site*". You see the exact website and user name before you send the password, and from then on every sign-in needs your tap on a card that names the website and page. Changed your password? Say it again, the old one is replaced. "Forget my login for *site*" deletes it. Captchas and phone or ID checks come to you.
+
+**`/logins`: look them up.** A list of your websites; tap one and the message shows website, user name, password and, if there is one, the 2FA code and setup key for one minute. A tap on a value copies it. The bot's program does this, not the AI, and the message changes in place, so nothing pops up as a notification. For your own accounts you see only the website and user name. Each time, the password passes through Telegram once more.
+
+**Two-factor codes (2FA)** for accounts the bot created: say "turn on 2FA for *site*". You confirm on a card, the bot keeps the setup key encrypted and makes the 6-digit codes itself. To have the codes in Apple's Passwords app too, copy the setup key from `/logins` and paste it there under *Set Up Verification Code*. Password and codes are then in one place: that helps when a website leaks passwords, not when somebody breaks into your server. For accounts you already had, keep the codes in your own app.
+
+**All of them in another password app:** on your computer (not in the chat), with your server's address:
+
+```bash
+ssh root@SERVER bash /usr/local/lib/cakeagent/setup.sh export-logins > logins.csv
+```
+
+The file has website, user name, password and 2FA key of every login, your own ones included. On a Mac: Passwords app → *File* → *Import Passwords from File*. Then **delete the file**: anyone who opens it can read everything.
 
 ### Saved details
 
@@ -411,7 +423,7 @@ CakeAgent:  Installed. Available now.
 | `place_call` / `list_calls` | Phone calls (when set up) |
 | `calls_setup` | Guided phone setup: status, connect a SIP or Twilio number, test call |
 | `ask_secret` / `forget_secret` | Collect a key from you without it entering the chat history |
-| `create_login` / `save_login` / `list_logins` | Website accounts in the vault: new ones with a generated password, or your own (a tap per sign-in) |
+| `create_login` / `save_login` / `list_logins` | Website accounts in the vault: new ones with a generated password (2FA codes too, if you want), or your own (a tap per sign-in) |
 | `browse` | Isolated browser (when set up), incl. PDF download and hand-off to you |
 
 ---
@@ -436,7 +448,7 @@ CakeAgent gives Claude real system access — it installs packages, manages serv
 | **Taint rule** | Once a task has read outside content (web, mail, calendar, browser, downloads, external tools and their error messages, messages you forward, shell commands and scripts that fetch from the network), every shell command beyond simple reads needs your OK, and so does anything that would last beyond the task: new or changed scheduled tasks, settings changes, skill installs, price watches, mail rules and every deletion. A web page cannot quietly make the agent run `curl … \| sh`, plant a task for later, or wipe what you keep. A script the agent wrote in such a task counts as outside content too: running it later asks again, with its content on the card. |
 | **Honest cards** | A card shows everything you approve: nothing is cut (too long is refused), and characters that would be invisible are written out as `⟨U+200B⟩`. |
 | **Untrusted fences** | Outside content reaches the model wrapped in `[UNTRUSTED …]` markers; markers inside the content are defused so it cannot close its own fence. |
-| **Secrets** | Mail/backup/Vapi credentials stay in the orchestrator; the agent sees names and tools, never values. Keys sent in Telegram are deleted at once and never logged; browser output is scrubbed of stored passwords; a site password is only typed on its own site, never into an embedded frame of another one, and for your own accounts only after your tap. What you send in the chat is stored encrypted; keys typed into the installer are in `.env`, readable only by root. Who can see what: *Keys and passwords*. |
+| **Secrets** | Mail/backup/Vapi credentials stay in the orchestrator; the agent sees names and tools, never values. Keys sent in Telegram are deleted at once and never logged; browser output is scrubbed of stored passwords, and new keys a page shows are replaced by a number; a site password is only typed on its own site, never into an embedded frame of another one, and for your own accounts only after your tap. What you send in the chat is stored encrypted; keys typed into the installer are in `.env`, readable only by root. Who can see what: *Keys and passwords*. |
 | **Model key** | Claude Code never gets your Anthropic/OpenRouter key. Each task gets a throwaway token for a relay inside the bot (local address only), which passes on model requests only and swaps in the real key; the token dies when the task ends. The shell cannot reach the real key at all (privilege split). |
 | **Privilege split (on by default)** | Claude Code and its shell run as a second user, `cakeagent-agent`. It cannot read the bot's environment or `data/` (only `data/tmp` and `data/downloads`), cannot change the bot's code and cannot use `sudo`. To turn it off, remove `CAKEAGENT_AGENT_USER` from `.env` and restart; to turn it on again, ask the agent or run `sudo bash /usr/local/lib/cakeagent/setup.sh privsep`. |
 
@@ -461,6 +473,7 @@ Shell commands (allowed and denied), approvals, installs and every change a tool
 | `/tasks` | Your to-dos, waiting-on and promises, with ✓ / 💤 buttons |
 | `/activity` | What I did today, what was blocked, what's coming up |
 | `/memory` | What I remember, per topic, with read / forget buttons |
+| `/logins` | Your website logins; a tap shows one for a minute. `/logins shop` filters |
 | `/rules` | Your approval rules, with 🗑 buttons |
 | `/usage` | Usage, limits and spend (with OpenRouter also its own count) |
 | `/stop` | Stop whatever is running right now |

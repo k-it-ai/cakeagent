@@ -6,6 +6,8 @@ import { DEFAULT_MODEL, VALID_MODELS, currentModel, isValidModel } from './provi
 export interface IncomingMessage {
   id: string;
   text?: string;
+  /** The text is only a label of ours ("[Photo]"): the owner wrote none. */
+  noText?: boolean;
   voiceFileId?: string;
   /** Length of a voice/audio message (Telegram), if known. */
   audioSeconds?: number;
@@ -30,6 +32,8 @@ export interface IncomingMessage {
 
 /** First character of a mail alert (watchers.ts); the rest is the sender's text. */
 export const MAIL_ALERT_ICON = { urgent: '❗', important: '📬' } as const;
+/** How the bot's messages begin that carry a sender's words: mail alerts, invoice questions, events. */
+export const OUTSIDE_ICONS = [...Object.values(MAIL_ALERT_ICON), '🧾', '📅'];
 
 /** Longest text of a message with buttons. */
 export const MAX_CARD_TEXT = 3800;
@@ -40,7 +44,7 @@ export interface Channel {
   poll(signal: AbortSignal): AsyncGenerator<TelegramUpdate>;
   send(chatId: string, text: string, opts?: SendOptions): Promise<void>;
   sendButtons(chatId: string, text: string, buttons: Button[][], opts?: SendOptions): Promise<number>;
-  editMessage(chatId: string, messageId: number, text: string, buttons?: Button[][]): Promise<void>;
+  editMessage(chatId: string, messageId: number, text: string, buttons?: Button[][]): Promise<boolean>;
   setProfilePhoto(pngPath: string): Promise<void>;
   setName(name: string): Promise<void>;
   setDescription(description: string | undefined, short: string | undefined): Promise<void>;
@@ -284,6 +288,8 @@ export interface RunState {
   label?: string;
   // A document scan may read this one file and nothing else.
   readOnlyPath?: string;
+  /** The run has ended: nothing may wait for the owner on its behalf. */
+  over?: boolean;
   // The scheduled task this run executes, if any.
   scheduleId?: number;
 }
@@ -315,6 +321,7 @@ export function heldMs(state: RunState): number {
  */
 export async function waitForOwner<T>(state: RunState | undefined, wait: Promise<T>, cancel: () => void): Promise<T> {
   if (!state) return wait;
+  if (state.over) { cancel(); return wait; }
   const open = (state.cancelWaits ??= new Set());
   if (!open.size) state.waitStart = Date.now();
   const entry = () => cancel();   // own identity: the same cancel passed twice still counts twice
@@ -329,6 +336,7 @@ export async function waitForOwner<T>(state: RunState | undefined, wait: Promise
 
 /** The run is over: end its open waits for the owner. */
 export function endOwnerWaits(state: RunState): void {
+  state.over = true;
   for (const cancel of [...(state.cancelWaits ?? [])]) cancel();
 }
 

@@ -11,8 +11,8 @@
 import { tool } from '@anthropic-ai/claude-agent-sdk';
 import type { SdkMcpToolDefinition } from '@anthropic-ai/claude-agent-sdk';
 import * as z from 'zod';
-import { copyFileSync, existsSync, mkdirSync, unlinkSync } from 'node:fs';
-import { writeShared } from './security.js';
+import { mkdirSync, unlinkSync, writeFileSync } from 'node:fs';
+import { readBytesNoFollow, writeShared } from './security.js';
 import { ownerOkIfTainted } from './approvals.js';
 import { extname, join } from 'node:path';
 import { getDb, getKv, setKv, logAudit, loadSettings } from './store.js';
@@ -98,9 +98,15 @@ export function fileReceipt(dataDir: string, raw: FileReceiptInput): Receipt {
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   const ext = (extname(input.sourcePath).toLowerCase().match(/^\.[a-z0-9]{1,5}$/)?.[0]) ?? '.bin';
   const base = receiptFileName({ date: input.date, vendor: input.vendor, total: input.total ?? null, currency: input.currency ?? null, title: input.title }, '');
+  // The agent can still change its own folders: no link is followed.
+  const { data } = readBytesNoFollow(input.sourcePath, 50 * 1024 * 1024);
   let target = join(dir, base + ext);
-  for (let i = 2; existsSync(target); i++) target = join(dir, `${base}_${i}${ext}`);
-  copyFileSync(input.sourcePath, target);
+  for (let i = 2; ; i++) {
+    try { writeFileSync(target, data, { mode: 0o600, flag: 'wx' }); break; } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+      target = join(dir, `${base}_${i}${ext}`);
+    }
+  }
   const info = getDb().prepare(`INSERT INTO receipts
     (kind, vendor, date, total, currency, tax, category, payment_method, title, due_date, notes, items, file_path, created_at, warranty_until)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
@@ -327,7 +333,7 @@ export function receiptTools(ctx: {
   state: RunState;
   dataDir: string;
   isAllowedOutboundFile: (p: string) => { ok: true; path: string } | { ok: false; reason: string };
-  scan?: (path: string, opts: { allowDuplicate?: boolean }) => Promise<ScanOutcome>;
+  scan?: (path: string, opts: { allowDuplicate?: boolean; stillAllowed?: () => boolean }) => Promise<ScanOutcome>;
 }): Array<SdkMcpToolDefinition<any>> { // eslint-disable-line @typescript-eslint/no-explicit-any
   const { state, dataDir } = ctx;
 
@@ -373,7 +379,7 @@ export function receiptTools(ctx: {
       async (a) => {
         const checked = ctx.isAllowedOutboundFile(a.path);
         if (!checked.ok) return text(`Cannot read: ${checked.reason}`);
-        const r = await ctx.scan!(checked.path, { allowDuplicate: a.allowDuplicate });
+        const r = await ctx.scan!(checked.path, { allowDuplicate: a.allowDuplicate, stillAllowed: () => ctx.isAllowedOutboundFile(a.path).ok });
         let tip = '';
         if (a.sentAsPhoto && (r.status === 'incomplete' || r.status === 'error') && !getKv('receipts:photo_tip')) {
           setKv('receipts:photo_tip', '1');

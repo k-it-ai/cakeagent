@@ -141,6 +141,9 @@ test('restore: full round trip onto a new server', { skip: !hasRestic && 'restic
     setKv('tg_offset', '4242');
     const snaps = await listSnapshots(root2, data2);
     assert.equal(snaps.length, 1);
+    // Left by an earlier restore.
+    mkdirSync(join(data2, '.pre-restore', 'data'), { recursive: true });
+    writeFileSync(join(data2, '.pre-restore', 'data', 'stale'), 'x');
     let told = false; let exited = false;
     const err = await restoreBackup(root2, data2, snaps[0], async () => { told = true; }, () => { exited = true; });
     assert.equal(err, '');
@@ -151,7 +154,7 @@ test('restore: full round trip onto a new server', { skip: !hasRestic && 'restic
     assert.equal(readFileSync(join(data2, 'rclone', 'rclone.conf'), 'utf-8'), 'current login', 'drive login kept');
     assert.equal(readFileSync(join(root2, 'workspace', 'CLAUDE.md'), 'utf-8'), 'new instructions', 'shipped instructions kept');
     assert.equal(readFileSync(join(root2, 'workspace', 'notes.md'), 'utf-8'), 'from server one');
-    assert.ok(!existsSync(join(data2, '.restore')));
+    assert.ok(!existsSync(join(data2, '.restore')) && !existsSync(join(data2, '.pre-restore', 'data', 'stale')));
 
     initDb(data2);
     assert.ok(initVault(data2));
