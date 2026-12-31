@@ -235,3 +235,13 @@ else if (a[0] === 'lsjson') { if (fs.existsSync(${JSON.stringify(join(dir, 'ok')
   assert.match(now, /^\[cloud\]\ntype = webdav\n/m);
   assert.doesNotMatch(now, /token = old|cloud_new/);
 });
+
+test('install: every Linux copy of Claude Code says which libc it is for, so npm installs only one', () => {
+  const lock = JSON.parse(readFileSync(join(import.meta.dirname, '..', 'package-lock.json'), 'utf-8')) as { packages: Record<string, { libc?: string[] }> };
+  const copies = Object.entries(lock.packages).filter(([name]) => name.includes('claude-agent-sdk-linux-'));
+  assert.ok(copies.length >= 4);
+  for (const [name, p] of copies) {
+    assert.deepEqual(p.libc, [name.endsWith('-musl') ? 'musl' : 'glibc'],
+      `${name}: put "libc" back into package-lock.json (npm 10 drops it), or 300 MB are installed twice`);
+  }
+});

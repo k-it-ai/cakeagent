@@ -44,7 +44,7 @@ CakeAgent does little itself and lets the ecosystem do the rest. The entire code
 
 ## Install
 
-Linux server with Node.js 22+ required. **Memory:** the bot itself uses about 85 MB, and each answer about 150 MB more while it is being written.
+Linux server with Node.js 22+ required. **Memory:** the bot itself uses about 85 MB, and each answer about 150 MB more while it is being written. The optional browser takes about 300 MB while a simple page is open, more on heavy sites, and nothing when it is closed. **Disk:** about 500 MB, plus about 800 MB for the browser.
 
 | Server | Works? |
 |---|---|
@@ -79,7 +79,7 @@ The setup script:
 8. Offers the optional features — each is a yes/no question you can skip, and each can also be set up later in the chat (mail and calendar are connected there: "connect my mail"):
    - **Cloud drive and encrypted backup** — installs rclone and restic; the agent connects the drive with you in the chat
    - **Phone calls** — Vapi, set up in the chat
-   - **Browser** — isolated Chromium in Podman
+   - **Browser** — isolated, slim Chromium in Podman (~800 MB of disk)
 9. Installs and starts the systemd service, with the agent's shell as a separate, weaker user (privilege split)
 
 ### After the install: everything in the chat
@@ -302,7 +302,7 @@ There is no free option for outgoing calls: every provider that connects to the 
 
 ### Browser
 
-For sites without an API, the agent drives a real Chromium ([agent-browser](https://github.com/vercel-labs/agent-browser)) inside a rootless Podman container: read-only root, no capabilities, destroyed after 10 idle minutes. All its traffic goes through a filter inside the container that only lets public internet addresses through — your home network, the server itself (loopback and its own public address) and cloud metadata addresses are blocked. The image is rebuilt weekly (03–06h) with fresh security updates. Page text is marked as untrusted. It refuses to type card numbers. **Hand-off:** on a CAPTCHA, an SMS/2FA code or "confirm in your app", you get a screenshot with the real website name; your answer is typed into the page, deleted from the chat and never shown to the AI. Ask the agent to set it up (a root job you confirm), or run `sudo bash /usr/local/lib/cakeagent/setup.sh browser`.
+For sites without an API, the agent drives a real Chromium ([agent-browser](https://github.com/vercel-labs/agent-browser)) in its headless-shell build: the same engine without the window parts, which saves about 40% of the memory. It opens pages, clicks, types and takes screenshots. **PDFs** it downloads, also from behind a sign-in ("get my November bill from my phone company"): only in your chat, only real PDFs up to 20 MB, and their text counts as untrusted. To sign in to an account you already have, it asks you for the password each time and never stores it. It runs inside a rootless Podman container: read-only root, no capabilities, destroyed after 10 idle minutes. All its traffic goes through a filter inside the container that only lets public internet addresses through — your home network, the server itself (loopback and its own public address) and cloud metadata addresses are blocked. The image is rebuilt weekly (03–06h) with fresh security updates. Page text is marked as untrusted. It refuses to type card numbers. **Hand-off:** on a CAPTCHA, an SMS/2FA code or "confirm in your app", you get a screenshot with the real website name; your answer is typed into the page, deleted from the chat and never shown to the AI. Ask the agent to set it up (a root job you confirm), or run `sudo bash /usr/local/lib/cakeagent/setup.sh browser`.
 
 ### Keys and passwords
 
@@ -389,7 +389,7 @@ CakeAgent:  Installed. Available now.
 | `calls_setup` | Guided phone setup: status, connect a SIP or Twilio number, test call |
 | `ask_secret` / `forget_secret` | Collect a key from you without it entering the chat history |
 | `create_login` / `list_logins` | Website accounts with generated passwords (vault) |
-| `browse` | Isolated browser (when set up), incl. hand-off to you |
+| `browse` | Isolated browser (when set up), incl. PDF download and hand-off to you |
 
 ---
 
