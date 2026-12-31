@@ -10,7 +10,7 @@ Minimal, secure personal AI assistant built on the Claude Agent SDK. Connects to
 - **Validation**: `zod` (v4, peer dep of Agent SDK)
 - **Telegram**: Raw `fetch()` — no framework, 0 deps
 - **Mail/Calendar/Contacts**: `imapflow` (IMAP IDLE), `nodemailer` (SMTP + MailComposer), `tsdav` (CalDAV, CardDAV)
-- **External CLIs (optional)**: `rclone` (cloud files), `restic` (backup), `podman` + agent-browser (browser), `rsvg-convert` (avatar)
+- **External CLIs (optional)**: `rclone` (cloud files), `restic` (backup), `podman` + agent-browser + Chromium headless shell (browser), `rsvg-convert` (avatar)
 - **Voice (optional)**: `edge-tts` for TTS (bot's venv, version pinned), local TinyASR for STT (English, German, Russian): the author's WebAssembly build and models from one pinned commit, sha256-checked, downloaded by the `voice` root job into root-owned `/opt/cakeagent-speech` — no API keys, no compiler
 - **Security**: `src/security.ts` (URL/IP validation), `src/scheduler.ts` (schedule advancement)
 
@@ -100,6 +100,7 @@ npm test             # Run test suite (tsx)
 - Settings hot-reloaded from `data/settings.json` per invocation
 - Who answers: always ask `activeProvider()` / `modelEnv()` (settings.ts), never `process.env`; .env holds the installation's provider, KV `model:provider` = `openrouter` the owner's switch
 - Models other than Claude cannot read `tool_reference`: `providerEnv()` sets `ENABLE_TOOL_SEARCH=false` for them, so every tool is described in each request (~95 KB)
+- `package-lock.json` keeps a `libc` entry for each Linux copy of Claude Code, else npm installs two (300 MB each). npm 10 drops the entries when it rewrites the file: after a dependency change run the tests, they say so
 - Another provider or vendor means `newConversation()` (thinking blocks belong to one account and model)
 - Cron scheduling via `src/cron.ts` — 5-field cron expressions
 - System tasks (morning check-in, evening note, dream) created on first boot via `ensureSystemTasks()` in index.ts; prompts updated on code change
@@ -159,6 +160,7 @@ npm test             # Run test suite (tsx)
 - **Mail written ahead** (`src/replies.ts`): tool-less run over fenced mail, text with placeholders is dropped, 15 replies/day, 3 reminders/day, one reminder per conversation in 30 days; goes out only by the 📤 tap. ✏️ hands the draft to the next chat run as untrusted data (and taints it)
 - **MCP user**: with privsep, stdio MCP servers run as `cakeagent-mcp` (`sudo -n -u cakeagent-mcp --preserve-env=NAMES`), home `/var/lib/cakeagent-mcp` 0700, own subuid range 300000–365535 for rootless podman, `.mcp.json` 0600
 - **Browser egress**: Chromium only through `container/egress-proxy.mjs` (net.BlockList, plus the server's own addresses via `EGRESS_BLOCK`; resolve once, connect to the checked IP); WebRTC non-proxied UDP off; image label `cakeagent.browser.version` — outdated images refused and rebuilt, weekly refresh
+- **Browser build**: `chromium-headless-shell` from Debian (no PDF viewer: `browse open` on a file answers `net::ERR_ABORTED`, turned into a hint to download it); every change to the Containerfile raises its label and `IMAGE_VERSION` together
 - **Browser per lane**: the chat and each background task get their own browser (a switch restarts the container; a background task does not take it while the chat used it in the last 2 minutes or waits for a hand-off); background runs cannot hand off, fill or capture secrets
 - **Browser hand-off**: `browse handoff` — screenshot + real host (https only) to the owner; answer captured like a secret (deleted, never stored or shown), typed only if the page is still https on that host, scrubbed from output for 30 min
 - **Mail routines**: fire only when the topmost Authentication-Results carries the provider's authserv-id (learned at the first add from the newest inbox mail: ≥3 and ≥80% stamped, one id; KV `mail_authserv:<imap host>`, otherwise add is refused) and passes DMARC (or DKIM/SPF for the From domain; comments and quoted strings in the header are ignored); max 10/day each; the task starts tainted

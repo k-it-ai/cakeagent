@@ -69,6 +69,9 @@ test('browser container: starts locked down, Chromium works, private targets are
     // When the service's memory limit is reached, web pages go before the bot (0).
     const adj = sh('for p in /proc/[0-9]*; do grep -qa -- --type=[r]enderer $p/cmdline 2>/dev/null && cat $p/oom_score_adj; done; true').trim().split('\n').map(Number);
     assert.ok(adj.length > 0 && adj.every(n => n > 0), String(adj));
+    // No PDF viewer: browse tells the agent to download the file instead.
+    sh('printf "%%PDF-1.4\\n%%%%EOF" > /tmp/a.pdf');
+    assert.throws(() => ab('open', 'file:///tmp/a.pdf'), /net::ERR_ABORTED/);
     ab('open', 'http://192.168.1.1/');
     assert.match(ab('get', 'text', 'body'), /Blocked by CakeAgent/);
   } finally {

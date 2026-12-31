@@ -1,8 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { browserTools, looksLikeCard, runArgs, stopBrowser, untrustedPage } from '../src/browser.js';
+import { IMAGE_VERSION, browserTools, looksLikeCard, runArgs, stopBrowser, untrustedPage } from '../src/browser.js';
 import { readBytesNoFollow } from '../src/security.js';
-import { existsSync, mkdtempSync, writeFileSync, symlinkSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, writeFileSync, symlinkSync, rmSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -107,4 +107,9 @@ esac
   const next = createRunState();
   next.scheduleId = 8;
   assert.doesNotMatch(((await browserTools(next, dir)[0]!.handler({ action: 'url' } as never, {})) as { content: Array<{ text: string }> }).content[0]!.text, /using the browser/, 'the next task gets it at once');
+});
+
+test('browser: the image label and the version the code asks for go together', () => {
+  const file = readFileSync(join(import.meta.dirname, '..', 'container', 'browser.Containerfile'), 'utf-8');
+  assert.equal(Number(/cakeagent\.browser\.version="(\d+)"/.exec(file)?.[1]), IMAGE_VERSION);
 });

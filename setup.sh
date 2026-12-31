@@ -1567,9 +1567,9 @@ fi
 echo ""
 WANT_BROWSER=""
 if [ -n "$WANT_CALLS" ]; then
-  echo "   🌐 Installing the isolated web browser too, so I can create accounts for you (Podman, ~600 MB)."
+  echo "   🌐 Installing the isolated web browser too, so I can create accounts for you (Podman, ~800 MB)."
   WANT_BROWSER=1
-elif ask_yes "Allow me to use a web browser (isolated Podman container, ~600 MB)?"; then WANT_BROWSER=1; fi
+elif ask_yes "Allow me to use a web browser (isolated Podman container, ~800 MB)?"; then WANT_BROWSER=1; fi
 
 ENV_FILE="$INSTALL_DIR/.env"
 {

@@ -1,4 +1,4 @@
-// Web browsing in a throwaway Podman container (agent-browser + Chromium).
+// Web browsing in a throwaway Podman container (agent-browser + Chromium headless shell).
 //
 // Why a container: pages run arbitrary JavaScript and can push downloads.
 // The browser runs rootless, read-only, without capabilities, volumes or host
@@ -43,7 +43,7 @@ function podman(args: string[], timeoutMs = 60_000): Promise<string> {
 }
 
 /** Image version this code needs (LABEL cakeagent.browser.version). */
-export const IMAGE_VERSION = 4;
+export const IMAGE_VERSION = 5;
 let outdated = false;
 
 async function browserAvailable(): Promise<boolean> {
@@ -261,7 +261,10 @@ export function browserTools(state: RunState, dataDir: string, ownerChatId = '')
       const out = scrubSecrets(await ab(args), scrubValues());
       return text(wrap ? untrustedPage(out) : out.slice(0, 2000));
     } catch (err) {
-      return text(`Browser error: ${scrubSecrets((err as Error).message, scrubValues())}`);
+      const why = (err as Error).message;
+      // The headless shell has no PDF viewer: a file address ends like this.
+      if (why.includes('net::ERR_ABORTED')) return text('Nothing to show: this address is probably a file (a PDF, say), which the browser cannot display. Download it with curl -o into your workspace and Read it. If it should be a page, open it once more.');
+      return text(`Browser error: ${scrubSecrets(why, scrubValues())}`);
     }
   };
 
@@ -271,6 +274,7 @@ export function browserTools(state: RunState, dataDir: string, ownerChatId = '')
       'Use a real web browser (isolated container) for sites that need JavaScript, clicking or forms: comparing prices, checking availability, filling a search. ' +
       'Loop: open → snapshot (lists interactive elements as @e1, @e2 …) → click/fill/press → snapshot again. Use web_fetch for simple pages instead. ' +
       'Before anything that books, buys, sends or signs up, stop and get the owner\'s OK with ask_owner. Never enter payment card numbers. ' +
+      'It cannot display PDFs (clicking one changes nothing): download a public one with curl if you know its address; for one behind a sign-in ask the owner to send it. ' +
       'Passwords: fill_secret with text "login:<site>" types the stored password (create_login first); it only works on that site. ' +
       'capture_secret with text "<name>" stores the text of an element (e.g. a newly created API key) encrypted under that name without showing it to you. ' +
       'Stuck on a CAPTCHA, a 2FA/SMS code, an app confirmation or a sign-in only the owner can do: handoff with text = what you need ' +
