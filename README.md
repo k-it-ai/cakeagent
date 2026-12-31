@@ -302,7 +302,7 @@ There is no free option for outgoing calls: every provider that connects to the 
 
 ### Browser
 
-For sites without an API, the agent drives a real Chromium ([agent-browser](https://github.com/vercel-labs/agent-browser)) in its headless-shell build: the same engine without the window parts, which saves about 40% of the memory. It opens pages, clicks, types and takes screenshots. **PDFs** it downloads, also from behind a sign-in ("get my November bill from my phone company"): only in your chat, only real PDFs up to 20 MB, and their text counts as untrusted. To sign in to an account you already have, it asks you for the password each time and never stores it. It runs inside a rootless Podman container: read-only root, no capabilities, destroyed after 10 idle minutes. All its traffic goes through a filter inside the container that only lets public internet addresses through — your home network, the server itself (loopback and its own public address) and cloud metadata addresses are blocked. The image is rebuilt weekly (03–06h) with fresh security updates. Page text is marked as untrusted. It refuses to type card numbers. **Hand-off:** on a CAPTCHA, an SMS/2FA code or "confirm in your app", you get a screenshot with the real website name; your answer is typed into the page, deleted from the chat and never shown to the AI. Ask the agent to set it up (a root job you confirm), or run `sudo bash /usr/local/lib/cakeagent/setup.sh browser`.
+For sites without an API, the agent drives a real Chromium ([agent-browser](https://github.com/vercel-labs/agent-browser)) in its headless-shell build: the same engine without the window parts, which saves about 40% of the memory. It opens pages, clicks, types and takes screenshots. **PDFs** it downloads, also from behind a sign-in ("get my November bill from my phone company"): only in your chat, only real PDFs up to 20 MB, and their text counts as untrusted. To sign in to an account you already have, it asks for the password each time without storing it, or keeps it encrypted if you want ("remember my login for my phone company"): then one tap on a card per sign-in is enough. It runs inside a rootless Podman container: read-only root, no capabilities, destroyed after 10 idle minutes. All its traffic goes through a filter inside the container that only lets public internet addresses through — your home network, the server itself (loopback and its own public address) and cloud metadata addresses are blocked. The image is rebuilt weekly (03–06h) with fresh security updates. Page text is marked as untrusted. It refuses to type card numbers. **Hand-off:** on a CAPTCHA, an SMS/2FA code or "confirm in your app", you get a screenshot with the real website name; your answer is typed into the page, deleted from the chat and never shown to the AI. Ask the agent to set it up (a root job you confirm), or run `sudo bash /usr/local/lib/cakeagent/setup.sh browser`.
 
 ### Keys and passwords
 
@@ -312,7 +312,9 @@ Never paste a key into a normal chat message — Telegram bot chats are encrypte
 sudo bash /usr/local/lib/cakeagent/setup.sh secret vapi_api_key
 ```
 
-Website accounts the agent creates for you (only when you ask) get a random 20-character password kept in the same vault. The agent types it into the page by reference (`login:<site>`) and only on that site over HTTPS; passwords are scrubbed from anything the browser returns. It hands captchas and phone/ID checks back to you.
+Website accounts the agent creates for you (only when you ask) get a random 20-character password kept in the same vault. The agent types it into the page by reference (`login:<site>`) and only on that site over HTTPS; passwords are scrubbed from anything the browser returns.
+
+For an account you **already have**, say "remember my login for *site*". The agent shows you the exact website and user name, your next message is caught like a key (deleted, encrypted, never shown to the model), and from then on every sign-in needs only your tap on a card that names the website and page. Changed your password? Say it again, the old one is replaced. "Forget my login for *site*" deletes it. For accounts such as your bank, better don't store the password: the agent can ask for it each time. It hands captchas and phone/ID checks back to you.
 
 ### Saved details
 
@@ -388,7 +390,7 @@ CakeAgent:  Installed. Available now.
 | `place_call` / `list_calls` | Phone calls (when set up) |
 | `calls_setup` | Guided phone setup: status, connect a SIP or Twilio number, test call |
 | `ask_secret` / `forget_secret` | Collect a key from you without it entering the chat history |
-| `create_login` / `list_logins` | Website accounts with generated passwords (vault) |
+| `create_login` / `save_login` / `list_logins` | Website accounts in the vault: new ones with a generated password, or your own (a tap per sign-in) |
 | `browse` | Isolated browser (when set up), incl. PDF download and hand-off to you |
 
 ---
@@ -413,7 +415,7 @@ CakeAgent gives Claude real system access — it installs packages, manages serv
 | **Taint rule** | Once a task has read outside content (web, mail, calendar, browser, downloads, external tools and their error messages, messages you forward, shell commands and scripts that fetch from the network), every shell command beyond simple reads needs your OK, and so does anything that would last beyond the task: new or changed scheduled tasks, settings changes, skill installs, price watches, mail rules and every deletion. A web page cannot quietly make the agent run `curl … \| sh`, plant a task for later, or wipe what you keep. A script the agent wrote in such a task counts as outside content too: running it later asks again, with its content on the card. |
 | **Honest cards** | A card shows everything you approve: nothing is cut (too long is refused), and characters that would be invisible are written out as `⟨U+200B⟩`. |
 | **Untrusted fences** | Outside content reaches the model wrapped in `[UNTRUSTED …]` markers; markers inside the content are defused so it cannot close its own fence. |
-| **Secrets** | Mail/backup/Vapi credentials stay in the orchestrator; the agent sees names and tools, never values. Keys sent in Telegram are deleted at once and never logged; browser output is scrubbed of stored passwords; a site password is only typed on its own site, never into an embedded frame of another one. Everything is encrypted at rest. |
+| **Secrets** | Mail/backup/Vapi credentials stay in the orchestrator; the agent sees names and tools, never values. Keys sent in Telegram are deleted at once and never logged; browser output is scrubbed of stored passwords; a site password is only typed on its own site, never into an embedded frame of another one, and for your own accounts only after your tap. Everything is encrypted at rest. |
 | **Model key** | Claude Code never gets your Anthropic/OpenRouter key. Each task gets a throwaway token for a relay inside the bot (local address only), which passes on model requests only and swaps in the real key; the token dies when the task ends. The shell cannot reach the real key at all (privilege split). |
 | **Privilege split (on by default)** | Claude Code and its shell run as a second user, `cakeagent-agent`. It cannot read the bot's environment or `data/` (only `data/tmp` and `data/downloads`), cannot change the bot's code and cannot use `sudo`. To turn it off, remove `CAKEAGENT_AGENT_USER` from `.env` and restart; to turn it on again, ask the agent or run `sudo bash /usr/local/lib/cakeagent/setup.sh privsep`. |
 

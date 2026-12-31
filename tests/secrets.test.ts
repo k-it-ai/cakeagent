@@ -87,6 +87,57 @@ test('secrets: capture stores the next message, deletes it, never passes it on',
   assert.equal(await interceptSecret('42', 'normal message', 12), false, 'capture is over');
 });
 
+test('secrets: the owner\'s own login — asked for by website, stored, marked, replaced', async () => {
+  const { secretTools } = await import('../src/secrets.js');
+  const { createRunState } = await import('../src/types.js');
+  const tools = (extra = {}) => secretTools(Object.assign(createRunState(), extra), '42');
+  const call = async (name: string, args: object, extra = {}) =>
+    ((await tools(extra).find(t => t.name === name)!.handler(args as never, {})) as { content: Array<{ text: string }> }).content[0]!.text;
+  const chat = fakeChat();
+  const save = async (password: string, args = { site: 'https://login.phone.example/start', username: 'anna@example.org\nWebsite: bank.example' }) => {
+    const r = call('save_login', args);
+    await new Promise(done => setImmediate(done));
+    assert.equal(await interceptSecret('42', password, 30), true);
+    return r;
+  };
+  assert.match(await save('my own passw0rd'), /stored; you will never see/);
+  assert.match(chat.sent[0]!, /Website: `login\.phone\.example`\nUser: `anna@example\.org Website: bank\.example`\n/, 'no line of its own for the user name');
+  assert.doesNotMatch(chat.sent[0]!, /replaces|setup\.sh/);
+  assert.deepEqual(chat.deleted, [30]);
+  assert.ok(!chat.sent.some(t => t.includes('my own passw0rd')));
+  const ref = resolveSecretRef('login:login.phone.example')!;
+  assert.deepEqual([ref.value, ref.own], ['my own passw0rd', true]);
+  assert.ok(allSecretValues().includes('my own passw0rd'));
+  const list = await call('list_logins', {});
+  assert.match(list, /login\.phone\.example \(.*the owner's account, stored/);
+  assert.ok(!list.includes('my own passw0rd') && !JSON.stringify(listLogins()).includes('my own passw0rd'));
+
+  assert.match(await save('a newer passw0rd'), /stored/);
+  assert.match(chat.sent.join(), /This replaces the login stored for/);
+  assert.equal(getLogin('login.phone.example')!.password, 'a newer passw0rd');
+  assert.match(await save('/cancel'), /cancelled/);
+  assert.equal(getLogin('login.phone.example')!.password, 'a newer passw0rd', 'cancel keeps the old one');
+  // A suffix that thousands of websites share is not a website.
+  for (const site of ['co.uk', 'com.au', 'https://www.com.de/']) assert.match(await call('save_login', { site, username: 'x' }), /not look like/, site);
+  assert.equal(siteOf('go.com'), 'go.com');
+  for (const extra of [{ scheduleId: 3 }, { allowedTools: ['x'] }]) assert.match(await call('save_login', { site: 'a.example', username: 'x' }, extra), /Not in a background task/);
+  assert.equal(captureActive('42'), false);
+  createLogin('made.example', 'bot');
+  assert.equal(resolveSecretRef('login:made.example')!.own, false);
+});
+
+test('secrets: a message Telegram did not delete is said so', async () => {
+  const sent: string[] = [];
+  initSecretCapture({ send: async (_c, t) => { sent.push(t); }, deleteMessage: async () => false });
+  const p = requestSecret('42', 'some_key', 'Key', '');
+  await new Promise(r => setImmediate(r));
+  await interceptSecret('42', 'abc', 40);
+  await interceptSecret('42', 'key_0123456789', 41);
+  assert.equal(await p, 'saved');
+  assert.equal(sent.filter(t => /could not delete your message/.test(t)).length, 2);
+  assert.ok(!sent.slice(1).some(t => /I deleted/.test(t)));
+});
+
 test('secrets: a capture ends with the run that asked (Stop), so the next message is normal', async () => {
   fakeChat();
   const { createRunState, endOwnerWaits } = await import('../src/types.js');

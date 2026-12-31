@@ -285,7 +285,7 @@ export function browserTools(state: RunState, dataDir: string, ownerChatId = '')
       'Loop: open → snapshot (lists interactive elements as @e1, @e2 …) → click/fill/press → snapshot again. Use web_fetch for simple pages instead. ' +
       'Before anything that books, buys, sends or signs up, stop and get the owner\'s OK with ask_owner. Never enter payment card numbers. ' +
       'It cannot display PDFs (clicking one changes nothing): download with the ref of the link or button saves a PDF, also behind a sign-in, so you can Read, file or send it. ' +
-      'Passwords: fill_secret with text "login:<site>" types the stored password (create_login first); it only works on that site. ' +
+      'Passwords: fill_secret with text "login:<site>" types the stored password (create_login for a new account, save_login for one the owner already has: they tap OK first); it only works on that site. ' +
       'capture_secret with text "<name>" stores the text of an element (e.g. a newly created API key) encrypted under that name without showing it to you. ' +
       'Stuck on a CAPTCHA, a 2FA/SMS code, an app confirmation or a sign-in only the owner can do: handoff with text = what you need ' +
       '("the 6-digit code your bank just texted you") and ref = the input to type it into (no ref: the owner just does it and replies "done"). ' +
@@ -348,24 +348,40 @@ export function browserTools(state: RunState, dataDir: string, ownerChatId = '')
           case 'fill_secret': {
             if (!ref || !a.text) return text('fill_secret needs ref and text ("login:<site>").');
             const secret = resolveSecretRef(a.text);
-            if (!secret) return text('No stored login for that site. create_login first.');
+            if (!secret) return text('No stored login for that site. New account: create_login. One the owner already has: save_login, or handoff to ask for the password once.');
             // Bind the password to its website: a page elsewhere (a lookalike
             // domain, a redirect, an injected link) never receives it.
-            const here = (await ab(['get', 'url']).catch(() => '')).trim();
-            if (!urlMatchesSite(here, secret.site)) {
-              logAudit('secret_fill_refused', `${secret.site} on ${here.slice(0, 200)}`);
-              return text(`Refused: this page is not on ${secret.site} over https.`);
+            const isPassword = !a.text.startsWith('login-user:');
+            let here = '';
+            const refusal = async (): Promise<string | null> => {
+              here = (await ab(['get', 'url']).catch(() => '')).trim();
+              if (!urlMatchesSite(here, secret.site)) {
+                logAudit('secret_fill_refused', `${secret.site} on ${here.slice(0, 200)}`);
+                return `Refused: this page is not on ${secret.site} over https.`;
+              }
+              if (!await ownField(ref)) {
+                logAudit('secret_fill_refused', `${secret.site}: field in a foreign frame`);
+                return FOREIGN_FIELD;
+              }
+              // A password goes only into a password field: typed into a search
+              // box it would come back in the page address.
+              const type = isPassword ? (await ab(['get', 'attr', ref, 'type']).catch(() => '')).trim().toLowerCase() : '';
+              return isPassword && type !== 'password' ? 'Refused: that element is not a password field. Snapshot again and pick the password input.' : null;
+            };
+            let no = await refusal();
+            // The owner's own account: no page may talk the agent into signing
+            // in there. They tap first, then everything is checked once more.
+            if (!no && isPassword && secret.own) {
+              chatUntil = Infinity;   // the page stays while the owner decides
+              const ok = await requestApproval({
+                title: `Sign in to ${secret.site}`,
+                detail: `User: ${secret.username}\nPage: ${pageOf(here)}`,
+                reason: 'Types the password you stored. Only approve if you asked for something there.',
+              }, state).finally(() => { chatUntil = Date.now() + PAUSE_MS; });
+              if (ok !== 'approved') return text(ok === 'timeout' ? 'The owner did not answer. Not signed in; tell them where you stopped.' : 'The owner said no. Do not sign in.');
+              no = await refusal();
             }
-            if (!await ownField(ref)) {
-              logAudit('secret_fill_refused', `${secret.site}: field in a foreign frame`);
-              return text(FOREIGN_FIELD);
-            }
-            // A password goes only into a password field: typed into a search
-            // box it would come back in the page address.
-            if (!a.text.startsWith('login-user:')) {
-              const type = (await ab(['get', 'attr', ref, 'type']).catch(() => '')).trim().toLowerCase();
-              if (type !== 'password') return text('Refused: that element is not a password field. Snapshot again and pick the password input.');
-            }
+            if (no) return text(no);
             logAudit('secret_filled', secret.site);
             secretPages.add(pageOf(here));
             try { await ab(['fill', ref, '--', secret.value]); } catch (err) {
@@ -381,6 +397,10 @@ export function browserTools(state: RunState, dataDir: string, ownerChatId = '')
             try { value = (await ab(['get', 'value', ref])).trim(); } catch { /* not an input */ }
             if (!value) { try { value = (await ab(['get', 'text', ref])).trim(); } catch { /* ignore */ } }
             if (value.length < 6 || value.length > 4000 || /\s/.test(value)) return text('That element does not contain a single key (empty, too short, or has spaces). Snapshot again and pick the element with the key itself.');
+            // A password typed into this page is not a new key: kept under a
+            // key's name it could be sent to an integration. (Short hand-off
+            // codes may be part of a real key by chance.)
+            if (scrubValues().some(v => v.length >= 6 && value.includes(v))) return text('Refused: that is a password or key the owner already gave.');
             // A hostile page could steer this to plant its own key (e.g. route
             // our calls through someone else's account), so the owner confirms
             // where the key comes from.
