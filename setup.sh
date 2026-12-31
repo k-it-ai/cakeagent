@@ -837,7 +837,7 @@ if [ "${1:-}" = "update" ]; then
     echo "   The last update did not finish — doing it again."
     BEFORE="$DONE"
   fi
-  installed() { install -d -m 0700 "${INSTALLED_FILE%/*}" && echo "$1" > "$INSTALLED_FILE" || true; }
+  installed() { if install -d -m 0700 "${INSTALLED_FILE%/*}"; then echo "$1" > "$INSTALLED_FILE" || true; fi; }
   NODE_BIN=$(service_node)
   NODE_DIR=$(dirname "$NODE_BIN")
   npm_as_svc() { as_svc bash -c "export PATH='$NODE_DIR':\$PATH && $1"; }
