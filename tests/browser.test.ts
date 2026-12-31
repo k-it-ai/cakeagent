@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { IMAGE_VERSION, browserTools, looksLikeCard, runArgs, stopBrowser, untrustedPage } from '../src/browser.js';
 import { readBytesNoFollow } from '../src/security.js';
-import { existsSync, mkdtempSync, readFileSync, writeFileSync, symlinkSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, readdirSync, writeFileSync, symlinkSync, rmSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -102,11 +102,62 @@ esac
   task.scheduleId = 7;
   const inTask = async (args: object) => ((await browserTools(task, dir)[0]!.handler(args as never, {})) as { content: Array<{ text: string }> }).content[0]!.text;
   assert.match(await inTask({ action: 'url' }), /owner is using the browser/);
-  assert.equal(await call({ action: 'close' }), 'Browser closed; cookies and downloads are gone.');
+  assert.equal(await call({ action: 'close' }), 'Browser closed; its cookies are gone, saved files stay.');
   assert.doesNotMatch(await inTask({ action: 'url' }), /owner is using/);
   const next = createRunState();
   next.scheduleId = 8;
   assert.doesNotMatch(((await browserTools(next, dir)[0]!.handler({ action: 'url' } as never, {})) as { content: Array<{ text: string }> }).content[0]!.text, /using the browser/, 'the next task gets it at once');
+});
+
+test('browser: download keeps only a real PDF of a sane size, under a name of our own, and only in the chat', async (t) => {
+  const { initDb, closeDb, listAuditEvents } = await import('../src/store.js');
+  const { initVault } = await import('../src/vault.js');
+  const { createRunState } = await import('../src/types.js');
+  const dir = mkdtempSync(join(tmpdir(), 'cakeagent-download-'));
+  const savedPath = process.env.PATH;
+  t.after(async () => { await stopBrowser(); process.env.PATH = savedPath; closeDb(); rmSync(dir, { recursive: true, force: true }); });
+  writeFileSync(join(dir, 'podman'), `#!/bin/sh
+echo "$*" >> "${dir}/calls"
+case "$*" in
+  *"image inspect"*) echo 99 ;;
+  *"get url"*) echo 'https://portal.example/bills?session=abc' ;;
+  *" download @e9 "*) echo 'Operation timed out' >&2; exit 1 ;;
+  cp*) for last; do :; done; cp -P "${dir}/file" "$last" ;;
+esac
+`, { mode: 0o755 });
+  process.env.PATH = `${dir}:${savedPath}`;
+  initDb(dir); initVault(dir);
+  const call = async (args: object, state = createRunState()) =>
+    ((await browserTools(state, dir)[0]!.handler({ action: 'download', ...args } as never, {})) as { content: Array<{ text: string }> }).content[0]!.text;
+  const saved = () => existsSync(join(dir, 'downloads')) ? readdirSync(join(dir, 'downloads')) : [];
+
+  writeFileSync(join(dir, 'file'), '<html>%PDF-1.4');
+  assert.match(await call({ ref: '@e1' }), /Nothing saved \(not a PDF\)/);
+  writeFileSync(join(dir, 'file'), Buffer.concat([Buffer.from('%PDF-1.4'), Buffer.alloc(20 * 1024 * 1024)]));
+  assert.match(await call({ ref: '@e1' }), /Nothing saved .*too large/);
+  rmSync(join(dir, 'file'));
+  writeFileSync(join(dir, 'host-file'), '%PDF-of the host');
+  symlinkSync(join(dir, 'host-file'), join(dir, 'file'));
+  assert.match(await call({ ref: '@e1' }), /Nothing saved/, 'a planted link is not followed');
+  rmSync(join(dir, 'file'));
+  assert.match(await call({ ref: '@e9' }), /Nothing saved .*timed out/);
+  assert.match(await call({}), /needs the ref/);
+  writeFileSync(join(dir, 'file'), '%PDF-1.4 bill');
+  const task = createRunState();
+  task.scheduleId = 7;
+  assert.match(await call({ ref: '@e1' }, task), /Not in a background task/);
+  assert.deepEqual(saved(), []);
+
+  const answer = await call({ ref: '@e1' });
+  assert.equal(saved().length, 1);
+  assert.match(saved()[0]!, /^browser-\d+\.pdf$/);
+  assert.ok(answer.includes(join(dir, 'downloads', saved()[0]!)));
+  assert.equal(readFileSync(join(dir, 'downloads', saved()[0]!), 'utf-8'), '%PDF-1.4 bill');
+  assert.deepEqual(readdirSync(join(dir, 'browser')), [], 'nothing stays in between');
+  assert.match(readFileSync(join(dir, 'calls'), 'utf-8'), /rm -f \/tmp\/browser-\d+\.pdf/, 'nor in the container');
+  const log = JSON.stringify(listAuditEvents());
+  assert.match(log, /browse_download/);
+  assert.doesNotMatch(log, /session=abc/, 'no session ids in the log');
 });
 
 test('browser: the image label and the version the code asks for go together', () => {

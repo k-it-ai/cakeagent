@@ -1,7 +1,8 @@
 # Isolated browser for CakeAgent: agent-browser + Debian's Chromium
 # headless shell (the same engine without the window parts: about 40% less memory).
 # Runs rootless under Podman with a read-only root, no capabilities and no
-# volumes. Downloads stay inside the container's tmpfs and vanish with it.
+# volumes. Files stay in its tmpfs and vanish with it; browser.ts copies out only
+# checked screenshots and PDFs.
 # All browser traffic goes through egress-proxy.mjs, which refuses the home
 # network, the host and other private ranges.
 FROM docker.io/library/node:22-bookworm-slim
