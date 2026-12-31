@@ -23,7 +23,7 @@ import { isSafeOutboundUrl, oneLine, readBytesNoFollow, untrustedBlock, writeSha
 import { getKv, logAudit, setKv } from './store.js';
 import { requestApproval } from './approvals.js';
 import type { RunState } from './types.js';
-import { SECRET_NAME_RE, allSecretValues, requestAnswer, getLogin, resolveSecretRef, scrubSecrets, setSecret, siteOf, storeTotp, urlMatchesSite } from './secrets.js';
+import { SECRET_NAME_RE, allSecretValues, requestAnswer, getLogin, getSecret, resolveSecretRef, scrubSecrets, setSecret, siteOf, storeTotp, urlMatchesSite } from './secrets.js';
 import { toolText as text } from './types.js';
 import { hideKeys, showsKeys } from './pagekeys.js';
 import { parseTotp } from './totp.js';
@@ -287,15 +287,22 @@ export function browserTools(state: RunState, dataDir: string, ownerChatId = '')
   // Stored passwords and keys never reach the model, even if a page shows
   // them back (an API-key page, an echoed form value, an error message).
   // Keys it shows for the first time are replaced by a number (pagekeys.ts).
-  const clean = async (raw: string) => {
-    const scrubbed = scrubSecrets(raw, scrubValues());
+  const clean = async (raw: string, args: string[]) => {
+    let scrubbed = scrubSecrets(raw, scrubValues());
     if (!showsKeys(scrubbed)) return scrubbed;
-    const host = httpsHost(await currentUrl());
+    // The page may move on between its text and its address. Read both again:
+    // a key counts only for the website that was open before and after.
+    let host = '';
+    if (/^(?:snapshot|read|get)$/.test(args[0]!)) {
+      const before = httpsHost(await currentUrl());
+      scrubbed = scrubSecrets(await ab(args), scrubValues());
+      if (httpsHost(await currentUrl()) === before) host = before;
+    }
     return hideKeys(scrubbed, value => rememberKey(value, host));
   };
   const run = async (args: string[], wrap = true) => {
     try {
-      const out = await clean(await ab(args));
+      const out = await clean(await ab(args), args);
       return text(wrap ? untrustedPage(out) : out.slice(0, 2000));
     } catch (err) {
       const why = (err as Error).message;
@@ -313,7 +320,8 @@ export function browserTools(state: RunState, dataDir: string, ownerChatId = '')
   const keyFrom = async (key: number | undefined, ref: string, host: string): Promise<string> => {
     if (key !== undefined) { const k = hidden.get(key); return k?.host === host ? k.value : ''; }
     const read = async (what: string) => (await ab(['get', what, ref]).catch(() => '')).trim();
-    return await read('value') || await read('text');
+    const value = await read('value') || await read('text');
+    return httpsHost(await currentUrl()) === host ? value : '';   // still the same website
   };
 
   return [
@@ -439,7 +447,7 @@ export function browserTools(state: RunState, dataDir: string, ownerChatId = '')
             const host = httpsHost(await currentUrl());
             if (!host) return text('Refused: only from https pages.');
             const value = await keyFrom(a.key, ref, host);
-            if (a.key !== undefined && !value) return text(NO_KEY);
+            if (!value) return text(NO_KEY);
             if (value.length < 6 || value.length > 4000 || /\s/.test(value)) return text('That element does not contain a single key (empty, too short, or has spaces). Snapshot again and pick the element with the key itself.');
             // A password typed into this page is not a new key: kept under a
             // key's name it could be sent to an integration. (Short hand-off
@@ -450,7 +458,7 @@ export function browserTools(state: RunState, dataDir: string, ownerChatId = '')
             // where the key comes from.
             const ok = await askAboutPage({
               title: `Store a key from ${host} as "${a.text}"`,
-              detail: `${value.slice(0, 4)}… (${value.length} characters)`,
+              detail: `${value.slice(0, 4)}… (${value.length} characters)${getSecret(a.text) ? '\nReplaces the key stored under this name.' : ''}`,
               reason: 'Keys read from web pages are only kept after you confirm the website.',
             });
             if (ok !== 'approved') return text('The owner did not confirm. Nothing stored.');
@@ -491,7 +499,7 @@ export function browserTools(state: RunState, dataDir: string, ownerChatId = '')
             return run(['scroll', a.text === 'up' ? 'up' : 'down'], false);
           case 'download': {
             if (!ref) return text('download needs the ref of the link or button that gives the PDF.');
-            const from = pageOf((await ab(['get', 'url']).catch(() => '')).trim());
+            const from = pageOf(await currentUrl());
             try {
               const path = await fileFromBrowser(dataDir, 'pdf', inside => ['download', ref, inside]);
               logAudit('browse_download', `${from.slice(0, 300)} → ${path}`);
@@ -517,9 +525,7 @@ export function browserTools(state: RunState, dataDir: string, ownerChatId = '')
           case 'handoff': {
             if (!a.text || a.text.trim().length < 3) return text('handoff needs text: what the owner should send or do.');
             if (!ownerChatId) return text('Hand-off is not available here.');
-            const here = (await ab(['get', 'url']).catch(() => '')).trim();
-            let host = '';
-            try { const u = new URL(here); if (u.protocol === 'https:') host = u.hostname; } catch { /* not a page */ }
+            const host = httpsHost(await currentUrl());
             if (!host) return text('Refused: hand-off only on https pages.');
             // Checked before the owner is asked, and again before typing.
             if (ref && !await ownField(ref)) return text(FOREIGN_FIELD);
@@ -535,11 +541,8 @@ export function browserTools(state: RunState, dataDir: string, ownerChatId = '')
             if (shot) { try { unlinkSync(shot); } catch { /* ignore */ } }
             if (answer === null) return text('The owner did not answer (cancelled or 10 minutes passed). Tell them where you stopped.');
             if (!ref) return text('The owner says they are done. Snapshot to continue.');
-            const now = (await ab(['get', 'url']).catch(() => '')).trim();
-            try {
-              const u = new URL(now);
-              if (u.protocol !== 'https:' || u.hostname !== host) return text(`Not typed: the page moved away from https://${host} meanwhile.`);
-            } catch { return text('Not typed: the page is gone.'); }
+            const now = await currentUrl();
+            if (httpsHost(now) !== host) return text(`Not typed: the page moved away from https://${host} meanwhile.`);
             if (!await ownField(ref)) return text(FOREIGN_FIELD);
             rememberHandoff(answer);
             secretPages.add(pageOf(now));

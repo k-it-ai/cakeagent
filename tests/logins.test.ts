@@ -90,6 +90,14 @@ test('keys on a page are replaced before the model reads them', () => {
   }
   for (const url of ['https://hooks.slack.com/services/' + 'T00000000/B00000000/abc', 'https://discord.com/api/webhooks/1/x', 'https://user:pass@files.example/x',
     'https://calendar.google.com/calendar/ical/sam%40x.test/private-0a1b2c/basic.ics']) assert.deepEqual(hide(`Copy ${url} now`), { out: 'Copy [hidden key 1] now', got: [url] });
+  // Wider gaps, other group sizes, one group per line; tokens cut by "-" and "_"; addresses with a key in them.
+  for (const key of ['JBSWY 3DPEH PK3PX PJBSW', 'JBSWY3DP EHPK3PXP JBSWY3DP', 'JBSW  Y3DP  EHPK  3PXP', 'JBSW\nY3DP\nEHPK\n3PXP']) {
+    const { out, got } = hide(`Two-factor authentication\nKey: ${key}\nSave it`);
+    assert.equal(out, 'Two-factor authentication\nKey: [hidden 2FA setup key 1]\nSave it', key);
+    assert.equal(parseTotp(got[0]!)!.secret, key.replace(/\s/g, ''));
+  }
+  assert.equal(hide('Token: aB3dE-fG9hJkL2_mN4pQr-S7tUvW1xYz_0aBcD').out, 'Token: [hidden key 1]');
+  for (const url of [`https://img.example/qr?data=otpauth%3A%2F%2Ftotp%2Fx%3Fsecret%3D${KEY}`, 'https://api.example/x?access_token=4eC39HqLyjWDarjtT1zdp7dc&a=1']) assert.equal(hide(`img ${url} end`).out, 'img [hidden key 1] end');
   const codes = hide('Save your recovery codes\na1b2c3d4e5\n8f3k-29dk\n1234 5678\nDone');
   assert.equal(codes.out, 'Save your recovery codes\n[hidden recovery code]\n[hidden recovery code]\n[hidden recovery code]\nDone');
   // Letters only: recognised by standing alone, more than one of a kind.
@@ -106,6 +114,7 @@ this that them with some more four word text and ROOM WITH VIEW ONLY [ref=e12] C
   assert.equal(hide(page).out, page);
   assert.equal(showsKeys(page), false);
   assert.equal(showsKeys('Two-factor authentication: scan this QR code with your app'), false);
+  assert.equal(showsKeys('Two-factor authentication\nTURN IT ON NOW\nSTEP 2 OPEN YOUR APP\nWith-Your-Phone-Open-The-App-And-Scan-2026 https://x.example/login?key=value&token=abc'), false);
   assert.equal(showsKeys('Two-factor authentication: scan this QR code with your app', true), true, 'a picture would show the code');
 });
 
@@ -266,7 +275,7 @@ test('browser: the model stores and uses a 2FA key it never sees', async (t) => 
   writeFileSync(join(bin, 'podman'), `#!/bin/sh
 case "$*" in
   *"image inspect"*) echo 99 ;;
-  *"get url"*) cat "${bin}/url" ;;
+  *"get url"*) cat "${bin}/url"; if [ -e "${bin}/moves" ]; then echo https://my.shop.example/2fa > "${bin}/url"; fi ;;
   *"get attr"*data-ca-*) echo 1 ;;
   *"get attr"*) echo text ;;
   *"get text"*) cat "${bin}/element" ;;
@@ -310,6 +319,16 @@ esac
   put('url', 'https://evil.example/');
   assert.match(await save({ key: n }), /not on shop\.example/);
   assert.match(await call({ action: 'capture_secret', key: api, text: 'some_key' }), /No such key/, 'a number belongs to its website');
+  // The page moved on between its text and its address: the number is good for no website.
+  writeFileSync(join(bin, 'moves'), '');
+  const other = fake('sk_live_', '9zK31HqLyjWDarjtT1zdp7dc');
+  put('page', `Key: ${other}`);
+  const moved = Number(/\[hidden key (\d+)\]/.exec(await call({ action: 'read' }))![1]);
+  rmSync(join(bin, 'moves'));
+  for (const url of ['https://my.shop.example/2fa', 'https://evil.example/']) {
+    put('url', url);
+    assert.match(await call({ action: 'capture_secret', key: moved, text: 'some_key' }), /No such key/);
+  }
   put('url', 'https://my.shop.example/2fa');
   const task = createRunState(); task.scheduleId = 3;
   assert.match(await call({ action: 'save_2fa', key: n, text: 'login:shop.example' }, task), /Not in a background task/);
@@ -334,6 +353,10 @@ esac
   put('url', 'https://my.shop.example/2fa');
   assert.match(await call({ action: 'capture_secret', key: api, text: 'shop_key' }), /Stored as "shop_key"/);
   assert.ok(allSecretValues().includes(API_KEY));
+  put('page', `Key: ${other}`);
+  const second = Number(/\[hidden key (\d+)\]/.exec(await call({ action: 'read' }))![1]);
+  assert.match(await call({ action: 'capture_secret', key: second, text: 'shop_key' }), /Stored/);
+  assert.match(cards.at(-1)!, /Replaces the key stored under this name/);
   setSecret('short_key', 'pin-4711'); put('page', 'Your key: pin-4711'); put('url', 'https://my.shop.example/key');
   assert.match(await call({ action: 'screenshot' }), /No screenshot/, 'a stored value counts too, whatever its shape');
   put('page', 'Just a hotel'); put('url', 'https://my.shop.example/rooms');

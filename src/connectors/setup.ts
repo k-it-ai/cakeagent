@@ -7,7 +7,7 @@
 import { tool } from '@anthropic-ai/claude-agent-sdk';
 import type { SdkMcpToolDefinition } from '@anthropic-ai/claude-agent-sdk';
 import * as z from 'zod';
-import { configValue, setConfig, setSecret } from '../secrets.js';
+import { configValue, keepNewPassword, newPassword, setConfig, setSecret } from '../secrets.js';
 import { requestApproval } from '../approvals.js';
 import { logAudit } from '../store.js';
 import { testMailLogin, MailLoginError } from './mail.js';
@@ -106,7 +106,7 @@ export function connectionTools(state: RunState, onChanged: () => void): Array<S
           return text(`Settings: IMAP ${imap}:993, SMTP ${smtp}:${smtpPort}. ${preset?.note ?? 'Most providers need an app password for mail apps.'}\n` +
             'Next: ask_secret name "mail_password" with this note as its hint (no separate message), then call connect_mail again with the same settings and confirm=true.');
         }
-        const pass = configValue('MAIL_PASSWORD');
+        const pass = newPassword('MAIL_PASSWORD');
         if (!pass) return text('No password yet: ask_secret name "mail_password" first.');
         const ok = await requestApproval({
           title: `📬 Connect mail ${a.address}`,
@@ -123,6 +123,7 @@ export function connectionTools(state: RunState, onChanged: () => void): Array<S
             : 'Common causes: normal password instead of an app password, IMAP access switched off, wrong user name.';
           return text(`${(err as Error).message.slice(0, 300)}\n${hint} Nothing was saved; the password stays stored for the next try (or ask_secret again).`);
         }
+        keepNewPassword('mail_password');
         setConfig('MAIL_ADDRESS', a.address);
         setConfig('MAIL_USERNAME', a.username && a.username !== a.address ? a.username : '');
         setConfig('MAIL_IMAP_HOST', imap);
@@ -151,7 +152,7 @@ export function connectionTools(state: RunState, onChanged: () => void): Array<S
         const url = a.url ?? (preset && preset !== 'oauth' ? preset[d.kind] : undefined);
         if (!url || !username) return text(`Need the ${d.protocol} URL and the username (usually the email address).`);
         if (!validDavUrl(url)) return text('The URL must be an https address of a public server.');
-        const pass = configValue(`${(a.password_from ?? d.kind).toUpperCase()}_PASSWORD`);
+        const pass = a.password_from ? configValue(`${a.password_from.toUpperCase()}_PASSWORD`) : newPassword(`${d.kind.toUpperCase()}_PASSWORD`);
         if (!pass) return text(a.password_from ? 'No such password stored.' : `No password yet: ask_secret name "${d.kind}_password" first.`);
         const ok = await requestApproval({
           title: `${d.icon} Connect ${d.what} ${username}`,
@@ -167,6 +168,7 @@ export function connectionTools(state: RunState, onChanged: () => void): Array<S
         }
         const prefix = d.kind.toUpperCase();
         if (a.password_from) setSecret(`${d.kind}_password`, pass);
+        else keepNewPassword(`${d.kind}_password`);
         setConfig(`${prefix}_URL`, url);
         setConfig(`${prefix}_USERNAME`, username);
         resetDavClient(d.kind);

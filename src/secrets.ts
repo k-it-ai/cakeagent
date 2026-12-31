@@ -55,6 +55,15 @@ export function setSecret(name: string, value: string): void {
   vaultSet(SECRET_PREFIX + name, 'secret', value);
 }
 
+/** Passwords of a connected account: a new one waits here until the connect tool has tried it. */
+const TRIED_FIRST = /^(?:mail|caldav|carddav)_password$/;
+export const newPassword = (envName: string): string | null =>
+  process.env[envName]?.trim() || getSecret(`${envName.toLowerCase()}_new`) || configValue(envName);
+export function keepNewPassword(name: string): void {
+  const value = takeSecret(`${name}_new`);
+  if (value) setSecret(name, value);
+}
+
 /**
  * A setting that may come from .env (setup.sh) or from the chat setup:
  * plain values (addresses, hosts) in the KV store, passwords and keys in the
@@ -148,6 +157,7 @@ type CaptureResult = 'saved' | 'cancelled' | 'timeout';
 /** Take the owner's next message in chatId; ends with the run that asked. */
 async function awaitCapture(chatId: string, what: Pick<PendingCapture, 'name' | 'label' | 'store' | 'answer'>,
   state: RunState | undefined, timeoutMs: number): Promise<CaptureResult> {
+  supersede(chatId);   // another one may have started while the question was sent
   let timedOut = false;
   let entry: PendingCapture | undefined;
   const saved = await waitForOwner(state, new Promise<boolean>(resolve => {
@@ -166,6 +176,7 @@ export async function requestSecret(chatId: string, name: string, label: string,
   timeoutMs = CAPTURE_TIMEOUT_MS): Promise<CaptureResult> {
   if (!notifier) return 'cancelled';
   supersede(chatId);
+  const target = TRIED_FIRST.test(name) ? `${name}_new` : name;
   await notifier.send(chatId,
     `🔑 *Send me your ${label}* as the next message.\n${hint ? hint + '\n' : ''}` +
     `I store it encrypted and delete your message right away. It never goes into the chat history or to the AI model.\n` +
@@ -173,7 +184,7 @@ export async function requestSecret(chatId: string, name: string, label: string,
     // one-time pasted address, nor for integration keys (vault only).
     (name === 'oauth_reply' || name.startsWith('mcp_') ? '/cancel to stop.'
       : `/cancel to stop. Prefer a terminal? Run \`sudo bash /usr/local/lib/cakeagent/setup.sh secret ${name}\`, then tell me here.`));
-  const r = await awaitCapture(chatId, { name, label, store: v => setSecret(name, v) }, state, timeoutMs);
+  const r = await awaitCapture(chatId, { name, label, store: v => setSecret(target, v) }, state, timeoutMs);
   logAudit('secret_capture', `${name}: ${r}`);
   return r;
 }
@@ -238,6 +249,12 @@ export async function interceptSecret(chatId: string, text: string | undefined, 
     return /^\/cancel(@\w+)?$/i.test(value);
   }
   const gone = telegramMessageId !== null && await notifier?.deleteMessage(chatId, telegramMessageId).catch(() => false);
+  // The time ran out, or the run ended, while the message was being deleted.
+  if (captures.get(chatId) !== p) {
+    logAudit('secret_late', gone ? 'deleted unread' : 'not read, not deleted');
+    await notifier?.send(chatId, `That came just as I stopped waiting, so nothing was stored.${gone ? '' : ' ⚠️ I could not delete your message: please delete it yourself.'}`);
+    return true;
+  }
   const deleted = gone ? 'I deleted your message.' : '⚠️ I could not delete your message: please delete it yourself.';
   if (p.answer) {
     if (!value || value.length > 200) {

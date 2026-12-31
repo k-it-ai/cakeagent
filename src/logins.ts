@@ -72,16 +72,16 @@ function inTurn<T>(work: () => Promise<T>): Promise<T> {
 }
 
 /** Put the list back; a message that cannot be changed is deleted, or tried again. */
-export const hideLogin = (tries = 10): Promise<void> => inTurn(() => hide(tries));
+export const hideLogin = (): Promise<void> => inTurn(hide);
 
-async function hide(tries = 10): Promise<void> {
+async function hide(): Promise<void> {
   if (timer) { clearTimeout(timer); timer = null; }
   const messageId = Number(getKv(SHOWN_KEY));
   if (!messageId || !chat) return;
   if (await chat.edit(messageId, loginsView()) || await chat.remove(messageId)) {
     deleteKv(SHOWN_KEY);
-  } else if (tries > 1) {
-    timer = setTimeout(() => { hideLogin(tries - 1).catch(() => {}); }, SHOW_MS);
+  } else {
+    timer = setTimeout(() => { hideLogin().catch(() => {}); }, SHOW_MS);
     timer.unref();
   }
 }

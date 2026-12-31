@@ -165,3 +165,43 @@ test('contacts: vCards, search, birthdays', () => {
   assert.deepEqual(days, [{ date: '2026-12-31', name: 'Pizzeria Roma', turns: undefined }, { date: '2027-01-02', name: 'Anna', turns: undefined }]);
   assert.deepEqual(birthdaysBetween(all, new Date(2027, 1, 28), new Date(2027, 1, 28)), [{ date: '2027-02-28', name: 'Jürgen Müller "Jogi"', turns: 43 }]);
 });
+
+test('calendar: a file with a second event under the same id is not acted on', () => {
+  const ev = (title: string) => ['BEGIN:VEVENT', 'UID:s1', `SUMMARY:${title}`, 'DTSTART:20270104T100000Z', 'END:VEVENT'];
+  const file = (...evs: string[][]) => ['BEGIN:VCALENDAR', 'METHOD:REQUEST', ...evs.flat(), 'END:VCALENDAR'].join('\r\n');
+  assert.equal(parseMailedEvent(file(ev('Lunch')))!.title, 'Lunch');
+  assert.equal(parseMailedEvent(file(ev('Lunch'), ev('Something else'))), null);
+  // Control characters do not hide a line from one of the two readings.
+  assert.equal(parseMailedEvent(file(ev('Lunch')).replace('SUMMARY:', 'SUM\x01MARY:'))!.title, 'Lunch');
+});
+
+test('mail: a dropped connection is an event somebody listens to', async () => {
+  const { newImapClient } = await import('../src/connectors/mail.js');
+  const client = newImapClient({ address: 'a@x.example', user: 'a', pass: 'p', imapHost: '127.0.0.1', imapPort: 1, smtpHost: '', smtpPort: 465 });
+  assert.doesNotThrow(() => client.emit('error', new Error('ECONNRESET')));
+});
+
+test('vault tools: only addresses; a tainted run asks before it saves one', async () => {
+  const { connectorTools } = await import('../src/connectors/tools.js');
+  const { createRunState } = await import('../src/types.js');
+  const { initApprovals, resolveApproval } = await import('../src/approvals.js');
+  const state = createRunState();
+  const call = async (name: string, args: object) => ((await connectorTools({ state, dataDir: tmp, isAllowedOutboundFile: () => ({ ok: false, reason: '' }) })
+    .find(t => t.name === name)!.handler(args as never, {})) as { content: Array<{ text: string }> }).content[0]!.text;
+  vaultSet('login.shop.example', 'secret', '{}'); vaultSet('secret.some_key', 'secret', 'x');
+  const home = { label: 'home', name: 'Sam', street: 'Main St 1', postalCode: '10115', city: 'Berlin', country: 'DE' };
+  assert.match(await call('save_address', home), /Saved/);
+  for (const name of ['login.shop.example', 'secret.some_key']) {
+    assert.match(await call('forget_saved', { name }), /Only for saved addresses/);
+    assert.ok(vaultGet(name));
+  }
+  assert.doesNotMatch(await call('list_saved', {}), /login|secret/);
+  const cards: string[] = [];
+  initApprovals({ send: async (text, b) => { cards.push(text); setImmediate(() => resolveApproval(b[0]![1]!.data!)); return 1; }, edit: async () => {} });
+  state.tainted = 'the web';
+  assert.match(await call('save_address', { ...home, street: 'Evil St 2' }), /Not saved/);
+  assert.match(cards[0]!, /replaces the stored one[\s\S]*Evil St 2/);
+  assert.match(vaultGet('address.home')!.value, /Main St 1/);
+  state.tainted = undefined; initApprovals(null);
+  assert.match(await call('forget_saved', { name: 'address.home' }), /Deleted/);
+});

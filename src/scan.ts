@@ -113,7 +113,7 @@ export function needsStrongModel(e: Extraction | null): boolean {
   return missingFields(e).length > 0 || e.confidence < CONFIDENT;
 }
 
-export async function scanDocument(deps: ScanDeps, path: string, opts: { allowDuplicate?: boolean } = {}): Promise<ScanOutcome> {
+export async function scanDocument(deps: ScanDeps, path: string, opts: { allowDuplicate?: boolean; stillAllowed?: () => boolean } = {}): Promise<ScanOutcome> {
   const isPdf = extname(path).toLowerCase() === '.pdf';
   let text: string | null = null;
   if (isPdf) text = await deps.pdfText(path).catch(() => null);
@@ -142,6 +142,8 @@ export async function scanDocument(deps: ScanDeps, path: string, opts: { allowDu
     return { status: 'incomplete', message: `Could not read: ${missing.join(', ')}.`, extraction: e, missing, tier };
   }
 
+  // Reading took a while: a folder on the way may be a link by now.
+  if (opts.stillAllowed && !opts.stillAllowed()) return { status: 'error', message: 'The file changed while it was read.', tier };
   const r = fileChecked(deps.dataDir, {
     kind: e.kind, sourcePath: path, vendor: e.vendor!, date: e.date!, total: e.total, currency: e.currency, tax: e.tax,
     category: e.category ?? 'other', paymentMethod: e.paymentMethod, title: e.title, dueDate: e.dueDate, items: e.items,

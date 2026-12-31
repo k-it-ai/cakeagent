@@ -213,6 +213,7 @@ function toUpdate(u: any, ownerChatId: string): TelegramUpdate | null { // eslin
         ?? (m.location ? `[Location: ${m.location.latitude}, ${m.location.longitude}]` : null)
         ?? (m.poll ? `[Poll: "${m.poll.question}" — ${m.poll.options?.map((o: any) => o.text).join(', ')}]` : null)
         ?? undefined,
+      noText: (m.text ?? m.caption) === undefined,
       // Audio sent as a file (a recorder app's .m4a) counts as audio, not as a document.
       voiceFileId: m.voice?.file_id ?? m.audio?.file_id ?? (audioDoc ? m.document.file_id : undefined),
       audioSeconds: m.voice?.duration ?? m.audio?.duration ?? undefined,

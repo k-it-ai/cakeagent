@@ -7,6 +7,7 @@
 
 import http from 'node:http';
 import net from 'node:net';
+import { pipeline } from 'node:stream';
 import { lookup } from 'node:dns/promises';
 
 const PORT = 3128;
@@ -67,7 +68,7 @@ export function createProxy() {
     const up = http.request({
       host: url.hostname, port: url.port || 80, path: url.pathname + url.search, method: req.method, headers,
       lookup: (_h, o, cb) => o && o.all ? cb(null, [target]) : cb(null, target.address, target.family),
-    }, (r) => { res.writeHead(r.statusCode ?? 502, r.rawHeaders); r.pipe(res); });
+    }, (r) => { res.writeHead(r.statusCode ?? 502, r.rawHeaders); pipeline(r, res, () => {}); });
     up.on('error', () => { if (!res.headersSent) res.writeHead(502); res.end(); });
     req.pipe(up);
   });

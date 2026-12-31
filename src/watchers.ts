@@ -163,6 +163,7 @@ const MAIL_BOX_KEY = 'watch:mail:box';
 
 export class MailWatcher {
   private client: ImapFlow | null = null;
+  private closed: Promise<void> = Promise.resolve();
   private stopped = false;
   private backoffMs = 30_000;
   private batch: MailCandidate[] = [];
@@ -183,9 +184,10 @@ export class MailWatcher {
         await this.connect();
         this.backoffMs = 30_000;
         // Wait until the connection closes.
-        await new Promise<void>(resolve => this.client!.once('close', () => resolve()));
+        await this.closed;
       } catch (err) {
         log.warn({ context: 'watch-mail', err: (err as Error).message }, 'Mail watcher disconnected');
+        this.client?.close();   // it may have failed after signing in
       }
       this.client = null;
       if (this.stopped) break;
@@ -197,18 +199,19 @@ export class MailWatcher {
   async stop(): Promise<void> {
     this.stopped = true;
     if (this.batchTimer) clearTimeout(this.batchTimer);
-    await this.client?.logout().catch(() => this.client?.close());
+    if (this.client?.usable) await this.client.logout().catch(() => this.client?.close());
+    else this.client?.close();
   }
 
   private async connect(): Promise<void> {
     const client = newImapClient(undefined, true);
-    client.on('error', err => log.warn({ context: 'watch-mail', err: (err as Error).message }, 'IMAP error'));
+    this.client = client;
+    this.closed = new Promise<void>(resolve => { client.once('close', () => resolve()); });
     await client.connect();
     await client.mailboxOpen('INBOX');
     // Stopped while it was still connecting (the owner changed the mailbox):
     // nobody would ever close this connection, and mail would come twice.
-    if (this.stopped) { client.close(); throw new Error('stopped'); }
-    this.client = client;
+    if (this.stopped) throw new Error('stopped');
     const box = client.mailbox && typeof client.mailbox === 'object' ? client.mailbox : null;
     const uidNext = box?.uidNext ?? 1;
     this.mailboxId = `${client.options.host}|${client.options.auth?.user ?? ''}|${String(box?.uidValidity ?? '')}`;
@@ -327,8 +330,11 @@ export class MailWatcher {
       { text: '👍 Important', data: `fb:${id}:u` },
       { text: '👎 Not important', data: `fb:${id}:d` },
       { text: '📥 Archive', data: `fb:${id}:a` },
-    ], ...(unsubscribe ? [[unsubscribe]] : [])], { silent }).catch(err =>
-      log.warn({ context: 'watch-mail', err: (err as Error).message }, 'Push failed'));
+    ], ...(unsubscribe ? [[unsubscribe]] : [])], { silent }).catch(err => {
+      log.warn({ context: 'watch-mail', err: (err as Error).message }, 'Push failed');
+      // Telegram is not reachable: the next brief tells it.
+      getDb().prepare(`UPDATE watch_items SET status = 'held', delivered_at = NULL WHERE id = ?`).run(id);
+    });
     logAudit('watch_pushed', `mail #${m.uid} ${r.importance}`);
     if (r.reply && settings.replyDrafts && scoreSignals(m) === 'candidate' && !NO_REPLY.test(m.sender)) this.deps.onReply?.(m);
   }
@@ -365,8 +371,13 @@ export async function checkCalendar(deps: Pick<WatcherDeps, 'send' | 'isPaused' 
     if (mins < 0 || mins > 60) continue;
     const key = `watch:cal:${e.uid}:${e.start}`;
     if (getKv(key)) continue;
+    try {
+      await deps.send(`📅 In ${mins} min: ${cardLine(e.summary)}${e.location ? ` — ${cardLine(e.location)}` : ''}`, { silent: true });
+    } catch (err) {
+      log.warn({ context: 'watch-cal', err: (err as Error).message }, 'Reminder failed; next check tries again');
+      continue;
+    }
     setKv(key, String(now.getTime()));
-    await deps.send(`📅 In ${mins} min: ${cardLine(e.summary)}${e.location ? ` — ${cardLine(e.location)}` : ''}`, { silent: true });
     deps.onEventSoon?.(e, startMs);
     sent++;
   }

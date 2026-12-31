@@ -61,6 +61,7 @@ export function connectorTools(ctx: ConnectorContext) {
         const problem = validateAddress(addr);
         if (problem) return text(`Not saved: ${problem} Ask the owner to confirm.`);
         const name = `address.${a.label.toLowerCase().replace(/[^a-z0-9-]/g, '-').slice(0, 40)}`;
+        if (!await ownerOkIfTainted(state, `Save the address "${a.label}"${vaultGet(name) ? ' (replaces the stored one)' : ''}`, Object.values(addr).filter(Boolean).join('\n'))) return text('Not saved: the owner did not approve.');
         try { vaultSet(name, 'address', JSON.stringify(addr)); } catch (err) { return fail('Saving', err); }
         store.logAudit('vault_saved', name);
         return text(`Saved address "${a.label}" (encrypted).`);
@@ -81,20 +82,21 @@ export function connectorTools(ctx: ConnectorContext) {
     ),
     tool(
       'list_saved',
-      'List what is stored in the encrypted vault (names only, no values).',
+      'List the saved addresses (names only; get_address reads one). Keys and logins: list_logins.',
       {},
       async (): Promise<ToolText> => {
         try {
-          const items = vaultList();
-          return text(items.length ? items.map(i => `${i.name} (${i.kind}, ${new Date(i.updatedAt).toISOString().slice(0, 10)})`).join('\n') : 'The vault is empty.');
+          const items = vaultList().filter(i => i.name.startsWith('address.'));
+          return text(items.length ? items.map(i => `${i.name} (${i.kind}, ${new Date(i.updatedAt).toISOString().slice(0, 10)})`).join('\n') : 'No addresses saved.');
         } catch (err) { return fail('Listing the vault', err); }
       },
     ),
     tool(
       'forget_saved',
-      'Delete an entry from the vault (when the owner asks).',
+      'Delete a saved address (when the owner asks). Keys and logins: forget_secret.',
       { name: z.string().regex(VAULT_NAME_RE) },
       async (a): Promise<ToolText> => {
+        if (!a.name.startsWith('address.')) return text('Only for saved addresses ("address.<label>"). Keys and logins: forget_secret.');
         if (!await ownerOkIfTainted(state, `Delete "${a.name}" from the vault`, '')) return text('Not done: the owner did not approve.');
         const ok = vaultDelete(a.name);
         if (ok) store.logAudit('vault_deleted', a.name);

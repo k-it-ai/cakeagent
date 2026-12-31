@@ -1782,7 +1782,7 @@ async function handleUpdate(update: TelegramUpdate) {
   // A key or password the agent asked for (ask_secret): taken out of the
   // normal flow before it is stored, logged or shown to the model.
   const tgId = /^tg_(\d+)_/.exec(msg.id)?.[1];
-  if (await interceptSecret(msg.chatId, msg.text, tgId ? Number(tgId) : null, msg.timestamp)) return;
+  if (await interceptSecret(msg.chatId, msg.noText ? undefined : msg.text, tgId ? Number(tgId) : null, msg.timestamp)) return;
 
   if (msg.text?.startsWith('/') && !msg.forwardedFrom) {
     const handled = await handleChatCommand(msg.text, msg.chatId);

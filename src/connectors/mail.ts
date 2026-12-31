@@ -48,12 +48,15 @@ function cfg(): MailConfig {
 
 /** idleSoon: enter IDLE 1 s after a command instead of 15 s (the watcher, so new mail is pushed at once). */
 export function newImapClient(c: MailConfig = cfg(), idleSoon = false): ImapFlow {
-  return new ImapFlow({
+  const client = new ImapFlow({
     host: c.imapHost, port: c.imapPort, secure: true,
     auth: { user: c.user, pass: c.pass },
     logger: false,
     ...(idleSoon ? { autoIdleDelay: 1_000 } : {}),
   });
+  // Without a listener a dropped connection would end the whole process.
+  client.on('error', err => log.warn({ context: 'mail', err: (err as Error).message }, 'IMAP connection error'));
+  return client;
 }
 
 export async function withImap<T>(fn: (client: ImapFlow) => Promise<T>): Promise<T> {

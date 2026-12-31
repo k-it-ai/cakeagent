@@ -38,6 +38,13 @@ function keyIn(part: string): [number, number] {
   return best;
 }
 
+/** Also an address that carries a key: the picture of a 2FA code, a link with a token. */
+function secretUrl(url: string): boolean {
+  if (SECRET_URL.test(url) || /otpauth(?::|%(?:25)*3a)/i.test(url)) return true;
+  const value = /[?&#](?:secret|api_?key|access_token)=([^&#]+)/i.exec(url)?.[1];
+  return !!value && isKey(value, false);
+}
+
 const SETUP_TALK = /authenticat|\b2fa\b|(?:two|multi|2)[ -]?(?:factor|step)|(?:setup|secret) key|zwei[ -]?(?:faktor|stufen)|schlüssel|двухфактор|двухэтап|ключ/i;
 const RECOVERY_TALK = /(?:recovery|backup|rescue|scratch|emergency|wiederherstellung|sicherung|notfall|ersatz|резервн|восстановлени)[^\n]{0,30}(?:code|schlüssel|код)/i;
 const RECOVERY_CODE = /(?<![\w-])(?:[A-Za-z0-9]{8,16}|[A-Za-z0-9]{4,8}(?:-[A-Za-z0-9]{4,8}){1,5}|\d{4} \d{4})(?![\w-])/g;
@@ -64,20 +71,34 @@ function isKey(s: string, setupTalk: boolean): boolean {
   // The longest stretch without separators: "the-best-hotels-2026" has none.
   const run = s.split(/[-_.=]/).reduce((a, b) => (b.length > a.length ? b : a), '');
   if (PREFIX.test(s)) return run.length >= 16 && (kindsIn(run) === 3 || (kindsIn(run) === 2 && run.length >= 20));
+  // base64url: "-" and "_" can fall anywhere. In names and titles most parts are plain words or numbers.
+  if (s.length >= 32 && kindsIn(s) === 3) {
+    const mixed = s.split(/[-_.=]/).filter(p => (/\d/.test(p) && /[a-z]/i.test(p)) || /[a-z][A-Z]/.test(p)).join('');
+    if (mixed.length >= s.length * 0.7) return true;
+  }
   return s.length >= 20 && run.length >= 16 && (kindsIn(run) === 3 || (/\d/.test(run) && /[a-z]/i.test(run) && run.length >= 24));
+}
+
+/** Next to 2FA wording also a setup key in groups of 5 to 8, with wider gaps or one group per line. */
+const GROUPS = /(?<![\w-])(?:[A-Z2-7]{4,8}(?:[ \u00A0-]{1,3}|[ \t]?\r?\n[ \t]?)){1,16}[A-Z2-7]{1,8}(?![\w-])/g;
+function isGroupedKey(m: string): boolean {
+  const groups = m.split(/[\s\u00A0-]+/);
+  const size = groups[0]!.length, last = groups.pop()!;
+  return groups.every(g => g.length === size) && last.length <= size && /[2-7]/.test(m) && !!parseTotp(m);
 }
 
 /** The text with every key replaced; `remember` stores a value and returns its number. */
 export function hideKeys(text: string, remember: (value: string) => number): string {
   const setupTalk = SETUP_TALK.test(text);
   const out = text.replace(PARTS, part => {
-    if (/^https?:/.test(part)) return SECRET_URL.test(part) ? `[hidden key ${remember(part)}]` : part;
+    if (/^https?:/.test(part)) return secretUrl(part) ? `[hidden key ${remember(part)}]` : part;
     const [from, to] = keyIn(part);
     const m = part.slice(from, to);
     const setup = m.startsWith('otpauth:') || (setupTalk && isKey(m, true) && !!parseTotp(m));
     return setup || isKey(m, setupTalk) ? `${part.slice(0, from)}[hidden ${setup ? '2FA setup ' : ''}key ${remember(m)}]${part.slice(to)}` : part;
   });
-  return RECOVERY_TALK.test(text) ? hideRecoveryCodes(out) : out;
+  const all = setupTalk ? out.replace(GROUPS, m => (isGroupedKey(m) ? `[hidden 2FA setup key ${remember(m.replace(/\s+/g, ' '))}]` : m)) : out;
+  return RECOVERY_TALK.test(text) ? hideRecoveryCodes(all) : all;
 }
 
 /** Codes with a digit anywhere; those of letters only where a line holds nothing else and a second one looks the same. */

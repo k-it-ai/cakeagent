@@ -6,6 +6,8 @@ import { DEFAULT_MODEL, VALID_MODELS, currentModel, isValidModel } from './provi
 export interface IncomingMessage {
   id: string;
   text?: string;
+  /** The text is only a label of ours ("[Photo]"): the owner wrote none. */
+  noText?: boolean;
   voiceFileId?: string;
   /** Length of a voice/audio message (Telegram), if known. */
   audioSeconds?: number;
