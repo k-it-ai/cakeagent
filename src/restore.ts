@@ -15,7 +15,7 @@ import { basename, join } from 'node:path';
 import Database from 'better-sqlite3';
 import { tool, type SdkMcpToolDefinition } from '@anthropic-ai/claude-agent-sdk';
 import { z } from 'zod';
-import { NOT_BACKED_UP, backupConfigured, claimBackupLock, noRepository, releaseBackupLock, restic, runBackup } from './backup.js';
+import { NOT_BACKED_UP, backupConfigured, claimBackupLock, noRepository, releaseBackupLock, restic, runBackup, skippedNote } from './backup.js';
 import { closeDb, getDb, getKv, logAudit, setKv } from './store.js';
 import { configValue, setConfig } from './secrets.js';
 import { readKeyFile, reencryptVault } from './vault.js';
@@ -148,11 +148,16 @@ export async function restoreBackup(
     await beforeSwap().catch(() => {});
 
     // From here on: only renames. The old state goes to .pre-restore.
-    swapping = true;
     const pre = join(dataDir, '.pre-restore');
-    rmSync(pre, { recursive: true, force: true });
+    let left: string | null = null;
+    try { rmSync(pre, { recursive: true, force: true }); } catch {
+      // Private folders of the agent user in there: only moving is possible.
+      renameSync(pre, left = join(staging, 'older'));
+    }
     mkdirSync(join(pre, 'data'), { recursive: true, mode: 0o700 });
     chmodSync(pre, 0o700);
+    if (left) renameSync(left, join(pre, 'older'));
+    swapping = true;
 
     for (const name of readdirSync(restoredData)) {
       if (KEEP_DATA.has(name)) continue;
@@ -278,7 +283,7 @@ export function backupTools(
           setConfig('BACKUP_REPO', repo);
           logAudit('backup_setup', `new ${repo}`);
           runBackup(rootDir, dataDir)
-            .then(r => send(chatId, r.ok ? `✅ First backup done (snapshot ${r.snapshot ?? '?'}, ${r.seconds}s). From now on every night after 03:00; once a month I test-read it.` : `⚠️ The first backup failed: ${r.error}`))
+            .then(r => send(chatId, r.ok ? `✅ First backup done (snapshot ${r.snapshot ?? '?'}, ${r.seconds}s). From now on every night after 03:00; once a month I test-read it.${skippedNote(r)}` : `⚠️ The first backup failed: ${r.error}`))
             .catch(() => {});
           return text('Backup is on. The first backup is running in the background; the result will appear in the chat. ' +
             'Remind the owner to keep the password in their password manager.');

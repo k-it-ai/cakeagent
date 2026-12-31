@@ -198,7 +198,7 @@ export function adminTools(state: RunState, run = runHelper): Array<SdkMcpToolDe
 
 const JOB_CARD: Record<JobName, { title: string; detail: string }> = {
   update: { title: '⬆️ Update CakeAgent', detail: 'Installs the newest release (verified), runs the tests, restarts. Rolls back if anything fails.' },
-  browser: { title: '🌐 Set up the browser', detail: 'Installs Podman and builds the isolated browser container (a few minutes, ~500 MB).' },
+  browser: { title: '🌐 Set up the browser', detail: 'Installs Podman and builds the isolated browser container (a few minutes, ~800 MB).' },
   privsep: { title: '🔒 Turn on the privilege split', detail: 'My shell runs as a second, limited user that cannot read my keys or database. I restart; conversations start fresh, memory is kept.' },
   cloudtools: { title: '☁️ Install cloud tools', detail: 'Installs rclone (official release, checksum-verified) and restic, for your cloud drive and backups.' },
   voice: { title: '🎙 Set up speech recognition', detail: 'Installs ffmpeg and downloads the speech model for English, German and Russian (70 MB, checksum-verified). Audio stays on your server.' },

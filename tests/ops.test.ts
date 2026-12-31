@@ -1,6 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { resolve } from 'node:path';
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 import { backupDue, backupExcludes } from '../src/backup.js';
 import { sortVersionTags, resolveTarget } from '../src/update.js';
 import { agentUser, sudoArgs } from '../src/privsep.js';
@@ -166,4 +168,34 @@ test('provider env: OpenRouter answers are capped at 32k tokens unless the owner
   assert.equal(providerEnv('openrouter').CLAUDE_CODE_MAX_OUTPUT_TOKENS, '8000');
   assert.deepEqual(providerEnv('api'), {});
   if (saved === undefined) delete process.env.CLAUDE_CODE_MAX_OUTPUT_TOKENS; else process.env.CLAUDE_CODE_MAX_OUTPUT_TOKENS = saved;
+});
+
+test('backup: a file that cannot be read is named, the rest is saved', async () => {
+  const { runBackup, backupReport, lastBackup } = await import('../src/backup.js');
+  const { initDb, closeDb, setKv } = await import('../src/store.js');
+  const { chmodSync, mkdirSync } = await import('node:fs');
+  const dir = mkdtempSync(join(tmpdir(), 'backup3-'));
+  const env = { PATH: process.env.PATH, BACKUP_REPO: process.env.BACKUP_REPO, RESTIC_PASSWORD: process.env.RESTIC_PASSWORD };
+  writeFileSync(join(dir, 'restic'), `#!/bin/sh
+echo "$1" >> "${dir}/calls"
+[ "$1" = backup ] || exit 0
+echo '{"message_type":"summary","snapshot_id":"0123456789abcdef"}'
+echo '{"message_type":"error","error":{"message":"open: permission denied"},"during":"archival","item":"/x/workspace/private"}' >&2
+exit 3
+`);
+  chmodSync(join(dir, 'restic'), 0o755);
+  Object.assign(process.env, { PATH: `${dir}:${env.PATH}`, BACKUP_REPO: '/nowhere', RESTIC_PASSWORD: 'x' });
+  try {
+    mkdirSync(join(dir, 'data'));
+    initDb(join(dir, 'data'));
+    setKv('backup:last_prune', '0');
+    const r = await runBackup(dir, join(dir, 'data'));
+    assert.deepEqual([r.ok, r.snapshot, r.skipped], [true, '01234567', ['/x/workspace/private']]);
+    assert.match(readFileSync(join(dir, 'calls'), 'utf-8'), /backup\nforget/, 'old snapshots are still cleaned up');
+    assert.deepEqual(lastBackup()?.skipped, r.skipped);
+    assert.match(await backupReport(), /could not read it: `\/x\/workspace\/private`/);
+  } finally {
+    closeDb();
+    for (const [k, v] of Object.entries(env)) if (v === undefined) delete process.env[k]; else process.env[k] = v;
+  }
 });

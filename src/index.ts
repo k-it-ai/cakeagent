@@ -15,7 +15,7 @@ import { writeHealthMarker, whatsNew, whatsNewText } from './update.js';
 import { NO_JOBS, adminTools, jobTools, jobsAvailable, onJobDone, pendingJob, startJob, watchPendingJob } from './jobs.js';
 import { connectionTools } from './connectors/setup.js';
 import { driveReminder, driveSetupTools } from './connectors/drivesetup.js';
-import { backupConfigured, backupDue, backupReport, backupRunning, checkDue, lastBackup, lastCheck, runBackup, runBackupCheck } from './backup.js';
+import { backupConfigured, backupDue, backupReport, backupRunning, checkDue, lastBackup, lastCheck, runBackup, runBackupCheck, skippedNote } from './backup.js';
 import { backupTools, cleanupPreRestore, takeRestoreNote } from './restore.js';
 import { initApprovals, resolveApproval, rejectAllApprovals, approvalTools, ownerOkIfTainted } from './approvals.js';
 import { browserTools, maybeRefreshBrowser, stopBrowser } from './browser.js';
@@ -677,7 +677,7 @@ async function handleChatCommand(cmd: string, chatId: string): Promise<boolean> 
         if (backupRunning()) { await telegram.send(chatId, 'A backup is already running.'); return true; }
         await telegram.send(chatId, 'Backing up…');
         aside(runBackup(process.cwd(), config.dataDir)
-          .then(r => telegram.send(chatId, r.ok ? `Backup done (snapshot ${r.snapshot ?? '?'}, ${r.seconds}s).` : `Backup failed: ${r.error}`)), 'Backup');
+          .then(r => telegram.send(chatId, r.ok ? `Backup done (snapshot ${r.snapshot ?? '?'}, ${r.seconds}s).${skippedNote(r)}` : `Backup failed: ${r.error}`)), 'Backup');
       } else if (/\bcheck\b/i.test(cmd) && backupConfigured()) {
         if (backupRunning()) { await telegram.send(chatId, 'A backup is already running.'); return true; }
         await telegram.send(chatId, 'Test-reading the backup…');
@@ -1357,7 +1357,10 @@ function maybeBackup(): void {
   }
   const before = lastBackup();
   runBackup(process.cwd(), config.dataDir).then(r => {
-    if (r.ok) return;
+    if (r.ok) {
+      if (r.skipped?.length && !before?.skipped?.length) telegram.send(config.telegramChatId, `Backup done.${skippedNote(r)}`).catch(() => {});
+      return;
+    }
     const alreadyTold = before && !before.ok && before.at.slice(0, 10) === r.at.slice(0, 10);
     if (!alreadyTold) {
       telegram.send(config.telegramChatId, `⚠️ Tonight's backup failed: ${r.error}\n/backup now to retry.`).catch(() => {});

@@ -7,7 +7,7 @@
 [![Build](https://github.com/k-it-ai/cakeagent/actions/workflows/build.yml/badge.svg)](https://github.com/k-it-ai/cakeagent/actions/workflows/build.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-A personal AI agent you can actually read — around 16,000 lines of TypeScript and 8 runtime dependencies.
+A personal AI agent you can actually read — around 16,700 lines of TypeScript and 8 runtime dependencies.
 
 CakeAgent connects Claude to Telegram and gives it tools, voice, scheduling, file access, web fetch, and code execution. On top of that it works like a secretary:
 
@@ -28,11 +28,11 @@ Runs as a single Node.js 22+ process under a dedicated system user. No web UI, n
 
 Open-source AI assistants have a bloat problem. The popular ones ship 400K+ lines of code, 50+ dependencies, WebSocket control planes, and custom plugin marketplaces — then get hit with critical RCE vulnerabilities and tens of thousands of exposed instances. Their plugin ecosystems? Some have been found to leak credentials.
 
-CakeAgent does little itself and lets the ecosystem do the rest. The entire codebase is ~15,900 lines. Integrations come from two open ecosystems — MCP (thousands of tool servers) and skills.sh (CLI knowledge packs). No custom plugin format, no marketplace.
+CakeAgent does little itself and lets the ecosystem do the rest. The entire codebase is ~16,700 lines. Integrations come from two open ecosystems — MCP (thousands of tool servers) and skills.sh (CLI knowledge packs). No custom plugin format, no marketplace.
 
 | | CakeAgent | Popular alternatives |
 |---|---|---|
-| **Source code** | ~15,900 LOC | 400K+ LOC, 50+ modules |
+| **Source code** | ~16,700 LOC | 400K+ LOC, 50+ modules |
 | **Dependencies** | 8 | 47+ direct |
 | **Open ports** | 0 | WebSocket, HTTP API |
 | **Telegram** | ~400 LOC raw `fetch()` | Framework + adapter |
@@ -250,7 +250,7 @@ How it reads them, cheapest first:
 2. **Photos and scans**: Claude reads the image directly. A separate OCR step would not help — the model already reads text in images, and OCR tends to lose the layout that tells a total from a subtotal.
 3. A fast model extracts the fields. If a field is missing or it is unsure, the strong model gets one more try. Only what is still unreadable is asked of you — nothing is guessed.
 
-Invoices arriving **by mail** with a PDF or image attached are spotted and filed the same way. The first time, you choose *Always / Just this one / No*; change it later in `/settings` (`autoFileInvoices`).
+Invoices arriving **by mail** with a PDF or image attached are spotted and filed the same way. The first time, you choose *Always / Just this one / No*; to change it later, tell the agent ("stop filing invoices by itself").
 
 Each filed receipt or invoice comes as a card: 📅 remind me the day before it is due, 💶 paid, ✅ put it on my task list, 🛡 warranty (2 years by default; a reminder 30 days before it ends), ↩️ undo.
 
