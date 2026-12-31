@@ -38,6 +38,95 @@ test('secrets: generated passwords are long and mixed', () => {
   assert.equal(seen.size, 50);
 });
 
+test('secrets: generated passwords — cryptographic source, every character and position equally likely', async (t) => {
+  const { readFileSync } = await import('node:fs');
+  const source = readFileSync(new URL('../src/secrets.ts', import.meta.url), 'utf-8');
+  assert.match(source, /import \{ randomInt \} from 'node:crypto'/);
+  assert.doesNotMatch(source, /Math\.random/);
+  // Even a predictable Math.random changes nothing.
+  t.mock.method(Math, 'random', () => 0.5);
+  const N = 40_000, L = 20;
+  const all = 'abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789-_.!#%+';
+  assert.equal(new Set(all).size, 64);
+  const seen = new Set<string>();
+  const at = Array.from({ length: L }, () => new Map<string, number>());
+  const pairs = new Map<string, number>();
+  for (let i = 0; i < N; i++) {
+    const p = generatePassword();
+    seen.add(p);
+    for (let j = 0; j < L; j++) {
+      assert.ok(all.includes(p[j]!));
+      at[j]!.set(p[j]!, (at[j]!.get(p[j]!) ?? 0) + 1);
+    }
+    const twins = [...p].filter((c, j) => c === p[j + 1]).length;
+    pairs.set('same as the one before', (pairs.get('same as the one before') ?? 0) + twins);
+  }
+  assert.equal(seen.size, N, 'never the same twice');
+  // "Every kind present" makes the smaller kinds (digits, symbols) a little
+  // more common than 1/64: by the exact share, computed here.
+  const sizes = [25, 24, 8, 7];
+  const share = (without: number[], left: number) => ((64 - without.reduce((a, b) => a + b, 0)) / 64) ** left;
+  const subsets = (xs: number[]): number[][] => xs.reduce<number[][]>((a, x) => [...a, ...a.map(s => [...s, x])], [[]]);
+  const ok = (missing: number[], left: number) => subsets(missing).reduce((sum, s) => sum + (-1) ** s.length * share(s, left), 0);
+  for (const [j, counts] of at.entries()) {
+    let chi = 0;
+    for (const c of all) {
+      const kind = /[a-z]/.test(c) ? 0 : /[A-Z]/.test(c) ? 1 : /\d/.test(c) ? 2 : 3;
+      const expected = N / 64 * ok(sizes.filter((_, k) => k !== kind), L - 1) / ok(sizes, L);
+      chi += ((counts.get(c) ?? 0) - expected) ** 2 / expected;
+    }
+    // 63 degrees of freedom: above 140 happens by chance about once in 10 million.
+    assert.ok(chi < 140, `position ${j}: chi² ${chi.toFixed(0)}`);
+  }
+  const twins = pairs.get('same as the one before')! / (N * (L - 1));
+  assert.ok(Math.abs(twins - 1 / 64) < 0.001, `neighbours are independent: ${twins}`);
+  assert.ok(Math.log2(64 ** L * ok(sizes, L)) > 119, 'over 119 bits');
+});
+
+test('secrets: a stored login — bound to its website, unreadable without the key, gone after deletion', async () => {
+  const { storeLogin, secretTools } = await import('../src/secrets.js');
+  const { createRunState } = await import('../src/types.js');
+  const { getDb } = await import('../src/store.js');
+  const row = (site: string) => getDb().prepare('SELECT iv, tag, data FROM vault WHERE name = ?').get(`login.${site}`) as Record<'iv' | 'tag' | 'data', Buffer>;
+  const odd = ' pässwörd "\'\\`<&>%00 {"site":"evil.example"} 🔑 ';
+  storeLogin('odd.example', 'user "x"', odd, true);
+  assert.equal(getLogin('odd.example')!.password, odd, 'every character survives');
+  assert.equal(getLogin('odd.example')!.site, 'odd.example');
+  // The same login twice: other random value, other bytes.
+  const first = row('odd.example');
+  storeLogin('odd.example', 'user "x"', odd, true);
+  assert.ok(!first.iv.equals(row('odd.example').iv) && !first.data.equals(row('odd.example').data));
+  // A row copied to another site, or changed by one bit, opens nothing.
+  const good = row('odd.example');
+  getDb().prepare("INSERT INTO vault SELECT 'login.evil.example', kind, iv, tag, data, updated_at FROM vault WHERE name = 'login.odd.example'").run();
+  assert.equal(resolveSecretRef('login:evil.example'), null);
+  getDb().prepare("DELETE FROM vault WHERE name = 'login.evil.example'").run();
+  for (const part of ['iv', 'tag', 'data'] as const) {
+    const bad = Buffer.from(good[part]); bad[0]! ^= 1;
+    getDb().prepare(`UPDATE vault SET ${part} = ? WHERE name = 'login.odd.example'`).run(bad);
+    assert.equal(resolveSecretRef('login:odd.example'), null, `changed ${part}`);
+    getDb().prepare(`UPDATE vault SET ${part} = ? WHERE name = 'login.odd.example'`).run(good[part]);
+  }
+  assert.equal(getLogin('odd.example')!.password, odd);
+  // A login is for its site and what lies below it, not for a neighbour or the parent.
+  storeLogin('login.bank.example', 'u', 'pw-0123456789', true);
+  assert.equal(resolveSecretRef('login:bank.example'), null);
+  assert.equal(resolveSecretRef('login:other.bank.example'), null);
+  assert.equal(urlMatchesSite('https://bank.example/', 'login.bank.example'), false);
+  assert.equal(urlMatchesSite('https://login.bank.example@evil.example/', 'login.bank.example'), false);
+  assert.equal(urlMatchesSite('https://evil.example/login.bank.example', 'login.bank.example'), false);
+  // Names too long for the vault are refused, not cut (two could become one).
+  assert.equal(siteOf(`${'a'.repeat(47)}.example.com`), null);
+  assert.ok(siteOf(`${'a'.repeat(46)}.example.com`));
+  // Forgotten is forgotten.
+  const forget = secretTools(createRunState(), '42').find(x => x.name === 'forget_secret')!;
+  for (const site of ['odd.example', 'login.bank.example']) {
+    await forget.handler({ name: `login:${site}` } as never, {});
+    assert.equal(getLogin(site), null);
+    assert.equal(row(site), undefined);
+  }
+});
+
 test('secrets: logins round-trip through the vault and are scrubbed from output', () => {
   const l = createLogin('vapi.ai', 'owner@example.org');
   assert.deepEqual(getLogin('vapi.ai'), l);
@@ -138,6 +227,52 @@ test('secrets: a message Telegram did not delete is said so', async () => {
   assert.ok(!sent.slice(1).some(t => /I deleted/.test(t)));
 });
 
+test('secrets: one sent too late or during a restart is deleted unread, never a normal message', async () => {
+  const { closeLeftCapture } = await import('../src/secrets.js');
+  const { createRunState, endOwnerWaits } = await import('../src/types.js');
+  const { getKv } = await import('../src/store.js');
+  const chat = fakeChat();
+  // Timeout: said so; what was on its way is dropped; later messages are normal.
+  assert.equal(await requestSecret('42', 'late_key', 'Key', '', undefined, 20), 'timeout');
+  assert.match(chat.sent.at(-1)!, /no longer wait[\s\S]*Don't send it now/);
+  assert.equal(await interceptSecret('42', 'pw_0123456789', 50), true);
+  assert.deepEqual(chat.deleted, [50]);
+  assert.match(chat.sent.at(-1)!, /nobody read it, not even the AI/);
+  assert.equal(await interceptSecret('42', '/status', 51), false, 'commands still run');
+  assert.equal(await interceptSecret('42', 'hello', 52, Date.now() + 60_000), false);
+  assert.equal(getKv('secret_wait:42'), null);
+  // Restart: the mark survives, and the next start closes it.
+  const p = requestSecret('42', 'late_key', 'Key', '');
+  await new Promise(r => setImmediate(r));
+  cancelAllCaptures();
+  assert.equal(await p, 'cancelled');
+  assert.equal(getKv('secret_wait:42'), 'open');
+  const down = Date.now();
+  closeLeftCapture('42');
+  assert.match(chat.sent.at(-1)!, /I was restarted/);
+  assert.equal(await interceptSecret('42', 'pw_0123456789', 53, down), true);
+  assert.equal(await interceptSecret('42', 'pw again', 54, down), true, 'all of what was sent meanwhile');
+  assert.equal(await interceptSecret('42', 'hello', 55, Date.now() + 60_000), false);
+  const quiet = chat.sent.length;
+  closeLeftCapture('42');
+  assert.equal(chat.sent.length, quiet, 'nothing open: nothing said');
+  // The run failed or was stopped by its button: said so.
+  const state = createRunState();
+  const q = requestSecret('42', 'late_key', 'Key', '', state);
+  await new Promise(r => setImmediate(r));
+  endOwnerWaits(state);
+  assert.equal(await q, 'cancelled');
+  assert.match(chat.sent.at(-1)!, /That task has ended/);
+  assert.equal(getSecret('late_key'), null);
+  await interceptSecret('42', 'hello', 56, Date.now() + 60_000);
+  // Answered or cancelled by the owner: no such mark.
+  const r = requestSecret('42', 'late_key', 'Key', '');
+  await new Promise(done => setImmediate(done));
+  await interceptSecret('42', 'key_0123456789', 57);
+  assert.equal(await r, 'saved');
+  assert.equal(getKv('secret_wait:42'), null);
+});
+
 test('secrets: a capture ends with the run that asked (Stop), so the next message is normal', async () => {
   fakeChat();
   const { createRunState, endOwnerWaits } = await import('../src/types.js');
@@ -148,7 +283,7 @@ test('secrets: a capture ends with the run that asked (Stop), so the next messag
   endOwnerWaits(state);
   assert.equal(await p, 'cancelled');
   assert.equal(captureActive('42'), false);
-  assert.equal(await interceptSecret('42', 'remind me to call Anna', 13), false);
+  assert.equal(await interceptSecret('42', 'remind me to call Anna', 13, Date.now() + 2000), false);
 });
 
 test('secrets: a sign-in page shared from the browser keeps only its address', async () => {

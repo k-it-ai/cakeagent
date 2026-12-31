@@ -21,7 +21,7 @@ import { tool } from '@anthropic-ai/claude-agent-sdk';
 import type { SdkMcpToolDefinition } from '@anthropic-ai/claude-agent-sdk';
 import * as z from 'zod';
 import { vaultDelete, vaultGet, vaultList, vaultSet } from './vault.js';
-import { getKv, logAudit, setKv } from './store.js';
+import { deleteKv, getKv, logAudit, setKv } from './store.js';
 import type { RunState } from './types.js';
 import { waitForOwner } from './types.js';
 import { ownerOkIfTainted } from './approvals.js';
@@ -110,6 +110,33 @@ interface CaptureNotifier {
 let notifier: CaptureNotifier | null = null;
 export function initSecretCapture(n: CaptureNotifier | null): void { notifier = n; }
 
+// A password sent too late (after the timeout, or while the bot restarts)
+// must not become a normal message that the model reads. This mark is 'open'
+// while a capture waits, also across a restart; when one ends without the
+// owner's doing, it holds the time up to which messages are deleted unread.
+const waiting = (chatId: string) => `secret_wait:${chatId}`;
+const LATE_MS = 10_000;
+
+/** The bot stopped waiting by itself: say so, before the owner sends the secret after all. */
+function stoppedWaiting(chatId: string, why: string, graceMs: number): void {
+  setKv(waiting(chatId), String(Date.now() + graceMs));
+  notifier?.send(chatId, `⌛ ${why}, so I no longer wait for your password, key or code. *Don't send it now*: it would be a normal message that the AI reads. Ask me again when you are ready.`)
+    .catch(() => {});
+}
+
+/** At startup: a capture the last process left open is over. */
+export function closeLeftCapture(chatId: string): void {
+  if (getKv(waiting(chatId)) === 'open') stoppedWaiting(chatId, 'I was restarted', LATE_MS);
+}
+
+function sentTooLate(chatId: string, sentAt: number): boolean {
+  const until = getKv(waiting(chatId));
+  if (!until) return false;
+  if (until === 'open' || sentAt <= Number(until)) return true;
+  deleteKv(waiting(chatId));
+  return false;
+}
+
 /** Test helper: whether chatId is waiting for a secret. */
 export function captureActive(chatId: string): boolean { return captures.has(chatId); }
 
@@ -121,8 +148,12 @@ async function awaitCapture(chatId: string, what: Pick<PendingCapture, 'name' | 
   let timedOut = false;
   let entry: PendingCapture | undefined;
   const saved = await waitForOwner(state, new Promise<boolean>(resolve => {
-    const timer = setTimeout(() => { timedOut = true; release(chatId, timer); resolve(false); }, timeoutMs);
+    const timer = setTimeout(() => {
+      timedOut = true;
+      endOwn(chatId, entry, `${Math.round(timeoutMs / 60_000)} minutes are over`, LATE_MS);
+    }, timeoutMs);
     captures.set(chatId, entry = { ...what, resolve, timer });
+    setKv(waiting(chatId), 'open');
   }), () => endOwn(chatId, entry));
   return saved ? 'saved' : timedOut ? 'timeout' : 'cancelled';
 }
@@ -185,10 +216,18 @@ export async function requestAnswer(chatId: string, prompt: string, photo: strin
  * is stored. Returns true when the message was a captured secret (or /cancel)
  * and must not be processed further.
  */
-export async function interceptSecret(chatId: string, text: string | undefined, telegramMessageId: number | null): Promise<boolean> {
+export async function interceptSecret(chatId: string, text: string | undefined, telegramMessageId: number | null,
+  sentAt = Date.now()): Promise<boolean> {
   const p = captures.get(chatId);
-  if (!p) return false;
   const value = (text ?? '').trim();
+  if (!p) {
+    if (value.startsWith('/') || !sentTooLate(chatId, sentAt)) return false;
+    const gone = telegramMessageId !== null && await notifier?.deleteMessage(chatId, telegramMessageId).catch(() => false);
+    logAudit('secret_late', gone ? 'deleted unread' : 'not read, not deleted');
+    await notifier?.send(chatId, 'That came just after I stopped waiting for a password, key or code, so nobody read it, not even the AI. ' +
+      `${gone ? 'I deleted it.' : '⚠️ I could not delete it: please delete it yourself.'} If it was a normal message, please send it again.`);
+    return true;
+  }
   // A command ends the capture; /stop, /help etc. still run normally.
   if (/^\/[a-z]+(@\w+)?(\s|$)/i.test(value)) {
     finish(chatId, p, false);
@@ -231,24 +270,26 @@ function supersede(chatId: string): void {
   const old = captures.get(chatId);
   if (old) finish(chatId, old, false);
 }
-/** A timeout removes only its own capture, never a newer one. */
-function release(chatId: string, timer: NodeJS.Timeout): void {
-  if (captures.get(chatId)?.timer === timer) captures.delete(chatId);
-}
-
-/** The run that armed a capture is over: end it, unless a newer one took its place. */
-function endOwn(chatId: string, p: PendingCapture | undefined): void {
-  if (p && captures.get(chatId) === p) finish(chatId, p, false);
+/** The time or the run that armed a capture is over: end it, unless a newer one took its place. */
+function endOwn(chatId: string, p: PendingCapture | undefined, why = 'That task has ended', graceMs = 0): void {
+  if (!p || captures.get(chatId) !== p) return;
+  finish(chatId, p, false);
+  stoppedWaiting(chatId, why, graceMs);
 }
 
 function finish(chatId: string, p: PendingCapture, saved: boolean): void {
   clearTimeout(p.timer);
   captures.delete(chatId);
+  deleteKv(waiting(chatId));
   p.resolve(saved);
 }
 
+/** Shutdown (after /stop none is open): the mark stays, for what is sent while the bot is down. */
 export function cancelAllCaptures(): void {
-  for (const [chatId, p] of captures) finish(chatId, p, false);
+  for (const [chatId, p] of captures) {
+    finish(chatId, p, false);
+    setKv(waiting(chatId), 'open');
+  }
 }
 
 // --- Logins ------------------------------------------------------------------
@@ -267,7 +308,7 @@ export function siteOf(input: string): string | null {
   let host = input.trim().toLowerCase();
   try { if (/^[a-z]+:\/\//.test(host)) host = new URL(host).hostname; } catch { return null; }
   host = host.replace(/^www\./, '').replace(/\.$/, '');
-  if (!/^[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(host) || SHARED_SUFFIX.test(host)) return null;
+  if (!/^[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(host) || SHARED_SUFFIX.test(host) || host.length > 58) return null;
   return host;
 }
 
@@ -280,21 +321,23 @@ export function urlMatchesSite(pageUrl: string, site: string): boolean {
   return host === site || host.endsWith('.' + site);
 }
 
-function loginName(site: string): string {
-  return LOGIN_PREFIX + site.replace(/[^a-z0-9.-]/g, '-').slice(0, 58);
-}
+// siteOf has checked the characters and the length (vault names end at 64).
+const loginName = (site: string): string => LOGIN_PREFIX + site;
 
-/** 20 characters from a set every site accepts, with each class present. */
-export function generatePassword(length = 20): string {
-  const sets = ['abcdefghijkmnopqrstuvwxyz', 'ABCDEFGHJKLMNPQRSTUVWXYZ', '23456789', '-_.!#%+'];
-  const all = sets.join('');
-  const chars = sets.map(s => s[randomInt(s.length)]);
-  while (chars.length < length) chars.push(all[randomInt(all.length)]);
-  for (let i = chars.length - 1; i > 0; i--) {
-    const j = randomInt(i + 1);
-    [chars[i], chars[j]] = [chars[j], chars[i]];
+// Without l, I, O, 0 and 1, which look alike; symbols that websites accept.
+const PASSWORD_SETS = ['abcdefghijkmnopqrstuvwxyz', 'ABCDEFGHJKLMNPQRSTUVWXYZ', '23456789', '-_.!#%+'];
+const PASSWORD_CHARS = PASSWORD_SETS.join('');
+
+/**
+ * 20 characters from the system's cryptographic random source, each of 64
+ * equally likely: about 120 bits. Drawn again as a whole until every kind is
+ * present (websites ask for that), so no position or kind is predictable.
+ */
+export function generatePassword(): string {
+  for (;;) {
+    const chars = Array.from({ length: 20 }, () => PASSWORD_CHARS[randomInt(PASSWORD_CHARS.length)]!);
+    if (PASSWORD_SETS.every(set => chars.some(c => set.includes(c)))) return chars.join('');
   }
-  return chars.join('');
 }
 
 export function storeLogin(site: string, username: string, password: string, own = false): Login {
