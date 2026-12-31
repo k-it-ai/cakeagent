@@ -29,7 +29,7 @@ import { waitForOwner } from './types.js';
 import { ownerOkIfTainted, requestApproval } from './approvals.js';
 import { cardLine, oneLine } from './security.js';
 import { toolText as text } from './types.js';
-import { parseTotp, setupKey, totpCode, totpUri } from './totp.js';
+import { parseTotp, totpCode, totpUri } from './totp.js';
 
 export const SECRET_NAME_RE = /^[a-z][a-z0-9_]{1,40}$/;
 const SECRET_PREFIX = 'secret.';
@@ -303,6 +303,8 @@ interface Login {
   own?: boolean;
   /** Two-factor setup key, as an otpauth:// address. */
   totp?: string;
+  /** The key before that: the website may not have accepted the new one. */
+  oldTotp?: string;
 }
 
 /** "co.uk", "com.au": a login for one of these would fit every website under it. */
@@ -348,8 +350,8 @@ export function generatePassword(): string {
 export function storeLogin(site: string, username: string, password: string, own = false): Login {
   // A changed password leaves the account's 2FA as it is.
   const old = getLogin(site);
-  const totp = old?.username === username ? old.totp : undefined;
-  const login: Login = { site, username, password, createdAt: new Date().toISOString(), ...(own ? { own } : {}), ...(totp ? { totp } : {}) };
+  const keys = old?.username === username ? { totp: old.totp, oldTotp: old.oldTotp } : {};
+  const login: Login = { site, username, password, createdAt: new Date().toISOString(), ...(own ? { own } : {}), ...keys };
   vaultSet(loginName(site), 'secret', JSON.stringify(login));
   return login;
 }
@@ -359,7 +361,8 @@ export function storeTotp(site: string, key: string): { code: string } | null {
   const l = getLogin(site);
   const t = parseTotp(key);
   if (!l || !t) return null;
-  vaultSet(loginName(site), 'secret', JSON.stringify({ ...l, totp: totpUri(t, l.site, l.username) } satisfies Login));
+  const totp = totpUri(t, l.site, l.username);
+  vaultSet(loginName(site), 'secret', JSON.stringify({ ...l, totp, oldTotp: totp === l.totp ? l.oldTotp : l.totp } satisfies Login));
   return totpCode(t);
 }
 
@@ -375,12 +378,12 @@ export function getLogin(site: string): Login | null {
 }
 
 /** Without the password; `totp` only says whether there is a 2FA key. */
-export function listLogins(): Array<Omit<Login, 'password' | 'totp'> & { totp: boolean }> {
+export function listLogins(): Array<Omit<Login, 'password' | 'totp' | 'oldTotp'> & { totp: boolean }> {
   try {
     return vaultList().filter(e => e.name.startsWith(LOGIN_PREFIX))
       .map(e => getLogin(e.name.slice(LOGIN_PREFIX.length)))
       .filter((l): l is Login => !!l)
-      .map(({ password: _, totp, ...l }) => ({ ...l, totp: !!totp }));
+      .map(({ password: _, oldTotp: __, totp, ...l }) => ({ ...l, totp: !!totp }));
   } catch { return []; }
 }
 
@@ -394,7 +397,8 @@ export function allSecretValues(): string[] {
         if (v && v.length >= 6) out.push(v);
       } else if (e.name.startsWith(LOGIN_PREFIX)) {
         const l = getLogin(e.name.slice(LOGIN_PREFIX.length));
-        if (l) out.push(l.password, ...(l.totp ? [l.totp, setupKey(l.totp), parseTotp(l.totp)?.secret ?? ''] : []));
+        if (l) out.push(l.password);
+        for (const uri of [l?.totp, l?.oldTotp]) if (uri) out.push(uri, parseTotp(uri)!.secret);
       }
     }
   } catch { /* vault unavailable */ }

@@ -18,6 +18,9 @@ const PARTS = new RegExp([
   /(?<![\w@.+/-])[\w+/-]{16,}={0,2}(?:\.[\w-]{4,}){0,2}(?![\w@])/,
 ].map(r => r.source).join('|'), 'g');
 
+/** "enter this code abcd efgh …": words of four letters in front of a key in groups of four. */
+const WORDS_BEFORE = /^(?:(?:this|that|your|with|into|type|code|here|text|from|save|copy|then|also|dies|dein|oder|hier|wert)[ \u00A0-])+/i;
+
 const SETUP_TALK = /authenticat|\b2fa\b|(?:two|multi|2)[ -]?(?:factor|step)|(?:setup|secret) key|zwei[ -]?(?:faktor|stufen)|schlüssel|двухфактор|двухэтап|ключ/i;
 const RECOVERY_TALK = /(?:recovery|backup|rescue|scratch|emergency|wiederherstellung|sicherung|notfall|ersatz|резервн|восстановлени)[^\n]{0,30}(?:code|schlüssel|код)/i;
 const RECOVERY_CODE = /(?<![\w-])(?:[A-Za-z0-9]{8,16}|[A-Za-z0-9]{4,8}(?:-[A-Za-z0-9]{4,8}){1,5}|\d{4} \d{4})(?![\w-])/g;
@@ -40,17 +43,19 @@ function isKey(s: string, setupTalk: boolean): boolean {
   if (/[+/]/.test(s)) return s.length >= 32 && !s.startsWith('/') && kindsIn(s) === 3 && !/[-_]/.test(s);
   // The longest stretch without separators: "the-best-hotels-2026" has none.
   const run = s.split(/[-_.=]/).reduce((a, b) => (b.length > a.length ? b : a), '');
-  if (PREFIX.test(s)) return run.length >= 12 && kindsIn(run) >= 2;
+  if (PREFIX.test(s)) return run.length >= 16 && (kindsIn(run) === 3 || (kindsIn(run) === 2 && run.length >= 20));
   return s.length >= 20 && run.length >= 16 && (kindsIn(run) === 3 || (/\d/.test(run) && /[a-z]/i.test(run) && run.length >= 24));
 }
 
 /** The text with every key replaced; `remember` stores a value and returns its number. */
 export function hideKeys(text: string, remember: (value: string) => number): string {
   const setupTalk = SETUP_TALK.test(text);
-  const out = text.replace(PARTS, m => {
-    if (/^https?:/.test(m)) return m;
+  const out = text.replace(PARTS, part => {
+    if (/^https?:/.test(part)) return part;
+    const words = WORDS_BEFORE.exec(part)?.[0] ?? '';
+    const m = part.slice(words.length);
     const setup = m.startsWith('otpauth:') || (setupTalk && isKey(m, true) && !!parseTotp(m));
-    return setup || isKey(m, setupTalk) ? `[hidden ${setup ? '2FA setup ' : ''}key ${remember(m)}]` : m;
+    return setup || isKey(m, setupTalk) ? `${words}[hidden ${setup ? '2FA setup ' : ''}key ${remember(m)}]` : part;
   });
   return RECOVERY_TALK.test(text) ? out.replace(RECOVERY_CODE, m => (/\d/.test(m) ? '[hidden recovery code]' : m)) : out;
 }

@@ -1600,8 +1600,8 @@ function queueButton(work: () => Promise<void>): void {
     .catch(err => log.error({ context: 'main', err: redactSecrets((err as Error).message) }, 'Mail button failed'));
 }
 
-/** Before an exit: messages being taken in are stored, a mail being sent is sent. */
-const workDone = (ms: number) => Promise.race([Promise.all([inbox, buttonWork]), new Promise(r => setTimeout(r, ms))]);
+/** Before an exit: messages being taken in are stored, a mail being sent is sent, a shown login is hidden. */
+const workDone = (ms: number) => Promise.race([Promise.all([inbox, buttonWork, hideLogin().catch(() => {})]), new Promise(r => setTimeout(r, ms))]);
 
 async function handleUpdate(update: TelegramUpdate) {
   if (update.type === 'callback_query' && update.callbackQuery) {

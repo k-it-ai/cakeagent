@@ -46,6 +46,7 @@ export function loginCard(data: string, now = Date.now()): (View & { site: strin
   if (t) {
     const { code, seconds } = totpCode(t, now);
     lines.push(`2FA code: \`${code}\` (${seconds} s left)`, `2FA setup key, for your own password app: \`${setupKey(l.totp!)}\``);
+    if (l.oldTotp) lines.push(`The key before that, if the website did not take the new one: \`${setupKey(l.oldTotp)}\``);
   }
   return { site: l.site, text: `${lines.join('\n')}\n\nTap a value to copy it. Hidden again in a minute.`, buttons: [[{ text: '🙈 Hide now', data: 'lg:hide' }]] };
 }
@@ -84,7 +85,9 @@ export async function handleLoginButton(data: string, messageId: number, showMs 
   // Noted first: a crash in between must not leave it on the screen.
   setKv(SHOWN_KEY, String(messageId));
   logAudit('login_shown', card.site);
-  if (!await chat.edit(messageId, card)) return 'Telegram did not take it. Send /logins again.';
+  const shown = await chat.edit(messageId, card);
+  // Also after an error: a request that timed out may still have arrived.
+  if (timer) clearTimeout(timer);
   timer = setTimeout(() => { hideLogin().catch(() => {}); }, showMs);
-  return '';
+  return shown ? '' : 'Telegram did not take it. Send /logins again.';
 }

@@ -82,13 +82,14 @@ test('keys on a page are replaced before the model reads them', () => {
     assert.equal(out, '- textbox "API key" [ref=e4]: [hidden key 1]\n- button "Copy" [ref=e5]', key);
     assert.deepEqual(got, [key]);
   }
+  assert.deepEqual(hide('2FA: enter this code jbsw y3dp ehpk 3pxp'), { out: '2FA: enter this code [hidden 2FA setup key 1]', got: ['jbsw y3dp ehpk 3pxp'] });
   const codes = hide('Save your recovery codes\na1b2c3d4e5\n8f3k-29dk\n1234 5678\nDone');
   assert.equal(codes.out, 'Save your recovery codes\n[hidden recovery code]\n[hidden recovery code]\n[hidden recovery code]\nDone');
 });
 
 test('ordinary page text stays readable', () => {
   const page = `Hotel Adlon Kempinski Berlin from 349,00 € until 2026-12-31 https://www.hotel.example/en/rooms?id=3f2504e0-4f89-41d3-9a0c-0305e82c3301&s=Ab3dEf6hIj9kLmNoPqRsT
-the-best-hotels-in-berlin-2026 /en/rooms/deluxe-suite-2026 Donaudampfschifffahrtsgesellschaft Order 302-1234567-8901234
+the-best-hotels-in-berlin-2026 api-documentation2024 /en/rooms/deluxe-suite-2026 Donaudampfschifffahrtsgesellschaft Order 302-1234567-8901234
 IBAN DE89370400440532013000 VAT DE123456789 parcel 1Z999AA10123456784 phone +49 30 1234567 mail first.last-name-long@some-company.example
 this that them with some more four word text and ROOM WITH VIEW ONLY [ref=e12] CODE-2026 ABCDEFGHIJKLMNOPQ`;
   assert.equal(hide(page).out, page);
@@ -109,6 +110,13 @@ test('a login keeps its 2FA key when the password changes, and pages never show 
   assert.equal(listLogins()[0]!.totp, true);
   assert.equal(scrubSecrets(`key ${KEY}.`), 'key [secret].');
   assert.ok(allSecretValues().every(v => v.length >= 6), 'an empty value would scrub everything');
+  // A second setup the website may not accept: the key before it stays readable.
+  const KEY2 = 'KRSXG5CTMVRXEZLU';
+  storeTotp('shop.example', KEY2); storeTotp('shop.example', KEY2);
+  const card = loginCard(button('shop.example'))!.text;
+  assert.ok(card.includes(`\`${KEY2}\``) && card.includes(`did not take the new one: \`${KEY}\``), card);
+  assert.equal(scrubSecrets(`${KEY} ${KEY2}`), '[secret] [secret]');
+  assert.ok(!JSON.stringify(listLogins()).includes(KEY));
   storeLogin('shop.example', 'sam', 'a new passw0rd', true);
   assert.ok(getLogin('shop.example')!.totp);
   storeLogin('shop.example', 'someone else', 'a new passw0rd', true);
@@ -186,8 +194,10 @@ test('/logins: hidden again after its time, on a tap, before the next one, and a
   await hideLogin();
   assert.equal(shows(7), false);
   // Telegram out of reach: remembered until it worked.
-  screen.set(8, LOGIN_MARK); setKv('login_shown', '8');
-  works = false; await hideLogin();
+  works = false;
+  assert.match(await handleLoginButton(button('shop.example'), 8, 20), /did not take it/);
+  screen.set(8, LOGIN_MARK);   // it arrived after all
+  await new Promise(r => setTimeout(r, 50));
   assert.equal(getKv('login_shown'), '8');
   works = true; await hideLogin();
   assert.equal(shows(8), false);
@@ -294,6 +304,8 @@ esac
   put('url', 'https://my.shop.example/2fa');
   assert.match(await call({ action: 'capture_secret', key: api, text: 'shop_key' }), /Stored as "shop_key"/);
   assert.ok(allSecretValues().includes(API_KEY));
+  setSecret('short_key', 'pin-4711'); put('page', 'Your key: pin-4711'); put('url', 'https://my.shop.example/key');
+  assert.match(await call({ action: 'screenshot' }), /No screenshot/, 'a stored value counts too, whatever its shape');
   put('page', 'Just a hotel'); put('url', 'https://my.shop.example/rooms');
   assert.match(await call({ action: 'screenshot' }), /Screenshot saved/);
   const all = said.join('\n').toUpperCase();

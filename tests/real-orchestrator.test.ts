@@ -632,9 +632,18 @@ test('orchestrator: /logins shows a login to the owner only, and hides it when t
   const first = app;
   first.child.kill('SIGTERM');
   await exitCode(first);
-  app = start();
-  await wait('hidden again', () => edits().length === 2);
+  assert.equal(edits().length, 2, 'hidden before the bot stops');
   assert.match(edits()[1]!, /Your logins/);
+  // After a crash the next start hides it.
+  app = start();
+  await wait('second start', () => tg.calls.filter(c => c.method === 'setMyCommands').length === 2);
+  tg.button(list.reply_markup.inline_keyboard[0][0].callback_data, 800);
+  await wait('shown again', () => edits().length === 3);
+  app.child.kill('SIGKILL');
+  await exitCode(app);
+  app = start();
+  await wait('hidden after a crash', () => edits().length === 4);
+  assert.match(edits()[3]!, /Your logins/);
   await stop(app);
   const seen = model.seen.map(s => s.body).join('\n');
   for (const secret of [password, KEY]) {

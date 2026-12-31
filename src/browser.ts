@@ -304,6 +304,11 @@ export function browserTools(state: RunState, dataDir: string, ownerChatId = '')
       return text(`Browser error: ${hideKeys(scrubSecrets(why, scrubValues()), () => 0)}`);
     }
   };
+  /** A card about the open page, which stays while the owner decides. */
+  const askAboutPage = (card: Parameters<typeof requestApproval>[0]) => {
+    chatUntil = Infinity;
+    return requestApproval(card, state).finally(() => { chatUntil = Date.now() + PAUSE_MS; });
+  };
   /** The value a tool call means: a hidden key by its number, or the text of an element. */
   const keyFrom = async (key: number | undefined, ref: string, host: string): Promise<string> => {
     if (key !== undefined) { const k = hidden.get(key); return k?.host === host ? k.value : ''; }
@@ -411,12 +416,11 @@ export function browserTools(state: RunState, dataDir: string, ownerChatId = '')
             // The owner's own account: no page may talk the agent into signing
             // in there. They tap first, then everything is checked once more.
             if (!no && secret.kind !== 'user' && secret.own) {
-              chatUntil = Infinity;   // the page stays while the owner decides
-              const ok = await requestApproval({
+              const ok = await askAboutPage({
                 title: `Sign in to ${secret.site}`,
                 detail: `User: ${secret.username}\nPage: ${pageOf(here)}`,
                 reason: `Types the ${isPassword ? 'password you stored' : '2FA code'}. Only approve if you asked for something there.`,
-              }, state).finally(() => { chatUntil = Date.now() + PAUSE_MS; });
+              });
               if (ok !== 'approved') return text(ok === 'timeout' ? 'The owner did not answer. Not signed in; tell them where you stopped.' : 'The owner said no. Do not sign in.');
               no = await refusal();
             }
@@ -444,11 +448,11 @@ export function browserTools(state: RunState, dataDir: string, ownerChatId = '')
             // A hostile page could steer this to plant its own key (e.g. route
             // our calls through someone else's account), so the owner confirms
             // where the key comes from.
-            const ok = await requestApproval({
+            const ok = await askAboutPage({
               title: `Store a key from ${host} as "${a.text}"`,
               detail: `${value.slice(0, 4)}… (${value.length} characters)`,
               reason: 'Keys read from web pages are only kept after you confirm the website.',
-            }, state);
+            });
             if (ok !== 'approved') return text('The owner did not confirm. Nothing stored.');
             setSecret(a.text, value);
             logAudit('secret_captured', `${a.text} from ${host}`);
@@ -466,16 +470,16 @@ export function browserTools(state: RunState, dataDir: string, ownerChatId = '')
             const value = await keyFrom(a.key, ref, httpsHost(here));
             if (!value) return text(NO_KEY);
             if (!parseTotp(value)) return text('That is not a 2FA setup key. Look for "enter the key by hand" or "can\'t scan the code" on the page and snapshot again.');
-            const ok = await requestApproval({
+            const ok = await askAboutPage({
               title: `Turn on 2FA for ${site}`,
               detail: `User: ${login.username}\nPage: ${pageOf(here)}${login.totp ? '\nReplaces the 2FA key stored for this login.' : ''}`,
               reason: 'I keep the setup key encrypted next to the password and create the codes myself. /logins shows the key for your own password app.',
-            }, state);
+            });
             if (ok !== 'approved') return text('The owner did not confirm. Nothing stored; do not turn on 2FA there.');
             if (!storeTotp(site, value)) return text('Could not store it.');
             logAudit('login_2fa_saved', site);
             return text(`2FA key stored. Now type the code with fill_secret, text "login-code:${site}", and submit. If the site refuses the code, 2FA is not on yet: snapshot and try again. ` +
-              'If it then shows recovery codes, they are hidden from you: tell the owner they can sign in with /logins and note them.');
+              'If it then offers recovery codes, they are hidden from you: tell the owner. The setup key in /logins does the same job; whoever wants the codes too signs in there and notes them.');
           }
           case 'select':
             if (!ref || !a.text) return text('select needs ref and text.');
@@ -502,7 +506,8 @@ export function browserTools(state: RunState, dataDir: string, ownerChatId = '')
                 return text('No screenshot of a page where a password or code was typed: it could show it. Use snapshot, or go on to the next page.');
               }
               // Nothing is taken out of a picture.
-              if (showsKeys(`${await ab(['read'])}\n${await ab(['snapshot', '-i'])}`, true)) {
+              const page = `${await ab(['read'])}\n${await ab(['snapshot', '-i'])}`;
+              if (showsKeys(page, true) || scrubSecrets(page, scrubValues()) !== page) {
                 return text('No screenshot: this page shows something that looks like a key or a code to scan. Use snapshot or read.');
               }
               const out = await screenshot(dataDir);
