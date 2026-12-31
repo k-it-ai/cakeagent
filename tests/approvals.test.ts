@@ -291,3 +291,16 @@ test('hooks: a script written after outside content is shown on the card, also i
   await createHooks(createRunState(), ws, data).PostToolUse[0]!.hooks[0]!(ev('PostToolUse', 'Write', { file_path: script }));
   assert.equal((await run(() => {})).card, undefined);
 });
+
+test('approvals: no card for a run that is already over', async () => {
+  const state = createRunState();
+  endOwnerWaits(state);
+  const before = cards.length;
+  assert.equal(await requestApproval({ title: 'too late' }, state), 'rejected');
+  assert.equal(cards.length, before);
+  // Over while the card was on its way.
+  const during = createRunState();
+  const p = requestApproval({ title: 'just sent' }, during);
+  endOwnerWaits(during);
+  assert.equal(await p, 'rejected');
+});

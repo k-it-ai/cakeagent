@@ -1,5 +1,5 @@
 import type { Channel, TelegramUpdate, BotCommand, Button, SendOptions } from '../src/types.js';
-import { MAIL_ALERT_ICON, MAX_CARD_TEXT } from '../src/types.js';
+import { MAX_CARD_TEXT, OUTSIDE_ICONS } from '../src/types.js';
 import { linkSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import { basename, extname } from 'node:path';
@@ -227,7 +227,7 @@ function toUpdate(u: any, ownerChatId: string): TelegramUpdate | null { // eslin
       replyTo: reply ? {
         text: m.quote?.text ?? reply.text ?? reply.caption,
         senderName: reply.from?.first_name,
-        outside: isOutside(reply, ownerChatId) || Object.values(MAIL_ALERT_ICON).some(i => reply.text?.startsWith(i)),
+        outside: isOutside(reply, ownerChatId) || OUTSIDE_ICONS.some(i => reply.text?.startsWith(i)),
       } : undefined,
       forwardedFrom: isOutside(m, ownerChatId) ? originName(m) : undefined,
     },

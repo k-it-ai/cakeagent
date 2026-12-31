@@ -192,6 +192,9 @@ export function computeNextCronRun(
     }
 
     if (!hourSet.has(t.getHours())) {
+      // The clock jumped over an hour that was meant: right after the jump.
+      const before = new Date(t.getTime() - 60_000).getHours();
+      if (t.getMinutes() === 0 && t.getTime() > from.getTime() && t.getHours() === before + 2 && hourSet.has(before + 1)) return t;
       t.setHours(t.getHours() + 1, 0, 0, 0);
       continue;
     }
@@ -199,6 +202,15 @@ export function computeNextCronRun(
     if (!minuteSet.has(t.getMinutes())) {
       t.setTime(t.getTime() + 60_000);
       continue;
+    }
+
+    // The hour that comes twice when the clock goes back counts once.
+    if (hourSet.size < 24) {
+      const hourAgo = new Date(t.getTime() - 3_600_000);
+      if (hourAgo.getHours() === t.getHours() && hourAgo.getMinutes() === t.getMinutes()) {
+        t.setTime(t.getTime() + 60_000);
+        continue;
+      }
     }
 
     // Never now or earlier (the hour and day jumps use local time too).

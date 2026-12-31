@@ -680,3 +680,46 @@ test('orchestrator: /restart waits for a mail that is being sent', { timeout: 60
   db.close();
   assert.ok(tg.calls.some(c => c.method === 'editMessageText' && /Not sent/.test(c.body.text)));
 });
+
+test('orchestrator: a stop loses neither a question nor a running task; too many messages are not dropped silently', { timeout: 90_000 }, async (t) => {
+  const { dir, tg, provider, start } = await bench(t);
+  let hang = true;
+  const model = await provider([], body => hang && /IMPORTANT QUESTION|WATER THE PLANTS/.test(body));
+  existingInstall(dir, withModel(model.port));
+  const store = await import('../src/store.js');
+  store.initDb(join(dir, 'data'));
+  const now = new Date().toISOString();
+  const add = (task: string, contextMode: 'chat' | 'isolated') => store.addSchedule({ chatId: OWNER, task, scheduleType: 'once', scheduleValue: now, nextRun: now, contextMode, status: 'active', recurring: false, system: false, systemKey: null });
+  add('WATER THE PLANTS', 'isolated');
+  store.setKv('chat_cursor', '0');
+  store.closeDb();
+  let app = start();
+  const wait = (what: string, fn: () => unknown) => waitFor(what, () => !!fn(), 25_000).catch(e => { throw new Error(`${e.message}\n${app.output().slice(-3000)}`); });
+  const asked = (what: string) => model.seen.filter(s => s.body.includes(what)).length;
+  await wait('the task', () => asked('WATER THE PLANTS'));
+  tg.message(OWNER, 'IMPORTANT QUESTION');
+  await wait('the question', () => asked('IMPORTANT QUESTION'));
+  const db = new Database(join(dir, 'data/store.db'));
+  t.after(() => { db.close(); });
+  // Waits for the chat to be free, which the stop makes it: it must not start then.
+  db.prepare(`INSERT INTO kv (key, value) VALUES ('transcribing', '1') ON CONFLICT(key) DO UPDATE SET value = '1'`).run();
+  await stop(app);
+  assert.equal((db.prepare("SELECT status FROM schedules WHERE task = 'WATER THE PLANTS'").get() as { status: string }).status, 'active');
+
+  hang = false;
+  model.seen.length = 0;
+  app = start();
+  await wait('both again', () => asked('IMPORTANT QUESTION') && asked('WATER THE PLANTS'));
+  await wait('answers', () => tg.calls.filter(c => c.method === 'sendMessage' && c.body.text === 'hello').length === 2);
+  assert.ok(tg.calls.some(c => c.method === 'sendMessage' && /transcribing your recording/.test(c.body.text)));
+  await stop(app);
+  model.seen.length = 0;
+  app = start();
+  await wait('third start', () => tg.calls.filter(c => c.method === 'setMyCommands').length === 3);
+  for (let i = 0; i < 13; i++) tg.message(OWNER, `item ${i}.`);
+  await wait('note', () => tg.calls.some(c => c.method === 'sendMessage' && /skipped the rest/.test(c.body.text)));
+  await wait('items', () => asked('item 5.'));
+  assert.equal(asked('IMPORTANT QUESTION') + asked('WATER THE PLANTS') > 0 && !model.seen.some(s => /hello/.test(s.body)), false, 'answered once');
+  assert.equal(tg.calls.filter(c => c.method === 'sendMessage' && /skipped the rest/.test(c.body.text)).length, 1);
+  await stop(app);
+});
